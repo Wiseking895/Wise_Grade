@@ -73,6 +73,27 @@ interface DbSchool {
   createdAt: Date
 }
 
+/**
+ * The exact School columns the authentication layer reads. Auth queries use an
+ * explicit `select` (never `school: true`) so a future additive migration never
+ * breaks login or school-access resolution before that migration is applied.
+ */
+const SCHOOL_SUMMARY_SELECT = {
+  id: true,
+  name: true,
+  slug: true,
+  email: true,
+  phone: true,
+  address: true,
+  landmark: true,
+  timezone: true,
+  isActive: true,
+  logoObjectKey: true,
+  logoMimeType: true,
+  logoUpdatedAt: true,
+  createdAt: true,
+} as const
+
 interface DbMembership {
   id: string
   schoolId: string
@@ -288,7 +309,7 @@ export function createPrismaAuthRepository(): AuthRepository {
             role: 'SCHOOL_ADMIN',
             status: 'ACTIVE',
           },
-          include: { school: true },
+          include: { school: { select: SCHOOL_SUMMARY_SELECT } },
         })
 
         await tx.auditLog.create({
@@ -517,7 +538,7 @@ export function createPrismaAuthRepository(): AuthRepository {
         where: { id: userId },
         include: {
           memberships: {
-            include: { school: true },
+            include: { school: { select: SCHOOL_SUMMARY_SELECT } },
             orderBy: { joinedAt: 'asc' },
           },
         },
@@ -596,7 +617,7 @@ export function createPrismaAuthRepository(): AuthRepository {
     ): Promise<MembershipRecord | null> {
       const membership = await getPrismaClient().schoolMembership.findUnique({
         where: { schoolId_userId: { schoolId, userId } },
-        include: { school: true },
+        include: { school: { select: SCHOOL_SUMMARY_SELECT } },
       })
 
       // School status is part of the access decision: a suspended school is
@@ -616,6 +637,7 @@ export function createPrismaAuthRepository(): AuthRepository {
     async findSchoolById(schoolId: string): Promise<SchoolSummary | null> {
       const school = await getPrismaClient().school.findUnique({
         where: { id: schoolId },
+        select: SCHOOL_SUMMARY_SELECT,
       })
 
       return school ? mapSchool(school) : null
