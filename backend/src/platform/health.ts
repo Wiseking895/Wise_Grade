@@ -2,6 +2,7 @@ import { readdir } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { env } from '../config/env.js'
 import { getPrismaClient } from '../lib/prisma.js'
+import { checkSchemaEssentials } from '../lib/schema-essentials.js'
 import type { StorageAdapter } from '../storage/storage.js'
 import type { PlatformOperationsRepository } from './operations-repository.js'
 import type {
@@ -168,6 +169,37 @@ export function createPlatformHealthService(
             'Database migrations',
             'unknown',
             `Migration status could not be read: ${
+              error instanceof Error ? error.message : 'unknown error'
+            }`,
+            checkedAt,
+          ),
+        )
+      }
+
+      // Schema drift --------------------------------------------------------
+      try {
+        const essentials = await checkSchemaEssentials()
+
+        checks.push(
+          check(
+            'schema',
+            'Schema essentials',
+            essentials.ok ? 'ok' : 'error',
+            essentials.ok
+              ? 'All critical application columns are present.'
+              : `Missing columns: ${essentials.missing
+                  .map((item) => `${item.table}.${item.column}`)
+                  .join(', ')}. Apply the pending migrations before exposing this deployment.`,
+            checkedAt,
+          ),
+        )
+      } catch (error) {
+        checks.push(
+          check(
+            'schema',
+            'Schema essentials',
+            'unknown',
+            `Schema essentials could not be read: ${
               error instanceof Error ? error.message : 'unknown error'
             }`,
             checkedAt,

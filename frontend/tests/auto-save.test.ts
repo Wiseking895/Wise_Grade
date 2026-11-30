@@ -143,6 +143,39 @@ describe('auto-save engine', () => {
     assert.equal(engine.getSnapshot().error, null)
   })
 
+  it('labels a server 500 differently from a lost connection', async () => {
+    const timers = manualTimers()
+
+    const serverEngine = engineFor(
+      async () => {
+        throw Object.assign(new Error('Internal server error'), { status: 500 })
+      },
+      timers,
+    )
+    serverEngine.setEnabled(true)
+    serverEngine.setValue({ value: 'draft' })
+    timers.advance(800)
+    await settle()
+
+    assert.equal(serverEngine.getSnapshot().status, 'error')
+    assert.match(serverEngine.getSnapshot().error ?? '', /server could not save/i)
+    assert.doesNotMatch(serverEngine.getSnapshot().error ?? '', /connection/i)
+
+    const networkEngine = engineFor(
+      async () => {
+        throw Object.assign(new Error('Failed to fetch'), { status: 0 })
+      },
+      timers,
+    )
+    networkEngine.setEnabled(true)
+    networkEngine.setValue({ value: 'draft' })
+    timers.advance(800)
+    await settle()
+
+    assert.equal(networkEngine.getSnapshot().status, 'error')
+    assert.match(networkEngine.getSnapshot().error ?? '', /connection/i)
+  })
+
   it('never overlaps requests and follows an edit made while saving', async () => {
     const timers = manualTimers()
     const saved: string[] = []

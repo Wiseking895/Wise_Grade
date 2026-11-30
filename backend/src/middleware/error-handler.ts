@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { NextFunction, Request, Response } from 'express'
 import { env } from '../config/env.js'
 import { HttpError } from '../errors/http-error.js'
@@ -99,6 +100,79 @@ function isInvalidUuidError(error: unknown): boolean {
   )
 }
 
+interface DatabaseErrorLike {
+  code?: string
+  meta?: { target?: unknown; field_name?: unknown }
+}
+
+/**
+ * Maps well-known Prisma/PostgreSQL errors to the appropriate HTTP status so a
+ * database constraint, missing row or transaction conflict never surfaces as a
+ * misleading 500. Unknown database errors fall through and remain a 500, but
+ * are now logged with full request context.
+ */
+function mapDatabaseError(error: unknown): HttpError | null {
+  if (!error || typeof error !== 'object') {
+    return null
+  }
+
+  const code = (error as DatabaseErrorLike).code
+  const meta = (error as DatabaseErrorLike).meta
+
+  if (typeof code !== 'string') {
+    return null
+  }
+
+  switch (code) {
+    case 'P2002': {
+      const target = Array.isArray(meta?.target) ? meta.target.join(', ') : null
+      return new HttpError(
+        409,
+        'This change conflicts with an existing record.',
+        undefined,
+        'unique_constraint_violation',
+        target ? { constraint: target } : undefined,
+      )
+    }
+    case 'P2003':
+      return new HttpError(
+        409,
+        'This change references a record that no longer exists.',
+        undefined,
+        'foreign_key_violation',
+      )
+    case 'P2025':
+      return new HttpError(
+        404,
+        'The record you tried to change no longer exists.',
+        undefined,
+        'record_not_found',
+      )
+    case 'P2000':
+    case 'P2001':
+    case 'P2004':
+    case 'P2011':
+    case 'P2019':
+      return new HttpError(
+        400,
+        'The submitted data is not valid for this operation.',
+        undefined,
+        'invalid_database_value',
+      )
+    // Transaction conflicts and deadlocks are transient: a retry is safe.
+    case 'P2028':
+    case 'P2034':
+      return new HttpError(
+        503,
+        'The server was busy and could not complete the write. Try again.',
+        undefined,
+        'transaction_conflict',
+      )
+    default:
+      return null
+  }
+}
+
 export function notFoundHandler(req: Request, res: Response): void {
   res.status(404).json({
     error: {
@@ -110,7 +184,7 @@ export function notFoundHandler(req: Request, res: Response): void {
 
 export function errorHandler(
   error: unknown,
-  _req: Request,
+  req: Request,
   res: Response,
   next: NextFunction,
 ): void {
@@ -149,34 +223,52 @@ export function errorHandler(
     return
   }
 
-  const isHttpError = error instanceof HttpError
-  const statusCode = isHttpError ? error.statusCode : 500
+  // A mapped database error keeps the same stable response shape as HttpError.
+  const mapped = error instanceof HttpError ? null : mapDatabaseError(error)
+  const httpError: HttpError | null =
+    mapped ?? (error instanceof HttpError ? error : null)
+  const isHttpError = httpError !== null
+  const statusCode = isHttpError ? httpError.statusCode : 500
 
   if (statusCode >= 500) {
-    console.error(
-      '[gradely-api] unhandled error:',
-      safeErrorLogEntry(error),
-    )
+    const requestId = randomUUID()
+    const context = {
+      requestId,
+      method: req.method,
+      path: req.originalUrl ?? req.path,
+      userId: req.auth?.user.id ?? null,
+      schoolId: req.schoolAccess?.schoolId ?? req.params.schoolId ?? null,
+      ...safeErrorLogEntry(error),
+      // The stack is server-only and never returned to the client. It is the
+      // single most useful diagnostic for a production 500 and is deliberately
+      // omitted from the client response below.
+      stack: error instanceof Error ? redactSensitive(error.stack ?? '') : null,
+    }
+
+    console.error('[gradely-api] unhandled error:', JSON.stringify(context))
   }
 
-  const message =
-    statusCode >= 500 && env.NODE_ENV === 'production'
-      ? 'Internal server error'
-      : error instanceof Error
-        ? error.message
-        : 'Internal server error'
+  let message = 'Internal server error'
+
+  if (statusCode >= 500 && env.NODE_ENV === 'production') {
+    message = 'Internal server error'
+  } else if (httpError) {
+    message = httpError.message
+  } else if (error instanceof Error) {
+    message = redactSensitive(error.message)
+  }
 
   res.status(statusCode).json({
     error: {
       message,
-      ...(isHttpError && error.code !== undefined
-        ? { code: error.code }
+      ...(httpError && httpError.code !== undefined
+        ? { code: httpError.code }
         : {}),
-      ...(isHttpError && error.details !== undefined
-        ? { details: error.details }
+      ...(httpError && httpError.details !== undefined
+        ? { details: httpError.details }
         : {}),
-      ...(isHttpError && error.meta !== undefined
-        ? { meta: error.meta }
+      ...(httpError && httpError.meta !== undefined
+        ? { meta: httpError.meta }
         : {}),
     },
   })

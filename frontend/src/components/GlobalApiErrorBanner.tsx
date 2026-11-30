@@ -4,6 +4,7 @@ import {
   hasInFlightMutations,
   subscribeApiBusy,
   subscribeApiFailures,
+  type ApiFailureKind,
 } from '../lib/api'
 import {
   FINAL_RECOVERY_MESSAGE,
@@ -16,13 +17,16 @@ import { Button } from './ui'
 /**
  * One global, dismissible banner for temporary network and server failures.
  *
- * It deliberately does nothing automatically: no reload, no retry storm. A save
- * or upload in progress disables the reload action so the user cannot discard
- * an operation by accident. After three explicit recovery attempts the banner
- * shows the final message and stops offering a reload.
+ * A 5xx response means the server failed, not that the user's connection is
+ * down, so the wording differs from a genuine network failure. The banner does
+ * nothing automatically: no reload, no retry storm. A save or upload in
+ * progress disables the reload action so the user cannot discard an operation
+ * by accident. After three explicit recovery attempts the banner shows the
+ * final message and stops offering a reload.
  */
 export default function GlobalApiErrorBanner() {
   const [visible, setVisible] = useState(false)
+  const [kind, setKind] = useState<ApiFailureKind>('server')
   const [busy, setBusy] = useState(hasInFlightMutations)
   const [attempts, setAttempts] = useState(getRecoveryAttempts)
 
@@ -31,6 +35,7 @@ export default function GlobalApiErrorBanner() {
       // Form and sign-in screens already show their own inline messages.
       if (failure.path.startsWith('/api/auth/')) return
       if (failure.kind === 'network' || failure.kind === 'server') {
+        setKind(failure.kind)
         setVisible(true)
         setAttempts(getRecoveryAttempts())
       }
@@ -44,6 +49,7 @@ export default function GlobalApiErrorBanner() {
   if (!visible) return null
 
   const exhausted = attempts >= MAX_RECOVERY_ATTEMPTS
+  const isNetwork = kind === 'network'
 
   function retry() {
     if (!requestRecoveryReload()) {
@@ -63,7 +69,9 @@ export default function GlobalApiErrorBanner() {
             ? FINAL_RECOVERY_MESSAGE
             : busy
               ? 'Wise Grade is temporarily unavailable. Your save is still in progress, so recovery is paused until it finishes.'
-              : 'Wise Grade is having trouble reaching the server. Check your connection, then try again.'}
+              : isNetwork
+                ? 'Wise Grade could not reach the server. Check your connection, then try again.'
+                : 'Wise Grade could not complete a request just now. Your work is kept safely — try again shortly.'}
         </p>
       </div>
 

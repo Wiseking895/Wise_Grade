@@ -58,6 +58,19 @@ import type {
 
 type Tx = Prisma.TransactionClient
 
+/**
+ * Score-entry writes persist every pupil and component inside one interactive
+ * transaction, so a full class easily issues hundreds of sequential queries.
+ * The default 5s interactive-transaction timeout is too small for that
+ * workload and is the source of "A query cannot be executed on an expired
+ * transaction" 500s. A deliberate, bounded timeout accommodates a realistic
+ * class while still failing fast on a genuinely stuck query.
+ */
+const SCORE_WRITE_TRANSACTION_OPTIONS = {
+  timeout: 15_000,
+  maxWait: 10_000,
+} as const
+
 type DecimalLike = { toString(): string }
 
 function decimalString(value: DecimalLike | null | undefined): string | null {
@@ -1054,21 +1067,19 @@ async function persistScores(
         continue
       }
 
-      const existingComponentScore = await tx.assessmentScore.findUnique({
-        where: {
-          pupilSubjectScoreId_componentId: {
-            pupilSubjectScoreId,
-            componentId: component.id,
-          },
+      const componentWhere = {
+        pupilSubjectScoreId_componentId: {
+          pupilSubjectScoreId,
+          componentId: component.id,
         },
-      })
+      }
 
+      // Clearing a score removes its row; `deleteMany` is idempotent and avoids
+      // the read-before-delete round trip.
       if (value === null) {
-        if (existingComponentScore) {
-          await tx.assessmentScore.delete({
-            where: { id: existingComponentScore.id },
-          })
-        }
+        await tx.assessmentScore.deleteMany({
+          where: { pupilSubjectScoreId, componentId: component.id },
+        })
         continue
       }
 
@@ -1084,14 +1095,13 @@ async function persistScores(
         score: value,
       }
 
-      if (existingComponentScore) {
-        await tx.assessmentScore.update({
-          where: { id: existingComponentScore.id },
-          data,
-        })
-      } else {
-        await tx.assessmentScore.create({ data })
-      }
+      // One upsert replaces the findUnique-then-create/update pair and is safe
+      // because the compound unique key is the pupil-subject-score component.
+      await tx.assessmentScore.upsert({
+        where: componentWhere,
+        create: data,
+        update: data,
+      })
     }
   }
 
@@ -2569,18 +2579,19 @@ export function createPrismaAssessmentRepository(): AssessmentRepository {
       await ensureStandardPolicyForTermId(actor.schoolId, input.academicTermId)
 
       try {
-        await prisma.$transaction(async (tx) => {
-          const term = await findTermOrThrow(
-            tx,
-            actor.schoolId,
-            input.academicTermId,
-          )
-          const classSubject = await assertClassSubjectActive(
-            tx,
-            actor.schoolId,
-            input.classId,
-            input.subjectId,
-          )
+        await prisma.$transaction(
+          async (tx) => {
+            const term = await findTermOrThrow(
+              tx,
+              actor.schoolId,
+              input.academicTermId,
+            )
+            const classSubject = await assertClassSubjectActive(
+              tx,
+              actor.schoolId,
+              input.classId,
+              input.subjectId,
+            )
 
           const existingSubmission = await tx.resultSubmission.findUnique({
             where: {
@@ -2687,7 +2698,7 @@ export function createPrismaAssessmentRepository(): AssessmentRepository {
           })
 
           return result.submissionId
-        })
+        }, SCORE_WRITE_TRANSACTION_OPTIONS)
 
         return await repo.getScoreEntry(actor, {
           academicTermId: input.academicTermId,
@@ -2869,7 +2880,7 @@ export function createPrismaAssessmentRepository(): AssessmentRepository {
           })
 
           return result.submissionId
-        })
+        }, SCORE_WRITE_TRANSACTION_OPTIONS)
 
         const submission = await repo.getSubmission(actor.schoolId, submissionId)
 

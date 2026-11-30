@@ -25,6 +25,23 @@ function defaultSerialize<T>(value: T): string {
 }
 
 function errorMessage(cause: unknown): string {
+  // The API client throws an ApiError carrying an HTTP status (0 means the
+  // browser never reached the server). Surface a distinct, non-technical
+  // message for each class so a server 500 is never mistaken for a broken
+  // internet connection.
+  const status =
+    cause && typeof cause === 'object' && 'status' in cause
+      ? (cause as { status?: unknown }).status
+      : undefined
+
+  if (typeof status === 'number' && status === 0) {
+    return 'Could not reach the server. Check your connection and try again.'
+  }
+
+  if (typeof status === 'number' && status >= 500) {
+    return 'The server could not save these changes. Your edits are kept here — try again shortly.'
+  }
+
   if (cause instanceof Error && cause.message.trim() !== '') {
     return cause.message
   }
