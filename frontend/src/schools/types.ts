@@ -18,8 +18,6 @@ export interface SchoolProfile {
   logoUrl: string | null
   logoUpdatedAt: string | null
   profileComplete: boolean
-  reopeningDate: string | null
-  closingDate: string | null
   createdAt: string
 }
 

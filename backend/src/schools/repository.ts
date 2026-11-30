@@ -29,9 +29,6 @@ export interface SchoolProfile {
   logoUrl: string | null
   logoUpdatedAt: Date | null
   profileComplete: boolean
-  /** School operational session boundaries (school-local calendar dates). */
-  reopeningDate: string | null
-  closingDate: string | null
   createdAt: Date
 }
 

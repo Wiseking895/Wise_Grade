@@ -26,7 +26,7 @@ export function SessionLoadingScreen() {
 }
 
 export default function ProtectedRoute({ children }: { children: ReactNode }) {
-  const { status, user, refresh } = useAuth()
+  const { status, user, refresh, errorKind } = useAuth()
   const location = useLocation()
 
   if (status === 'loading') {
@@ -36,7 +36,11 @@ export default function ProtectedRoute({ children }: { children: ReactNode }) {
   if (status === 'error') {
     return (
       <AuthRecoveryScreen
-        message="We could not confirm your session because Wise Grade could not reach the server. Check your connection and try again."
+        message={
+          errorKind === 'server'
+            ? 'Wise Grade is having a problem on the server, so we could not confirm your session. Try again shortly.'
+            : 'We could not confirm your session because Wise Grade could not reach the server. Check your connection and try again.'
+        }
         onRetry={refresh}
       />
     )
@@ -83,7 +87,7 @@ export function PlatformProtectedRoute({
 }: {
   children: ReactNode
 }) {
-  const { status, user, refresh } = useAuth()
+  const { status, user, refresh, errorKind } = useAuth()
   const location = useLocation()
 
   if (status === 'loading') {
@@ -93,7 +97,11 @@ export function PlatformProtectedRoute({
   if (status === 'error') {
     return (
       <AuthRecoveryScreen
-        message="We could not confirm your session because Wise Grade could not reach the server. Check your connection and try again."
+        message={
+          errorKind === 'server'
+            ? 'Wise Grade is having a problem on the server, so we could not confirm your session. Try again shortly.'
+            : 'We could not confirm your session because Wise Grade could not reach the server. Check your connection and try again.'
+        }
         onRetry={refresh}
       />
     )

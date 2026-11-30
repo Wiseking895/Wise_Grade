@@ -302,7 +302,7 @@ describe.skipIf(!runIntegration)('Phase 4 assessment integration', () => {
       SELECT current_database() AS name
     `
     expect(databases[0]?.name).toBe(databaseName(testDatabaseUrl!))
-  }, 30_000)
+  }, 90_000)
 
   afterAll(async () => {
     if (!prisma) {

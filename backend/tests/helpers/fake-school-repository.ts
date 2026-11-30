@@ -120,6 +120,10 @@ function clean(value: string): string {
  */
 export class FakeSchoolRepository implements SchoolRepository {
   readonly profiles = new Map<string, SchoolProfile>()
+  readonly sessionDates = new Map<
+    string,
+    { reopeningDate: string | null; closingDate: string | null }
+  >()
   readonly logos = new Map<
     string,
     { storageKey: string; mimeType: string; updatedAt: Date }
@@ -183,8 +187,6 @@ export class FakeSchoolRepository implements SchoolRepository {
       logoUrl,
       logoUpdatedAt,
       profileComplete: Boolean(logoUrl && phone && address && landmark),
-      reopeningDate: null,
-      closingDate: null,
       createdAt: new Date(),
     }
 
@@ -206,9 +208,8 @@ export class FakeSchoolRepository implements SchoolRepository {
     reopeningDate: string | null,
     closingDate: string | null,
   ): void {
-    const profile = this.requireProfile(schoolId)
-    profile.reopeningDate = reopeningDate
-    profile.closingDate = closingDate
+    this.requireProfile(schoolId)
+    this.sessionDates.set(schoolId, { reopeningDate, closingDate })
     this.auth.setSchoolClosingDate(schoolId, closingDate)
   }
 
@@ -997,13 +998,18 @@ export class FakeSchoolRepository implements SchoolRepository {
     schoolId: string,
   ): Promise<SchoolSessionSettings | null> {
     const profile = this.profiles.get(schoolId)
+    const dates = this.sessionDates.get(schoolId) ?? {
+      reopeningDate: null,
+      closingDate: null,
+    }
+
     return profile
       ? {
           schoolId: profile.id,
           schoolName: profile.name,
           currentAcademicYearName: this.currentYearName(schoolId),
-          reopeningDate: profile.reopeningDate,
-          closingDate: profile.closingDate,
+          reopeningDate: dates.reopeningDate,
+          closingDate: dates.closingDate,
           lastUpdatedAt: null,
           lastUpdatedByUserId: null,
           lastUpdatedByName: null,
@@ -1025,14 +1031,18 @@ export class FakeSchoolRepository implements SchoolRepository {
       )
     }
 
-    const previousReopeningDate = profile.reopeningDate
-    const previousClosingDate = profile.closingDate
-    profile.reopeningDate = input.reopeningDate
-    profile.closingDate = input.closingDate
+    const previous = this.sessionDates.get(schoolId) ?? {
+      reopeningDate: null,
+      closingDate: null,
+    }
+    this.sessionDates.set(schoolId, {
+      reopeningDate: input.reopeningDate,
+      closingDate: input.closingDate,
+    })
 
     this.record(schoolId, audit, 'SCHOOL_SESSION_UPDATED', 'School', schoolId, {
-      previousReopeningDate,
-      previousClosingDate,
+      previousReopeningDate: previous.reopeningDate,
+      previousClosingDate: previous.closingDate,
       reopeningDate: input.reopeningDate,
       closingDate: input.closingDate,
     })
@@ -2284,9 +2294,10 @@ export class FakeSchoolRepository implements SchoolRepository {
   }): IssuedSubjectTeacherInvitation {
     const now = new Date()
     const profile = this.requireProfile(input.schoolId)
+    const closingDate = this.sessionDates.get(input.schoolId)?.closingDate ?? null
 
     // Access codes require a configured, still-open school session.
-    if (!profile.closingDate) {
+    if (!closingDate) {
       throw new HttpError(
         409,
         'The school closing date has not been configured yet. Ask a school administrator to set the school session dates before issuing subject-teacher access codes.',
@@ -2296,7 +2307,7 @@ export class FakeSchoolRepository implements SchoolRepository {
     }
 
     if (
-      isSchoolSessionClosed(now, profile.closingDate, profile.timezone)
+      isSchoolSessionClosed(now, closingDate, profile.timezone)
     ) {
       throw new HttpError(
         409,
@@ -2344,8 +2355,8 @@ export class FakeSchoolRepository implements SchoolRepository {
       email: input.identity.email,
       phone: input.identity.phone,
       status: 'PENDING',
-      expiresAt: closingDateBoundary(profile.closingDate),
-      closingDate: profile.closingDate,
+      expiresAt: closingDateBoundary(closingDate),
+      closingDate,
       usedAt: null,
       revokedAt: null,
       reissuedFromId: input.reissuedFromId ?? null,

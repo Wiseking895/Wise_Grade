@@ -49,13 +49,17 @@ const LOADING: AuthState = {
  * Authentication could not be resolved because the API was unreachable or
  * returned a server error. This is deliberately distinct from `anonymous`: a
  * temporary outage must not look like "you are signed out" and must never send
- * the user through a sign-in they do not need.
+ * the user through a sign-in they do not need. `errorKind` keeps a network
+ * failure (status 0) distinct from a genuine 5xx.
  */
-const ERROR_STATE: AuthState = {
-  status: 'error',
-  user: null,
-  memberships: [],
-  subjectSession: null,
+function errorState(errorKind: 'network' | 'server'): AuthState {
+  return {
+    status: 'error',
+    user: null,
+    memberships: [],
+    subjectSession: null,
+    errorKind,
+  }
 }
 
 /**
@@ -74,13 +78,13 @@ async function loadAuthState(): Promise<AuthState> {
     }
   } catch (error) {
     if (!(error instanceof ApiError)) {
-      return ERROR_STATE
+      return errorState('network')
     }
 
     // A network failure or 5xx means the account state is unknown. Do not
     // pretend the user is anonymous.
     if (error.status === 0 || error.status >= 500) {
-      return ERROR_STATE
+      return errorState(error.status === 0 ? 'network' : 'server')
     }
 
     // Only a 401 means "no account session". A 403 (for example a required
@@ -113,7 +117,7 @@ async function loadAuthState(): Promise<AuthState> {
     }
 
     if (error instanceof ApiError && (error.status === 0 || error.status >= 500)) {
-      return ERROR_STATE
+      return errorState(error.status === 0 ? 'network' : 'server')
     }
 
     return ANONYMOUS

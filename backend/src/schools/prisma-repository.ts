@@ -84,6 +84,28 @@ function normalizeAdmissionNumber(value: string): string {
   return normalizePupilAdmissionNumber(value)
 }
 
+/**
+ * The exact School columns the profile read maps. `getSchoolProfile` uses this
+ * explicit select (never a full object) so a future additive migration never
+ * breaks the dashboard profile load before that migration is applied. Session
+ * dates are read separately by `getSchoolSessionSettings`.
+ */
+const SCHOOL_PROFILE_SELECT = {
+  id: true,
+  name: true,
+  slug: true,
+  email: true,
+  phone: true,
+  address: true,
+  landmark: true,
+  timezone: true,
+  isActive: true,
+  logoObjectKey: true,
+  logoMimeType: true,
+  logoUpdatedAt: true,
+  createdAt: true,
+} as const
+
 function mapSchool(school: {
   id: string
   name: string
@@ -97,8 +119,6 @@ function mapSchool(school: {
   logoObjectKey: string | null
   logoMimeType: string | null
   logoUpdatedAt: Date | null
-  reopeningDate: Date | null
-  closingDate: Date | null
   createdAt: Date
 }): SchoolProfile {
   return {
@@ -114,8 +134,6 @@ function mapSchool(school: {
     logoUrl: schoolLogoUrl(school.id, school.logoUpdatedAt),
     logoUpdatedAt: school.logoUpdatedAt,
     profileComplete: isSchoolIdentityComplete(school),
-    reopeningDate: school.reopeningDate ? dateOnly(school.reopeningDate) : null,
-    closingDate: school.closingDate ? dateOnly(school.closingDate) : null,
     createdAt: school.createdAt,
   }
 }
@@ -540,7 +558,10 @@ async function recordAudit(
 }
 
 async function findSchoolOrThrow(tx: Tx, schoolId: string) {
-  const school = await tx.school.findUnique({ where: { id: schoolId } })
+  const school = await tx.school.findUnique({
+    where: { id: schoolId },
+    select: { id: true, name: true },
+  })
 
   if (!school) {
     throw new HttpError(404, 'School not found')
@@ -1897,6 +1918,7 @@ export function createPrismaSchoolRepository(): SchoolRepository {
     async getSchoolProfile(schoolId: string): Promise<SchoolProfile | null> {
       const school = await getPrismaClient().school.findUnique({
         where: { id: schoolId },
+        select: SCHOOL_PROFILE_SELECT,
       })
 
       return school ? mapSchool(school) : null
@@ -1956,7 +1978,15 @@ export function createPrismaSchoolRepository(): SchoolRepository {
       const prisma = getPrismaClient()
 
       return prisma.$transaction(async (tx) => {
-        const existing = await findSchoolOrThrow(tx, schoolId)
+        const existing = await tx.school.findFirst({
+          where: { id: schoolId },
+          select: { id: true, name: true, reopeningDate: true, closingDate: true },
+        })
+
+        if (!existing) {
+          throw new HttpError(404, 'School not found')
+        }
+
         const reopeningDate = parseDate(input.reopeningDate)
         const closingDate = parseDate(input.closingDate)
 

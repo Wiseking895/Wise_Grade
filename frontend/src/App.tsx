@@ -61,13 +61,17 @@ import SchoolSessionSettingsPage from './pages/dashboard/SchoolSessionSettingsPa
 import { SchoolProvider } from './schools/SchoolProvider'
 
 function AppContent() {
-  const { status, refresh } = useAuth()
+  const { status, refresh, errorKind } = useAuth()
 
   if (status === 'error') {
     return (
       <>
         <AuthRecoveryScreen
-          message="We could not load your account because Wise Grade could not reach the server. Check your internet connection and try again."
+          message={
+            errorKind === 'server'
+              ? 'Wise Grade is having a problem on the server. This is not a connection problem on your device. Try again shortly.'
+              : 'We could not load your account because Wise Grade could not reach the server. Check your internet connection and try again.'
+          }
           onRetry={refresh}
         />
         <GlobalApiErrorBanner />

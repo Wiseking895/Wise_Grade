@@ -110,6 +110,12 @@ export interface AuthState {
   memberships: Membership[]
   /** Present only for a restricted subject-teacher access-code session. */
   subjectSession: SubjectSession | null
+  /**
+   * Distinguishes an unreachable API (a network failure) from a server error,
+   * so the recovery screen never blames the user's connection for a 5xx. Set
+   * only while `status === 'error'`.
+   */
+  errorKind?: 'network' | 'server'
 }
 
 export const ROLE_LABELS: Record<SchoolRole, string> = {
