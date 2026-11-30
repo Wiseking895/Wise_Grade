@@ -4322,7 +4322,13 @@ export function createPrismaSchoolRepository(): SchoolRepository {
           orderBy: { sortOrder: 'asc' },
         }),
         prisma.pupilSubjectScore.findMany({
-          where: { schoolId, pupilId },
+          where: {
+            schoolId,
+            pupilId,
+            // Only scores belonging to an accepted result submission are
+            // finalized. Drafts and returned submissions never contribute.
+            resultSubmission: { is: { status: 'ACCEPTED' } },
+          },
           select: {
             classId: true,
             subjectId: true,

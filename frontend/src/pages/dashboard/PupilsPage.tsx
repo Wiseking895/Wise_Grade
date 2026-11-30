@@ -1,12 +1,11 @@
 import {
-  Archive,
+  ArrowRightLeft,
   Camera,
   Eye,
   Pencil,
   Plus,
   Search,
   UserRound,
-  ArrowRightLeft,
 } from 'lucide-react'
 import {
   useCallback,
@@ -14,7 +13,7 @@ import {
   useState,
   type FormEvent,
 } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import FormField from '../../components/FormField'
 import PupilPhotoField from '../../components/PupilPhotoField'
 import { ApiError, apiAssetUrl } from '../../lib/api'
@@ -127,6 +126,7 @@ function isPupilDuplicateConflictMeta(
 export default function PupilsPage() {
   const { schoolId, isAdmin, role } = useSchool()
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
   // Pupil records are owned by the assigned class teacher. School
   // administrators and subject teachers have read-only visibility.
   const canManagePupils = role === 'CLASS_TEACHER'
@@ -514,6 +514,43 @@ export default function PupilsPage() {
     setMoveOpen(true)
   }
 
+  // The Pupil Session page opens the edit/move forms by navigating back with
+  // ?edit=<pupilId> or ?move=<pupilId>, keeping one workflow instead of two.
+  // Deferred to the next tick so opening a dialog never runs synchronously
+  // inside the effect (which would cascade renders).
+  useEffect(() => {
+    const editId = searchParams.get('edit')
+    const moveId = searchParams.get('move')
+
+    if (formOpen || moveOpen || (!editId && !moveId)) return
+
+    const editTarget = editId
+      ? pupils.find((pupil) => pupil.id === editId)
+      : undefined
+    const moveTarget = moveId
+      ? pupils.find((pupil) => pupil.id === moveId)
+      : undefined
+
+    if (!editTarget && !moveTarget) return
+
+    const handle = window.setTimeout(() => {
+      if (editTarget) openEdit(editTarget)
+      if (moveTarget) openMove(moveTarget)
+
+      setSearchParams(
+        (current) => {
+          current.delete('edit')
+          current.delete('move')
+          return current
+        },
+        { replace: true },
+      )
+    }, 0)
+
+    return () => window.clearTimeout(handle)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams, pupils, formOpen, moveOpen])
+
   async function confirmMove() {
     if (!schoolId || !movingPupil) return
 
@@ -564,10 +601,10 @@ export default function PupilsPage() {
         title="Pupils"
         description={
           isAdmin
-            ? 'Read-only view of pupil records. School administrators can manage profile photographs; registration, editing and class moves are performed by the assigned class teacher.'
+            ? 'Select a pupil to open their Pupil Session. School administrators can manage profile photographs; registration, editing and class moves are performed by the assigned class teacher.'
             : canManagePupils
-              ? 'Register pupils, search the roll, and move pupils between classes through auditable enrollments.'
-              : 'Pupils currently enrolled in the classes assigned to you. Subject teachers have read-only access.'
+              ? 'Select a pupil to open their Pupil Session, or register a new pupil. Search by name or admission number.'
+              : 'Pupils currently enrolled in the classes assigned to you. Select one to open their Pupil Session.'
         }
         actions={
           canManagePupils ? (
@@ -712,153 +749,107 @@ export default function PupilsPage() {
 
       {!loading && pupils.length > 0 ? (
         <Panel className="overflow-hidden p-0">
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[1000px] text-left text-sm">
-              <thead className="border-b border-slate-200 bg-gradely-light text-xs font-semibold tracking-wide text-gradely-muted uppercase">
-                <tr>
-                  <th scope="col" className="px-3 py-3">
-                    Pupil
-                  </th>
-                  <th scope="col" className="px-3 py-3">
-                    Admission no.
-                  </th>
-                  <th scope="col" className="px-3 py-3">
-                    Class
-                  </th>
-                  <th scope="col" className="px-3 py-3">
-                    Gender
-                  </th>
-                  <th scope="col" className="px-3 py-3">
-                    Date of birth
-                  </th>
-                  <th scope="col" className="px-3 py-3">
-                    Status
-                  </th>
-                  <th scope="col" className="px-3 py-3 text-right">
-                    Actions
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {pupils.map((pupil) => (
-                  <tr key={pupil.id} className="align-middle">
-                    <td className="px-3 py-3">
-                      <div className="flex items-center gap-3">
-                        <div className="flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-full border border-slate-200 bg-gradely-light">
-                          {pupil.photoUrl ? (
-                            <img
-                              src={apiAssetUrl(pupil.photoUrl)}
-                              alt=""
-                              crossOrigin="use-credentials"
-                              className="h-full w-full object-cover"
-                            />
-                          ) : (
-                            <UserRound
-                              aria-hidden="true"
-                              className="size-5 text-gradely-muted"
-                            />
-                          )}
-                        </div>
-                        <div className="min-w-0">
-                          <p className="font-semibold text-gradely-text">
-                            {pupilName(pupil)}
-                          </p>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="px-3 py-3 font-mono text-xs whitespace-nowrap text-gradely-muted">
-                      {pupil.admissionNumber}
-                    </td>
-                    <td className="px-3 py-3 whitespace-nowrap text-gradely-muted">
-                      {pupil.currentClassName ?? 'Not enrolled'}
-                    </td>
-                    <td className="px-3 py-3 whitespace-nowrap text-gradely-muted">
-                      {pupil.gender ? statusLabel(pupil.gender) : '—'}
-                    </td>
-                    <td className="px-3 py-3 whitespace-nowrap text-gradely-muted">
-                      {formatDate(pupil.dateOfBirth)}
-                    </td>
-                    <td className="px-3 py-3 whitespace-nowrap">
-                      <Badge
-                        tone={
-                          pupil.status === 'ACTIVE'
-                            ? 'success'
-                            : pupil.status === 'ARCHIVED'
-                              ? 'warning'
-                              : 'neutral'
-                        }
+          <div className="grid gap-4 p-4 sm:grid-cols-2 xl:grid-cols-3">
+            {pupils.map((pupil) => {
+              const status =
+                pupil.status === 'ACTIVE'
+                  ? {
+                      label: 'Active',
+                      dot: 'bg-gradely-green',
+                      ring: 'ring-gradely-green/30',
+                    }
+                  : pupil.status === 'ARCHIVED'
+                    ? {
+                        label: 'Withdrawn',
+                        dot: 'bg-red-500',
+                        ring: 'ring-red-500/30',
+                      }
+                    : {
+                        label: 'Suspended',
+                        dot: 'bg-gradely-gold',
+                        ring: 'ring-gradely-gold/40',
+                      }
+
+              return (
+                <article
+                  key={pupil.id}
+                  className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm transition shadow-slate-200/50 hover:border-gradely-blue/40"
+                >
+                  <div className="flex items-center gap-3">
+                    <div
+                      className={`relative flex size-14 shrink-0 items-center justify-center overflow-hidden rounded-full bg-gradely-light ring-2 ${status.ring}`}
+                    >
+                      {pupil.photoUrl ? (
+                        <img
+                          src={apiAssetUrl(pupil.photoUrl)}
+                          alt={pupilName(pupil)}
+                          crossOrigin="use-credentials"
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <UserRound
+                          aria-hidden="true"
+                          className="size-7 text-gradely-muted"
+                        />
+                      )}
+                      <span
+                        role="img"
+                        aria-label={`Status: ${status.label}`}
+                        title={`Status: ${status.label}`}
+                        className={`absolute right-0 top-0 size-3.5 rounded-full border-2 border-white ${status.dot}`}
+                      />
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <h3 className="truncate text-base font-bold text-gradely-text">
+                        {pupilName(pupil)}
+                      </h3>
+                      <p className="mt-0.5 flex items-center gap-1.5 text-xs font-medium text-gradely-muted">
+                        <span
+                          aria-hidden="true"
+                          className={`size-2 rounded-full ${status.dot}`}
+                        />
+                        {status.label}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      className="flex-1"
+                      onClick={() => navigate(`/dashboard/pupils/${pupil.id}`)}
+                    >
+                      <Eye aria-hidden="true" className="size-3.5" />
+                      View
+                    </Button>
+                    {canManagePupils ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="flex-1"
+                        onClick={() => openEdit(pupil)}
                       >
-                        {statusLabel(pupil.status)}
-                      </Badge>
-                    </td>
-                    <td className="px-3 py-3">
-                      <div className="flex items-center justify-end gap-1 whitespace-nowrap">
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          className="px-1"
-                          onClick={() => navigate(`/dashboard/pupils/${pupil.id}`)}
-                        >
-                          <Eye aria-hidden="true" className="size-3.5" />
-                          View
-                        </Button>
-                        {canManagePhotos ? (
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="px-1"
-                            onClick={() => openPhoto(pupil)}
-                          >
-                            <Camera aria-hidden="true" className="size-3.5" />
-                            Photo
-                          </Button>
-                        ) : null}
-                        {canManagePupils ? (
-                          <>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="px-1"
-                              onClick={() => openEdit(pupil)}
-                            >
-                              <Pencil aria-hidden="true" className="size-3.5" />
-                              Edit
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="px-1"
-                              onClick={() => openMove(pupil)}
-                              disabled={pupil.status === 'ARCHIVED'}
-                            >
-                              <ArrowRightLeft
-                                aria-hidden="true"
-                                className="size-3.5"
-                              />
-                              Move
-                            </Button>
-                            {pupil.status !== 'ARCHIVED' ? (
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                className="px-1"
-                                onClick={() => setPendingArchive(pupil)}
-                              >
-                                <Archive
-                                  aria-hidden="true"
-                                  className="size-3.5"
-                                />
-                                Archive
-                              </Button>
-                            ) : null}
-                          </>
-                        ) : null}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                        <Pencil aria-hidden="true" className="size-3.5" />
+                        Edit
+                      </Button>
+                    ) : null}
+                    {canManagePhotos ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="flex-1"
+                        onClick={() => openPhoto(pupil)}
+                      >
+                        <Camera aria-hidden="true" className="size-3.5" />
+                        Photo
+                      </Button>
+                    ) : null}
+                  </div>
+                </article>
+              )
+            })}
           </div>
 
           <div className="flex flex-col gap-2 border-t border-slate-200 px-4 py-3 text-sm text-gradely-muted sm:flex-row sm:items-center sm:justify-between">

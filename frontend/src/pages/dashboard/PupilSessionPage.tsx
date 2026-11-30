@@ -6,16 +6,15 @@ import {
   GraduationCap,
   HeartHandshake,
   Pencil,
+  Search,
   ShieldCheck,
   Sparkles,
   UserRound,
+  Users,
 } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
-import {
-  ApiError,
-  apiAssetUrl,
-} from '../../lib/api'
+import { ApiError, apiAssetUrl } from '../../lib/api'
 import { apiErrorMessage } from '../../lib/api-error-message'
 import {
   Badge,
@@ -32,11 +31,13 @@ import {
   archivePupil,
   getPupil,
   getPupilPerformanceHistory,
+  listPupils,
   removePupilPhoto,
   updatePupil,
   uploadPupilPhoto,
 } from '../../schools/api'
 import type {
+  Pupil,
   PupilDetail,
   PupilPerformanceHistory,
   PupilStatus,
@@ -60,7 +61,7 @@ function StatusDot({ status }: { status: PupilStatus }) {
       role="status"
       aria-label={`Status: ${meta.label}`}
       title={`Status: ${meta.label}`}
-      className={`absolute right-3 top-3 flex items-center gap-1.5 rounded-full border border-white bg-white/90 px-2 py-0.5 text-[11px] font-semibold text-gradely-text shadow-sm`}
+      className="absolute right-3 top-3 z-10 flex items-center gap-1.5 rounded-full border border-white bg-white/95 px-2 py-0.5 text-[11px] font-semibold text-gradely-text shadow-sm"
     >
       <span className={`size-2.5 rounded-full ${meta.dot}`} />
       {meta.label}
@@ -68,12 +69,170 @@ function StatusDot({ status }: { status: PupilStatus }) {
   )
 }
 
-type Section =
-  | 'overview'
-  | 'performance'
-  | 'attitude'
-  | 'interest'
-  | 'conduct'
+/** Compact search-and-switch control shown above the pupil card. */
+function PupilSwitcher({
+  schoolId,
+  currentPupilId,
+}: {
+  schoolId: string
+  currentPupilId: string
+}) {
+  const navigate = useNavigate()
+  const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const [results, setResults] = useState<Pupil[]>([])
+  const [loading, setLoading] = useState(false)
+  const [loaded, setLoaded] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!open || !schoolId) return
+
+    let cancelled = false
+    const handle = window.setTimeout(async () => {
+      setLoading(true)
+
+      try {
+        const response = await listPupils(schoolId, {
+          q: query.trim() || undefined,
+          pageSize: 50,
+        })
+
+        if (!cancelled) {
+          setResults(response.pupils)
+          setError(null)
+          setLoaded(true)
+        }
+      } catch (cause) {
+        if (!cancelled) {
+          setError(apiErrorMessage(cause, 'Could not load pupils.'))
+        }
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
+    }, 200)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(handle)
+    }
+  }, [open, query, schoolId])
+
+  function select(pupil: Pupil) {
+    setOpen(false)
+    setQuery('')
+    navigate(`/dashboard/pupils/${pupil.id}`)
+  }
+
+  return (
+    <div className="relative">
+      <Button
+        variant="secondary"
+        aria-expanded={open}
+        aria-haspopup="listbox"
+        onClick={() => setOpen((current) => !current)}
+      >
+        <Users aria-hidden="true" className="size-4" />
+        Switch pupil
+      </Button>
+
+      {open ? (
+        <div className="absolute left-0 z-30 mt-2 w-[min(22rem,calc(100vw-2rem))] rounded-2xl border border-slate-200 bg-white p-3 shadow-xl">
+          <label
+            htmlFor="pupil-switch-search"
+            className="block text-xs font-semibold text-gradely-text"
+          >
+            Find a pupil
+          </label>
+          <div className="mt-1.5 flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-2.5">
+            <Search aria-hidden="true" className="size-4 text-gradely-muted" />
+            <input
+              id="pupil-switch-search"
+              autoFocus
+              type="search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') setOpen(false)
+              }}
+              placeholder="Name or admission number"
+              className="w-full bg-transparent py-2 text-sm focus:outline-none"
+            />
+          </div>
+
+          {loading ? (
+            <p className="mt-3 text-xs text-gradely-muted">Searching…</p>
+          ) : null}
+          {error ? (
+            <p role="alert" className="mt-3 text-xs font-medium text-red-700">
+              {error}
+            </p>
+          ) : null}
+
+          <ul role="listbox" className="mt-2 max-h-72 space-y-1 overflow-y-auto">
+            {results.map((pupil) => {
+              const meta = STATUS_META[pupil.status]
+
+              return (
+                <li key={pupil.id}>
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={pupil.id === currentPupilId}
+                    onClick={() => select(pupil)}
+                    className={`flex w-full items-center gap-2.5 rounded-xl px-2 py-2 text-left text-sm transition-colors hover:bg-gradely-light ${
+                      pupil.id === currentPupilId ? 'bg-gradely-light' : ''
+                    }`}
+                  >
+                    <span className="relative flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-gradely-light">
+                      {pupil.photoUrl ? (
+                        <img
+                          src={apiAssetUrl(pupil.photoUrl)}
+                          alt=""
+                          crossOrigin="use-credentials"
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <UserRound
+                          aria-hidden="true"
+                          className="size-4 text-gradely-muted"
+                        />
+                      )}
+                      <span
+                        aria-hidden="true"
+                        title={meta.label}
+                        className={`absolute right-0 top-0 size-2.5 rounded-full border border-white ${meta.dot}`}
+                      />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate font-semibold text-gradely-text">
+                        {pupilName(pupil)}
+                      </span>
+                      <span className="block truncate text-xs text-gradely-muted">
+                        {pupil.admissionNumber}
+                        {pupil.currentClassName
+                          ? ` · ${pupil.currentClassName}`
+                          : ''}
+                      </span>
+                    </span>
+                  </button>
+                </li>
+              )
+            })}
+          </ul>
+
+          {loaded && !loading && results.length === 0 ? (
+            <p className="mt-2 px-2 text-xs text-gradely-muted">
+              No pupils match this search.
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+type Section = 'overview' | 'performance'
 
 export default function PupilSessionPage() {
   const { schoolId, role } = useSchool()
@@ -102,17 +261,19 @@ export default function PupilSessionPage() {
 
   const [statusBusy, setStatusBusy] = useState(false)
 
-  const canManage =
-    role === 'CLASS_TEACHER' || role === 'SCHOOL_ADMIN'
+  const canManage = role === 'CLASS_TEACHER' || role === 'SCHOOL_ADMIN'
 
   const load = useCallback(async () => {
     if (!schoolId || !pupilId) return
+
+    setLoading(true)
 
     try {
       const { pupil: result } = await getPupil(schoolId, pupilId)
       setPupil(result)
       setError(null)
     } catch (cause) {
+      setPupil(null)
       setError(apiErrorMessage(cause, 'Could not load this pupil.'))
     } finally {
       setLoading(false)
@@ -120,7 +281,12 @@ export default function PupilSessionPage() {
   }, [schoolId, pupilId])
 
   useEffect(() => {
+    // The route parameter is the single source of truth for the selected pupil.
     // eslint-disable-next-line react-hooks/set-state-in-effect
+    setSection('overview')
+    setPerformance(null)
+    setPerformanceError(null)
+    setPendingPhoto(null)
     void load()
   }, [load])
 
@@ -174,6 +340,13 @@ export default function PupilSessionPage() {
     } finally {
       setPhotoBusy(false)
     }
+  }
+
+  function discardPhoto() {
+    if (pendingPhoto) {
+      URL.revokeObjectURL(pendingPhoto.previewUrl)
+    }
+    setPendingPhoto(null)
   }
 
   async function removePhoto() {
@@ -256,13 +429,21 @@ export default function PupilSessionPage() {
 
   const meta = STATUS_META[pupil.status]
   const fullName = pupilName(pupil)
+  const firstEnrollment = [...pupil.enrollments].sort((a, b) =>
+    a.startedOn.localeCompare(b.startedOn),
+  )[0]
 
   return (
     <div className="space-y-6">
-      <Button variant="ghost" onClick={() => navigate('/dashboard/pupils')}>
-        <ArrowLeft aria-hidden="true" className="size-4" />
-        Back to pupils
-      </Button>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Button variant="ghost" onClick={() => navigate('/dashboard/pupils')}>
+          <ArrowLeft aria-hidden="true" className="size-4" />
+          All pupils
+        </Button>
+        {schoolId ? (
+          <PupilSwitcher schoolId={schoolId} currentPupilId={pupil.id} />
+        ) : null}
+      </div>
 
       {/* Pupil profile card */}
       <section className="relative overflow-hidden rounded-3xl border border-slate-200 bg-gradely-white shadow-sm">
@@ -270,57 +451,66 @@ export default function PupilSessionPage() {
           aria-hidden="true"
           className="h-1.5 bg-gradient-to-r from-gradely-navy via-gradely-blue to-gradely-green"
         />
-        <div className="p-6 sm:p-8">
+        <div className="p-5 pt-10 sm:p-8 sm:pt-10">
           <StatusDot status={pupil.status} />
 
-          <div className="flex flex-col items-center gap-6 sm:flex-row sm:items-center">
-            <div className="relative flex size-40 shrink-0 items-center justify-center overflow-hidden rounded-2xl border border-slate-200 bg-gradely-light">
-              {pupil.photoUrl ? (
-                <img
-                  src={apiAssetUrl(pupil.photoUrl)}
-                  alt={fullName}
-                  crossOrigin="use-credentials"
-                  className="h-full w-full object-cover"
-                />
-              ) : (
-                <UserRound
-                  aria-hidden="true"
-                  className="size-20 text-gradely-muted"
-                />
-              )}
+          <div className="grid gap-6 lg:grid-cols-[10rem_minmax(0,1fr)] xl:grid-cols-[10rem_minmax(0,1fr)_19rem] xl:items-start">
+            {/* Exactly one photograph for the whole card. */}
+            <div className="mx-auto w-32 sm:w-40 lg:mx-0">
+              <div className="relative flex aspect-[4/5] w-full items-center justify-center overflow-hidden rounded-2xl border border-slate-200 bg-gradely-light">
+                {pendingPhoto ? (
+                  <img
+                    src={pendingPhoto.previewUrl}
+                    alt={`New photograph of ${fullName}`}
+                    className="h-full w-full object-cover"
+                  />
+                ) : pupil.photoUrl ? (
+                  <img
+                    src={apiAssetUrl(pupil.photoUrl)}
+                    alt={fullName}
+                    crossOrigin="use-credentials"
+                    className="h-full w-full object-cover"
+                  />
+                ) : (
+                  <UserRound
+                    aria-hidden="true"
+                    className="size-16 text-gradely-muted"
+                  />
+                )}
+              </div>
             </div>
 
-            <div className="min-w-0 flex-1 text-center sm:text-left">
-              <h1 className="text-2xl font-extrabold tracking-tight text-gradely-navy">
+            <div className="min-w-0 text-center lg:text-left">
+              <h1 className="text-2xl font-extrabold tracking-tight text-gradely-navy sm:text-3xl">
                 {fullName}
               </h1>
-              <div className="mt-2 flex flex-wrap items-center justify-center gap-2 sm:justify-start">
+              <div className="mt-2 flex flex-wrap items-center justify-center gap-2 lg:justify-start">
                 <Badge tone={meta.tone}>{meta.label}</Badge>
                 {pupil.currentClassName ? (
-                  <span className="text-sm text-gradely-muted">
+                  <span className="text-sm font-medium text-gradely-muted">
                     {pupil.currentClassName}
                   </span>
                 ) : null}
               </div>
 
-              <dl className="mt-4 grid grid-cols-2 gap-x-6 gap-y-3 text-sm sm:grid-cols-3">
-                <div>
+              <dl className="mt-5 grid grid-cols-2 gap-x-6 gap-y-4 text-left text-sm sm:grid-cols-3">
+                <div className="min-w-0">
                   <dt className="text-xs font-semibold uppercase tracking-wide text-gradely-muted">
                     Admission No.
                   </dt>
-                  <dd className="font-medium text-gradely-text">
+                  <dd className="truncate font-medium text-gradely-text">
                     {pupil.admissionNumber}
                   </dd>
                 </div>
-                <div>
+                <div className="min-w-0">
                   <dt className="text-xs font-semibold uppercase tracking-wide text-gradely-muted">
                     Gender
                   </dt>
                   <dd className="font-medium text-gradely-text">
-                    {pupil.gender ?? '—'}
+                    {pupil.gender ? titleCase(pupil.gender) : '—'}
                   </dd>
                 </div>
-                <div>
+                <div className="min-w-0">
                   <dt className="text-xs font-semibold uppercase tracking-wide text-gradely-muted">
                     Date of birth
                   </dt>
@@ -328,15 +518,25 @@ export default function PupilSessionPage() {
                     {formatDate(pupil.dateOfBirth)}
                   </dd>
                 </div>
-                <div>
+                <div className="min-w-0">
                   <dt className="text-xs font-semibold uppercase tracking-wide text-gradely-muted">
                     Current class
                   </dt>
-                  <dd className="font-medium text-gradely-text">
+                  <dd className="truncate font-medium text-gradely-text">
                     {pupil.currentClassName ?? 'Not enrolled'}
                   </dd>
                 </div>
-                <div>
+                <div className="min-w-0">
+                  <dt className="text-xs font-semibold uppercase tracking-wide text-gradely-muted">
+                    Admitted
+                  </dt>
+                  <dd className="font-medium text-gradely-text">
+                    {firstEnrollment
+                      ? formatDate(firstEnrollment.startedOn)
+                      : '—'}
+                  </dd>
+                </div>
+                <div className="min-w-0">
                   <dt className="text-xs font-semibold uppercase tracking-wide text-gradely-muted">
                     Registered
                   </dt>
@@ -348,23 +548,35 @@ export default function PupilSessionPage() {
             </div>
 
             {canManage ? (
-              <div className="shrink-0">
+              <div className="min-w-0 lg:col-span-2 xl:col-span-1">
                 <PupilPhotoField
                   pupilName={fullName}
                   currentUrl={pupil.photoUrl}
                   pending={pendingPhoto}
                   onChange={setPendingPhoto}
                   onRemoveSaved={() => void removePhoto()}
+                  disabled={photoBusy}
+                  hidePreview
                 />
                 {pendingPhoto ? (
-                  <Button
-                    type="button"
-                    className="mt-3 w-full"
-                    loading={photoBusy}
-                    onClick={() => void savePhoto()}
-                  >
-                    Save photograph
-                  </Button>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      loading={photoBusy}
+                      onClick={() => void savePhoto()}
+                    >
+                      Save photograph
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={discardPhoto}
+                    >
+                      Discard
+                    </Button>
+                  </div>
                 ) : null}
                 {photoError ? (
                   <p role="alert" className="mt-2 text-xs font-medium text-red-700">
@@ -383,24 +595,40 @@ export default function PupilSessionPage() {
           <ActionButton
             icon={ClipboardList}
             label="Assessment"
-            onClick={() => navigate('/dashboard/assessments/scores')}
+            onClick={() =>
+              navigate('/dashboard/assessments/scores', {
+                state: { pupilId: pupil.id, classId: pupil.currentClassId },
+              })
+            }
           />
           <ActionButton
             icon={Pencil}
             label="Edit"
-            onClick={() => navigate('/dashboard/pupils', { state: { editPupilId: pupil.id } })}
+            onClick={() =>
+              navigate(`/dashboard/pupils?edit=${pupil.id}`)
+            }
           />
           <ActionButton
             icon={HeartHandshake}
             label="Attitude"
-            active={section === 'attitude'}
-            onClick={() => navigate('/dashboard/attitude')}
+            onClick={() =>
+              navigate(
+                `/dashboard/attitude?pupilId=${pupil.id}${
+                  pupil.currentClassId ? `&classId=${pupil.currentClassId}` : ''
+                }`,
+              )
+            }
           />
           <ActionButton
             icon={Sparkles}
             label="Interest"
-            active={section === 'interest'}
-            onClick={() => navigate('/dashboard/interest')}
+            onClick={() =>
+              navigate(
+                `/dashboard/interest?pupilId=${pupil.id}${
+                  pupil.currentClassId ? `&classId=${pupil.currentClassId}` : ''
+                }`,
+              )
+            }
           />
         </div>
 
@@ -415,13 +643,19 @@ export default function PupilSessionPage() {
             icon={Archive}
             label="Withdraw"
             tone="danger"
+            disabled={pupil.status === 'ARCHIVED'}
             onClick={() => setWithdrawOpen(true)}
           />
           <ActionButton
             icon={ShieldCheck}
             label="Conduct"
-            active={section === 'conduct'}
-            onClick={() => navigate('/dashboard/conduct')}
+            onClick={() =>
+              navigate(
+                `/dashboard/conduct?pupilId=${pupil.id}${
+                  pupil.currentClassId ? `&classId=${pupil.currentClassId}` : ''
+                }`,
+              )
+            }
           />
         </div>
       </div>
@@ -440,15 +674,36 @@ export default function PupilSessionPage() {
                   : 'This pupil is suspended. Reactivate to restore enrolment.'}
               </p>
             </div>
-            <Button
-              variant="secondary"
-              loading={statusBusy}
-              onClick={() => void toggleStatus()}
-            >
-              {pupil.status === 'ACTIVE' ? 'Suspend pupil' : 'Reactivate pupil'}
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              {role === 'CLASS_TEACHER' ? (
+                <Button
+                  variant="secondary"
+                  onClick={() =>
+                    navigate(`/dashboard/pupils?move=${pupil.id}`)
+                  }
+                >
+                  Move class
+                </Button>
+              ) : null}
+              <Button
+                variant="secondary"
+                loading={statusBusy}
+                onClick={() => void toggleStatus()}
+              >
+                {pupil.status === 'ACTIVE'
+                  ? 'Suspend pupil'
+                  : 'Reactivate pupil'}
+              </Button>
+            </div>
           </div>
         </Panel>
+      ) : null}
+
+      {pupil.status === 'ARCHIVED' ? (
+        <p className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-800">
+          This pupil is withdrawn. Their profile, enrollments, scores and reports
+          are retained for historical records.
+        </p>
       ) : null}
 
       {/* Performance view */}
@@ -458,6 +713,7 @@ export default function PupilSessionPage() {
           loading={performanceLoading}
           error={performanceError}
           onRetry={() => void loadPerformance()}
+          onBack={() => setSection('overview')}
         />
       ) : null}
 
@@ -475,25 +731,32 @@ export default function PupilSessionPage() {
   )
 }
 
+function titleCase(value: string): string {
+  return value.charAt(0).toUpperCase() + value.slice(1).toLowerCase()
+}
+
 function ActionButton({
   icon: Icon,
   label,
   onClick,
   tone = 'default',
   active = false,
+  disabled = false,
 }: {
   icon: typeof GraduationCap
   label: string
   onClick: () => void
   tone?: 'default' | 'danger'
   active?: boolean
+  disabled?: boolean
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
       aria-pressed={active}
-      className={`flex w-full items-center gap-3 rounded-2xl border px-4 py-3 text-left text-sm font-semibold transition-colors ${
+      disabled={disabled}
+      className={`flex w-full items-center gap-3 rounded-2xl border px-4 py-3.5 text-left text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
         active
           ? 'border-gradely-blue bg-gradely-blue/10 text-gradely-navy'
           : tone === 'danger'
@@ -512,11 +775,13 @@ function PerformancePanel({
   loading,
   error,
   onRetry,
+  onBack,
 }: {
   performance: PupilPerformanceHistory | null
   loading: boolean
   error: string | null
   onRetry: () => void
+  onBack: () => void
 }) {
   const [detail, setDetail] = useState<{
     className: string
@@ -537,7 +802,13 @@ function PerformancePanel({
   if (!performance || performance.classes.length === 0) {
     return (
       <Panel>
-        <h2 className="text-lg font-bold text-gradely-text">Performance</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-lg font-bold text-gradely-text">Performance</h2>
+          <Button variant="ghost" size="sm" onClick={onBack}>
+            <ArrowLeft aria-hidden="true" className="size-4" />
+            Back
+          </Button>
+        </div>
         <p className="mt-2 text-sm text-gradely-muted">
           No academic performance history is available for this pupil yet.
         </p>
@@ -564,23 +835,29 @@ function PerformancePanel({
   return (
     <Panel>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-lg font-bold text-gradely-text">Performance</h2>
-        <span className="text-xs font-semibold uppercase tracking-wide text-gradely-muted">
-          Subjects / Av. Score for 3 Terms
-        </span>
+        <div>
+          <h2 className="text-lg font-bold text-gradely-text">Performance</h2>
+          <p className="text-xs font-semibold uppercase tracking-wide text-gradely-muted">
+            Subjects / Av. Score for 3 Terms
+          </p>
+        </div>
+        <Button variant="ghost" size="sm" onClick={onBack}>
+          <ArrowLeft aria-hidden="true" className="size-4" />
+          Back
+        </Button>
       </div>
 
-      <div className="mt-4 overflow-x-auto">
+      <div className="mt-4 max-w-full overflow-x-auto">
         <table className="w-full min-w-[640px] border-collapse text-sm">
           <thead>
             <tr>
-              <th className="sticky left-0 z-10 border border-slate-200 bg-gradely-light px-3 py-2 text-left font-semibold text-gradely-text">
+              <th className="sticky left-0 top-0 z-20 border border-slate-200 bg-gradely-light px-3 py-2 text-left font-semibold text-gradely-text">
                 Class
               </th>
               {subjectColumns.map((subject) => (
                 <th
                   key={subject.subjectId}
-                  className="border border-slate-200 bg-gradely-light px-3 py-2 text-left font-semibold text-gradely-text"
+                  className="sticky top-0 z-10 border border-slate-200 bg-gradely-light px-3 py-2 text-left font-semibold text-gradely-text"
                 >
                   {subject.subjectName}
                 </th>
@@ -600,10 +877,6 @@ function PerformancePanel({
                   const cell = cls.subjects.find(
                     (s) => s.subjectId === subject.subjectId,
                   )
-                  const value =
-                    cell && cell.average !== null
-                      ? `${cell.average} — ${cell.termCount} ${cell.termCount === 1 ? 'term' : 'terms'}`
-                      : '—'
 
                   return (
                     <td
@@ -623,11 +896,13 @@ function PerformancePanel({
                             })
                           }
                           className="font-semibold text-gradely-navy underline decoration-gradely-blue/30 underline-offset-2 hover:text-gradely-blue"
+                          title="View term scores"
                         >
-                          {cell.average}
+                          {cell.average.toFixed(1)} — {cell.termCount}{' '}
+                          {cell.termCount === 1 ? 'term' : 'terms'}
                         </button>
                       ) : (
-                        <span className="text-gradely-muted">{value}</span>
+                        <span className="text-gradely-muted">—</span>
                       )}
                     </td>
                   )
@@ -657,14 +932,15 @@ function PerformancePanel({
               <div key={term.academicTermId}>
                 <dt className="text-xs text-gradely-muted">{term.termName}</dt>
                 <dd className="font-medium text-gradely-text">
-                  {term.score ?? '—'}
+                  {term.score === null ? '—' : term.score.toFixed(1)}
                 </dd>
               </div>
             ))}
             <div>
-              <dt className="text-xs text-gradely-muted">Average</dt>
+              <dt className="text-xs text-gradely-muted">Three-term average</dt>
               <dd className="font-bold text-gradely-navy">
-                {detail.average} — {detail.termCount}{' '}
+                {detail.average === null ? '—' : detail.average.toFixed(1)} —{' '}
+                {detail.termCount}{' '}
                 {detail.termCount === 1 ? 'term' : 'terms'}
               </dd>
             </div>

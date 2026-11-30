@@ -29,6 +29,12 @@ interface PupilPhotoFieldProps {
   /** Removes the saved photograph through the API. */
   onRemoveSaved: () => void
   disabled?: boolean
+  /**
+   * Hides the small built-in preview. The Pupil Session card already renders
+   * the one canonical photograph, so the upload controls must not show a
+   * second copy of it.
+   */
+  hidePreview?: boolean
 }
 
 const FOCUS_OPTIONS: Array<{ value: CropFocus; label: string }> = [
@@ -44,6 +50,7 @@ export default function PupilPhotoField({
   onChange,
   onRemoveSaved,
   disabled = false,
+  hidePreview = false,
 }: PupilPhotoFieldProps) {
   const [raw, setRaw] = useState<{
     blob: Blob
@@ -237,12 +244,13 @@ export default function PupilPhotoField({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h3 className="text-sm font-bold text-gradely-text">
-            Profile photograph
+            {hidePreview ? 'Photograph actions' : 'Profile photograph'}
           </h3>
 
           <p className="mt-1 text-xs text-gradely-muted">
-            Printed at the top-right of the terminal report. PNG, JPEG or WebP;
-            the image is cropped to a portrait and compressed in your browser.
+            {hidePreview
+              ? 'Choose a photograph or take a new one. It is cropped to a portrait and compressed in your browser.'
+              : 'Printed at the top-right of the terminal report. PNG, JPEG or WebP; the image is cropped to a portrait and compressed in your browser.'}
           </p>
         </div>
 
@@ -252,40 +260,59 @@ export default function PupilPhotoField({
       </div>
 
       <div className="mt-4 flex flex-col gap-4 sm:flex-row">
-        <div className="relative w-32 shrink-0 overflow-hidden rounded-xl border border-slate-200 bg-gradely-light">
-          <div className="aspect-[4/5] w-full">
-            {previewUrl ? (
-              <img
-                src={previewUrl}
-                alt={`Photograph of ${pupilName || 'pupil'}`}
-                crossOrigin={
-                  previewUrl === savedPhotoUrl ? 'use-credentials' : undefined
-                }
-                className="h-full w-full object-cover"
-                style={
-                  raw
-                    ? {
-                        objectPosition,
-                        transform: `scale(${zoom})`,
-                        transformOrigin: objectPosition,
-                      }
-                    : undefined
-                }
-              />
-            ) : (
-              <div className="flex h-full items-center justify-center">
-                <UserRound
-                  aria-hidden="true"
-                  className="size-9 text-gradely-muted"
+        {hidePreview ? null : (
+          <div className="relative w-32 shrink-0 overflow-hidden rounded-xl border border-slate-200 bg-gradely-light">
+            <div className="aspect-[4/5] w-full">
+              {previewUrl ? (
+                <img
+                  src={previewUrl}
+                  alt={`Photograph of ${pupilName || 'pupil'}`}
+                  crossOrigin={
+                    previewUrl === savedPhotoUrl ? 'use-credentials' : undefined
+                  }
+                  className="h-full w-full object-cover"
+                  style={
+                    raw
+                      ? {
+                          objectPosition,
+                          transform: `scale(${zoom})`,
+                          transformOrigin: objectPosition,
+                        }
+                      : undefined
+                  }
                 />
-              </div>
-            )}
+              ) : (
+                <div className="flex h-full items-center justify-center">
+                  <UserRound
+                    aria-hidden="true"
+                    className="size-9 text-gradely-muted"
+                  />
+                </div>
+              )}
+            </div>
           </div>
-        </div>
+        )}
 
         <div className="min-w-0 flex-1">
           {raw ? (
             <div className="space-y-3">
+              {hidePreview ? (
+                <div className="mx-auto w-28 overflow-hidden rounded-xl border border-slate-200 bg-gradely-light">
+                  <div className="aspect-[4/5] w-full">
+                    <img
+                      src={raw.previewUrl}
+                      alt={`New photograph of ${pupilName || 'pupil'}`}
+                      className="h-full w-full object-cover"
+                      style={{
+                        objectPosition,
+                        transform: `scale(${zoom})`,
+                        transformOrigin: objectPosition,
+                      }}
+                    />
+                  </div>
+                </div>
+              ) : null}
+
               <div className="grid gap-3 sm:grid-cols-2">
                 <label className="text-xs font-semibold text-gradely-text">
                   Vertical framing

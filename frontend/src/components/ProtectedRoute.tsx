@@ -165,6 +165,21 @@ export function ClassTeacherRoute({ children }: { children: ReactNode }) {
 }
 
 /**
+ * The pupil directory and Pupil Session are shared by the assigned class
+ * teacher and school administrators. Subject teachers keep read-only access to
+ * their own classes and do not manage pupil records.
+ */
+export function PupilRecordsRoute({ children }: { children: ReactNode }) {
+  const { role } = useSchool()
+
+  if (role !== 'CLASS_TEACHER' && role !== 'SCHOOL_ADMIN') {
+    return <Navigate to="/dashboard" replace />
+  }
+
+  return <>{children}</>
+}
+
+/**
  * Submission tracking and review history are visible to school administrators
  * and teaching staff. Score-entry writes remain teacher-only.
  */

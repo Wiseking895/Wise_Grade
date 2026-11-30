@@ -32,7 +32,7 @@ describe('school role separation', () => {
     )
     assert.match(
       layout,
-      /label: 'Pupils'[\s\S]{0,140}roles: CLASS_TEACHER_ROLES/,
+      /label: 'Pupils'[\s\S]{0,140}roles: PUPIL_MANAGEMENT_ROLES/,
     )
     assert.match(
       layout,
@@ -49,7 +49,7 @@ describe('school role separation', () => {
       app,
       /path="classes"[\s\S]{0,220}<SubjectTeacherRoute>/,
     )
-    assert.match(app, /path="pupils"[\s\S]{0,220}<ClassTeacherRoute>/)
+    assert.match(app, /path="pupils"[\s\S]{0,220}<PupilRecordsRoute>/)
     assert.match(app, /path="teachers"[\s\S]{0,220}<SchoolAdminRoute>/)
   })
 

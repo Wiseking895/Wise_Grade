@@ -10,6 +10,7 @@ import {
   Users,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import FormField from '../../components/FormField'
 import {
   Badge,
@@ -148,6 +149,9 @@ export default function ClassTermRecordsPage({
 }) {
   const copy = PAGE_COPY[kind]
   const { schoolId } = useSchool()
+  const [searchParams] = useSearchParams()
+  const focusPupilId = searchParams.get('pupilId')
+  const focusClassId = searchParams.get('classId')
   const {
     options,
     selected,
@@ -171,6 +175,19 @@ export default function ClassTermRecordsPage({
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState<string | null>(null)
   const loadSequence = useRef(0)
+  const focusedPupilRef = useRef<string | null>(null)
+
+  // Arriving from a pupil's session focuses that pupil's record once.
+  useEffect(() => {
+    if (!focusPupilId || rows.length === 0) return
+    if (focusedPupilRef.current === focusPupilId) return
+
+    focusedPupilRef.current = focusPupilId
+
+    const element = document.getElementById(`pupil-record-${focusPupilId}`)
+
+    element?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }, [focusPupilId, rows])
 
   const dirty = useMemo(
     () => hasUnsavedChanges(kind, rows, totalDays),
@@ -198,9 +215,11 @@ export default function ClassTermRecordsPage({
       )
       setClasses(response.classes)
       setClassId((current) =>
-        response.classes.some((item) => item.id === current)
-          ? current
-          : (response.classes[0]?.id ?? ''),
+        response.classes.some((item) => item.id === focusClassId)
+          ? focusClassId!
+          : response.classes.some((item) => item.id === current)
+            ? current
+            : (response.classes[0]?.id ?? ''),
       )
     } catch (cause) {
       setClasses([])
@@ -210,7 +229,7 @@ export default function ClassTermRecordsPage({
     } finally {
       setLoadingClasses(false)
     }
-  }, [schoolId, selected])
+  }, [schoolId, selected, focusClassId])
 
   const loadRows = useCallback(async () => {
     const sequence = loadSequence.current + 1
@@ -756,7 +775,16 @@ export default function ClassTermRecordsPage({
                 kind === 'attendance' ? '' : row[TEXT_FIELD[kind]]
 
               return (
-                <Panel key={row.pupilId}>
+                <div
+                  key={row.pupilId}
+                  id={`pupil-record-${row.pupilId}`}
+                  className={
+                    row.pupilId === focusPupilId
+                      ? 'rounded-2xl ring-2 ring-gradely-blue/50'
+                      : undefined
+                  }
+                >
+                  <Panel>
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0">
                       <h3 className="truncate text-base font-bold text-gradely-text">
@@ -839,6 +867,7 @@ export default function ClassTermRecordsPage({
                     ) : null}
                   </div>
                 </Panel>
+                </div>
               )
             })}
           </div>

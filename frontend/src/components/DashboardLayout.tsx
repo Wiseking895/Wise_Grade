@@ -7,15 +7,12 @@ import {
   FileText,
   GitMerge,
   GraduationCap,
-  HeartHandshake,
   LayoutDashboard,
   Loader2,
   LogOut,
   Menu,
   MessageSquareText,
   School,
-  ShieldCheck,
-  Sparkles,
   Table2,
   UserRound,
   Users,
@@ -43,6 +40,10 @@ interface NavItem {
 const ADMIN_ROLES: SchoolRole[] = ['SCHOOL_ADMIN']
 const TEACHER_ROLES: SchoolRole[] = ['CLASS_TEACHER', 'SUBJECT_TEACHER']
 const CLASS_TEACHER_ROLES: SchoolRole[] = ['CLASS_TEACHER']
+const PUPIL_MANAGEMENT_ROLES: SchoolRole[] = [
+  'SCHOOL_ADMIN',
+  'CLASS_TEACHER',
+]
 const ALL_SCHOOL_ROLES: SchoolRole[] = [
   'SCHOOL_ADMIN',
   'CLASS_TEACHER',
@@ -91,7 +92,7 @@ const NAV_ITEMS: NavItem[] = [  {
     to: '/dashboard/pupils',
     label: 'Pupils',
     icon: UserRound,
-    roles: CLASS_TEACHER_ROLES,
+    roles: PUPIL_MANAGEMENT_ROLES,
   },
   {
     to: '/dashboard/attendance',
@@ -103,24 +104,6 @@ const NAV_ITEMS: NavItem[] = [  {
     to: '/dashboard/teacher-remarks',
     label: "Teacher's remarks",
     icon: MessageSquareText,
-    roles: CLASS_TEACHER_ROLES,
-  },
-  {
-    to: '/dashboard/attitude',
-    label: 'Attitude',
-    icon: HeartHandshake,
-    roles: CLASS_TEACHER_ROLES,
-  },
-  {
-    to: '/dashboard/interest',
-    label: 'Interest',
-    icon: Sparkles,
-    roles: CLASS_TEACHER_ROLES,
-  },
-  {
-    to: '/dashboard/conduct',
-    label: 'Conduct',
-    icon: ShieldCheck,
     roles: CLASS_TEACHER_ROLES,
   },
   {

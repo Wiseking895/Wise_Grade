@@ -11,6 +11,7 @@ import ProtectedRoute, {
   AssessmentRecordsRoute,
   ClassTeacherRoute,
   FullSchoolMemberRoute,
+  PupilRecordsRoute,
   PlatformProtectedRoute,
   SchoolAdminRoute,
   SubjectTeacherRoute,
@@ -145,17 +146,17 @@ function AppContent() {
             <Route
               path="pupils"
               element={
-                <ClassTeacherRoute>
+                <PupilRecordsRoute>
                   <PupilsPage />
-                </ClassTeacherRoute>
+                </PupilRecordsRoute>
               }
             />
             <Route
               path="pupils/:pupilId"
               element={
-                <FullSchoolMemberRoute>
+                <PupilRecordsRoute>
                   <PupilSessionPage />
-                </FullSchoolMemberRoute>
+                </PupilRecordsRoute>
               }
             />
             <Route

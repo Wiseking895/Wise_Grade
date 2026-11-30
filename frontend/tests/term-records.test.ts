@@ -262,21 +262,28 @@ describe('class teacher term records', () => {
 })
 
 describe('class teacher term-record pages', () => {
-  it('exposes the three navigation entries only to class teachers', async () => {
+  it('keeps attendance and remarks in navigation but moves pupil-development records into the Pupil Session', async () => {
     const layout = await source('../src/components/DashboardLayout.tsx')
 
-    for (const path of [
-      '/dashboard/attendance',
-      '/dashboard/teacher-remarks',
-      '/dashboard/attitude',
-    ]) {
+    for (const path of ['/dashboard/attendance', '/dashboard/teacher-remarks']) {
       assert.match(layout, new RegExp(`to: '${path}'`))
     }
 
     assert.match(layout, /label: 'Attendance'/)
     assert.match(layout, /label: "Teacher's remarks"/)
-    assert.match(layout, /label: 'Attitude'/)
-    assert.match(layout, /roles: CLASS_TEACHER_ROLES/)
+
+    // Attitude, Interest and Conduct are entered from the individual pupil's
+    // Pupil Session page, not from standalone sidebar entries.
+    for (const path of [
+      '/dashboard/attitude',
+      '/dashboard/interest',
+      '/dashboard/conduct',
+    ]) {
+      assert.doesNotMatch(layout, new RegExp(`to: '${path}'`))
+    }
+
+    const app = await source('../src/App.tsx')
+    assert.match(app, /path="pupils\/:pupilId"/)
   })
 
   it('guards all three routes with the class teacher route', async () => {
