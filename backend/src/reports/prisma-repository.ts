@@ -139,6 +139,31 @@ function mapInput(row: {
   }
 }
 
+/**
+ * The exact ReportInput columns the report-input and report-card workflows
+ * read. Every query that feeds `mapInput` uses this explicit select (never a
+ * bare full read) so a future additive column on ReportInput cannot break the
+ * term-records screens or report retrieval before its migration is applied —
+ * the same defence already applied to the `School` reads.
+ */
+const REPORT_INPUT_SELECT = {
+  id: true,
+  schoolId: true,
+  academicYearId: true,
+  academicTermId: true,
+  classId: true,
+  pupilId: true,
+  daysOpened: true,
+  daysAttended: true,
+  teacherRemarks: true,
+  attitude: true,
+  interest: true,
+  conduct: true,
+  closingDate: true,
+  reopeningDate: true,
+  updatedAt: true,
+} as const
+
 function mapAsset(row: {
   id: string
   schoolId: string
@@ -667,6 +692,7 @@ export function createPrismaReportRepository(): ReportRepository {
           academicTermId: filter.academicTermId,
           classId: filter.classId,
         },
+        select: REPORT_INPUT_SELECT,
         orderBy: [{ pupil: { lastName: 'asc' } }, { pupil: { firstName: 'asc' } }],
       })
 
@@ -881,6 +907,7 @@ export function createPrismaReportRepository(): ReportRepository {
                 classId: classroom.id,
                 pupilId: { in: pupilIds },
               },
+              select: REPORT_INPUT_SELECT,
             }),
         prisma.resultSubmission.findMany({
           where: {
@@ -1438,6 +1465,7 @@ export function createPrismaReportRepository(): ReportRepository {
             pupilId: row.pupilId,
           },
         },
+        select: REPORT_INPUT_SELECT,
       })
 
       return {

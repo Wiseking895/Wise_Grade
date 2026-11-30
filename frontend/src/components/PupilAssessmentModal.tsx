@@ -189,6 +189,10 @@ export default function PupilAssessmentModal({
     () => categoryRawTotal(sbaComponents, values),
     [sbaComponents, values],
   )
+  const examTotal = useMemo(
+    () => categoryRawTotal(examComponents, values),
+    [examComponents, values],
+  )
   const preview = useMemo(
     () =>
       view?.policy
@@ -356,7 +360,7 @@ export default function PupilAssessmentModal({
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-base font-bold text-gradely-text">
-                    SBA components
+                    Assessment components
                   </h3>
                   <AutoSaveIndicator {...autoSave} />
                 </div>
@@ -386,7 +390,7 @@ export default function PupilAssessmentModal({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {sbaComponents.map((component) => {
+                      {[...sbaComponents, ...examComponents].map((component) => {
                         const raw = values[component.id] ?? ''
                         const validation = validateScoreInput(
                           raw,
@@ -459,16 +463,58 @@ export default function PupilAssessmentModal({
                             : formatScore(preview.sba)}
                         </td>
                       </tr>
+                      {examComponents.length > 0 ? (
+                        <>
+                          <tr>
+                            <td className="px-3 py-2 font-semibold text-gradely-text">
+                              Examination score
+                            </td>
+                            <td className="px-3 py-2 text-right text-gradely-muted">
+                              / {examTotal.maximum.toFixed(2)}
+                            </td>
+                            <td className="px-3 py-2 text-right font-semibold text-gradely-text">
+                              {examTotal.enteredTotal === null
+                                ? '—'
+                                : examTotal.enteredTotal.toFixed(2)}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-2 font-semibold text-gradely-text">
+                              Calculated examination score
+                            </td>
+                            <td className="px-3 py-2 text-right text-gradely-muted">
+                              {examTotal.weight.toFixed(2)}%
+                            </td>
+                            <td className="px-3 py-2 text-right font-semibold text-gradely-navy">
+                              {preview === null || preview.exam === null
+                                ? '—'
+                                : formatScore(preview.exam)}
+                            </td>
+                          </tr>
+                        </>
+                      ) : null}
+                      <tr>
+                        <td className="px-3 py-2 font-semibold text-gradely-text">
+                          Total score
+                        </td>
+                        <td className="px-3 py-2 text-right text-gradely-muted">
+                          /100
+                        </td>
+                        <td className="px-3 py-2 text-right font-semibold text-gradely-navy">
+                          {preview === null || preview.final === null
+                            ? '—'
+                            : formatScore(preview.final)}
+                        </td>
+                      </tr>
                     </tfoot>
                   </table>
                 </div>
 
                 {examComponents.length > 0 ? (
                   <p className="text-xs text-gradely-muted">
-                    Examination marks ({examComponents
-                      .map((component) => component.name)
-                      .join(', ')}) are preserved from the saved sheet and are
-                    entered through the class examination entry.
+                    SBA contributes 60% and the examination 40% of the final
+                    score out of 100. Changes save automatically and are kept as
+                    a draft until the class teacher submits the sheet.
                   </p>
                 ) : null}
 

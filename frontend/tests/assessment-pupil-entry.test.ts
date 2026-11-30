@@ -34,25 +34,13 @@ describe('subject-based pupil assessment', () => {
     assert.match(modal, /currentView\.policy\.components\.map/)
   })
 
-  it('keeps the SBA register strictly read-only', async () => {
-    const register = await source('../src/pages/dashboard/SbaRegisterPage.tsx')
-
-    assert.match(register, /SBA register/)
-    assert.match(register, /read-only/i)
-    assert.doesNotMatch(register, /saveScoreDraft/)
-    assert.doesNotMatch(register, /submitScoreResults/)
-    assert.doesNotMatch(register, /useAutoSave/)
-    // The register renders values, never an editable score input.
-    assert.doesNotMatch(register, /<input/)
-  })
-
-  it('exposes the read-only register in navigation and routes', async () => {
+  it('removes the separate SBA register in favour of the single read-only Entry Scores page', async () => {
     const layout = await source('../src/components/DashboardLayout.tsx')
     const app = await source('../src/App.tsx')
 
-    assert.match(layout, /to: '\/dashboard\/assessments\/register'/)
-    assert.match(layout, /label: 'SBA register'/)
-    assert.match(app, /path="assessments\/register"/)
-    assert.match(app, /<SbaRegisterPage \/>/)
+    assert.doesNotMatch(layout, /label: 'SBA register'/)
+    assert.doesNotMatch(layout, /assessments\/register/)
+    assert.doesNotMatch(app, /SbaRegisterPage/)
+    assert.doesNotMatch(app, /path="assessments\/register"/)
   })
 })

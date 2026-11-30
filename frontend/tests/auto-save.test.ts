@@ -343,19 +343,18 @@ describe('auto-saved screens', () => {
     assert.doesNotMatch(page, /Save report settings/)
   })
 
-  it('auto-saves score drafts but keeps submission an explicit, guarded action', async () => {
+  it('keeps Entry Scores a read-only register while submission stays explicit', async () => {
     const page = await source('../src/pages/dashboard/ScoreEntryPage.tsx')
 
-    assert.match(page, /useAutoSave<ScoreValues>/)
-    assert.match(page, /void autoSave\.flush\(\)/)
-    assert.match(page, /saveScoreDraft/)
+    // The register is read-only: no score inputs, no draft save, no autosave.
+    assert.doesNotMatch(page, /useAutoSave/)
+    assert.doesNotMatch(page, /saveScoreDraft/)
+    assert.doesNotMatch(page, /<input/)
+    // Submission is still an explicit, guarded action.
     assert.match(page, /Submit results/)
-    assert.match(page, /autoSave\.hasPendingChanges/)
-    assert.match(page, /autoSave\.status !== 'saving'/)
-    assert.match(page, /autoSave\.status !== 'error'/)
-    assert.doesNotMatch(page, /Save draft/)
-    // A failed or pending draft must never be submitted automatically.
-    assert.doesNotMatch(page, /setSubmitOpen\(true\);?\s*void autoSave/)
+    assert.match(page, /submitScoreResults/)
+    // SBA entry now lives on the individual pupil Assessment workflow.
+    assert.match(page, /read-only/i)
   })
 
   it('auto-saves platform profile names while email, password and sessions stay explicit', async () => {

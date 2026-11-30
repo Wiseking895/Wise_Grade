@@ -13,11 +13,8 @@ import {
   useMemo,
   useRef,
   useState,
-  type ClipboardEvent,
-  type KeyboardEvent,
 } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import AutoSaveIndicator from '../../components/AutoSaveIndicator'
 import {
   Badge,
   Button,
@@ -31,7 +28,6 @@ import {
 import {
   getScoreEntry,
   listAuthorizedClassSubjects,
-  saveScoreDraft,
   submitScoreResults,
 } from '../../assessment/api'
 import {
@@ -54,7 +50,6 @@ import {
   isSubmissionLocked,
   printableScore,
   registerReadiness,
-  scoreNavigationTarget,
   splitComponents,
   validateScoreInput,
 } from '../../assessment/register'
@@ -66,7 +61,6 @@ import type {
 import { getClassDashboard, listAcademicYears } from '../../schools/api'
 import type { AcademicYear, ClassDashboardClass } from '../../schools/types'
 import { ApiError, type ApiFieldError } from '../../lib/api'
-import { useAutoSave } from '../../lib/use-auto-save'
 import { useSchool } from '../../schools/use-school'
 import { useAuth } from '../../auth/use-auth'
 
@@ -182,7 +176,6 @@ export default function ScoreEntryPage() {
   const readOnly = view?.readOnly ?? selectedSubject?.readOnly ?? false
   const subjectTeacherName =
     view?.subjectTeacherName ?? selectedSubject?.subjectTeacherName ?? null
-  const editsDisabled = locked || readOnly
 
   const componentGroups = useMemo(() => {
     if (!view?.policy) {
@@ -444,60 +437,6 @@ export default function ScoreEntryPage() {
     void loadView()
   }, [loadView])
 
-  const valuesRef = useRef(values)
-  const viewRef = useRef(view)
-
-  useEffect(() => {
-    valuesRef.current = values
-  }, [values])
-
-  useEffect(() => {
-    viewRef.current = view
-  }, [view])
-
-  const autoSave = useAutoSave<ScoreValues>({
-    value: values,
-    enabled: Boolean(schoolId && view && !loading && !editsDisabled),
-    canSave: Boolean(view),
-    save: async (snapshot) => {
-      const currentView = viewRef.current
-
-      if (!schoolId || !currentView) return
-
-      const input = buildInput(snapshot, currentView)
-
-      if (!input) return
-
-      const response = await saveScoreDraft(schoolId, input)
-      // Publish the new version to both the render tree and the ref used by a
-      // queued follow-up save, so the next request cannot send a stale
-      // expectedVersion while React is still rendering.
-      viewRef.current = response.scoreEntry
-      setView(response.scoreEntry)
-      setError(null)
-      setErrorDetails([])
-
-      // If the teacher kept typing while the draft was in flight, keep the
-      // newer local values. The engine immediately queues a follow-up save
-      // using the refreshed submission version.
-      if (JSON.stringify(snapshot) === JSON.stringify(valuesRef.current)) {
-        setDirty(false)
-      }
-    },
-  })
-
-  useEffect(() => {
-    if (!dirty) return
-
-    function warn(event: BeforeUnloadEvent) {
-      event.preventDefault()
-      event.returnValue = ''
-    }
-
-    window.addEventListener('beforeunload', warn)
-    return () => window.removeEventListener('beforeunload', warn)
-  }, [dirty])
-
   function guardSelectionChange(action: () => void) {
     if (!dirty) {
       action()
@@ -537,26 +476,7 @@ export default function ScoreEntryPage() {
     guardSelectionChange(() => setSubjectId(nextSubjectId))
   }
 
-  function updateScore(
-    pupilId: string,
-    componentId: string,
-    value: string,
-  ) {
-    if (editsDisabled) return
-
-    setValues((current) => ({
-      ...current,
-      [pupilId]: {
-        ...(current[pupilId] ?? {}),
-        [componentId]: value,
-      },
-    }))
-    setDirty(true)
-    setSuccess(null)
-  }
-
   function buildInput(
-    nextValues: ScoreValues = values,
     nextView: ScoreEntryView | null = view,
   ) {
     if (!nextView) return null
@@ -570,7 +490,7 @@ export default function ScoreEntryPage() {
         pupilId: pupil.pupilId,
         scores: nextView.policy!.components.map((component) => ({
           componentId: component.id,
-          score: normalizeScore(nextValues[pupil.pupilId]?.[component.id]),
+          score: normalizeScore(pupil.scores[component.id]),
         })),
       })),
     }
@@ -614,92 +534,11 @@ export default function ScoreEntryPage() {
     }
   }
 
-  function handleCellPaste(
-    event: ClipboardEvent<HTMLInputElement>,
-    pupilIndex: number,
-    componentIndex: number,
-  ) {
-    if (!view?.policy || editsDisabled) return
-
-    const text = event.clipboardData.getData('text')
-
-    if (!text.includes('\t') && !text.includes('\n') && !text.includes('\r')) {
-      return
-    }
-
-    event.preventDefault()
-
-    const groups = splitComponents(view.policy.components)
-    const orderedComponents = [...groups.sba, ...groups.exam]
-    const rows = text
-      .replace(/\r/g, '')
-      .split('\n')
-      .filter((line, index, all) => !(index === all.length - 1 && line === ''))
-
-    setValues((current) => {
-      const next: ScoreValues = { ...current }
-
-      rows.forEach((row, rowOffset) => {
-        const pupil = view.pupils[pupilIndex + rowOffset]
-
-        if (!pupil) return
-
-        const pupilValues = { ...(next[pupil.pupilId] ?? {}) }
-
-        row.split('\t').forEach((cell, columnOffset) => {
-          const component = orderedComponents[componentIndex + columnOffset]
-
-          if (!component) return
-
-          pupilValues[component.id] = cell.trim()
-        })
-
-        next[pupil.pupilId] = pupilValues
-      })
-
-      return next
-    })
-    setDirty(true)
-    setSuccess(
-      'Pasted values into the register. They save automatically; review the marks before submitting.',
-    )
-  }
-
-  function handleCellKeyDown(
-    event: KeyboardEvent<HTMLInputElement>,
-    pupilIndex: number,
-    componentIndex: number,
-  ) {
-    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
-      event.preventDefault()
-      if (!editsDisabled && !submitting) void autoSave.flush()
-      return
-    }
-
-    if (!['Enter', 'ArrowDown', 'ArrowUp'].includes(event.key)) return
-
-    event.preventDefault()
-    const targetId = scoreNavigationTarget(
-      event.key,
-      pupilIndex,
-      componentIndex,
-      view?.pupils.length ?? 0,
-      event.shiftKey,
-    )
-
-    if (targetId) {
-      document.getElementById(targetId)?.focus()
-    }
-  }
-
   const canSubmit =
     Boolean(view) &&
     !readOnly &&
     Boolean(localReadiness?.canSubmit) &&
     !locked &&
-    !autoSave.hasPendingChanges &&
-    autoSave.status !== 'saving' &&
-    autoSave.status !== 'error' &&
     !submitting
 
   return (
@@ -764,7 +603,7 @@ export default function ScoreEntryPage() {
               variant="secondary"
               size="sm"
               onClick={() => setDiscardOpen(true)}
-              disabled={!dirty || submitting || autoSave.status === 'saving'}
+              disabled={!dirty || submitting}
             >
               <RefreshCw aria-hidden="true" className="size-4" />
               Reload
@@ -786,12 +625,6 @@ export default function ScoreEntryPage() {
               <Printer aria-hidden="true" className="size-4" />
               Print register
             </Button>
-            <span className="ml-auto">
-              <AutoSaveIndicator
-                {...autoSave}
-                onRetry={() => void autoSave.retry()}
-              />
-            </span>
           </div>
         ) : null}
       </section>
@@ -1023,14 +856,10 @@ export default function ScoreEntryPage() {
                     <p className="mt-1 text-xs leading-relaxed text-gradely-muted">
                       {readOnly
                         ? `Read-only: ${subjectTeacherName ?? 'the assigned subject teacher'} owns this sheet. Review the saved scores, components and submission status only.`
-                        : 'Tab moves across the register. Enter or the up/down arrow keys move down a column; Shift+Enter moves up. Ctrl+Enter saves immediately; otherwise drafts save automatically. Paste tab-separated values from a spreadsheet to fill several pupils at once.'}
+                        : 'This register is read-only. To enter or update SBA, open a pupil and use Assessment → Select Subject.'}
                     </p>
                   </div>
                   <div className="shrink-0 text-xs text-gradely-muted sm:text-right">
-                    <AutoSaveIndicator
-                      {...autoSave}
-                      onRetry={() => void autoSave.retry()}
-                    />
                     <p className="mt-1">
                       {localReadiness?.completePupils ?? 0}/
                       {view.pupils.length} complete
@@ -1328,58 +1157,15 @@ export default function ScoreEntryPage() {
                                 className="border border-slate-300 px-1 py-1"
                               >
                                 <div className="relative">
-                                  <input
-                                    id={`score-${pupilIndex}-${componentIndex}`}
-                                    type="text"
-                                    inputMode="decimal"
-                                    autoComplete="off"
-                                    value={rawValue}
-                                    onChange={(event) =>
-                                      updateScore(
-                                        pupil.pupilId,
-                                        component.id,
-                                        event.target.value,
-                                      )
-                                    }
-                                    onBlur={() => void autoSave.flush()}
-                                    onFocus={(event) =>
-                                      event.currentTarget.select()
-                                    }
-                                    onPaste={(event) =>
-                                      handleCellPaste(
-                                        event,
-                                        pupilIndex,
-                                        componentIndex,
-                                      )
-                                    }
-                                    onKeyDown={(event) =>
-                                      handleCellKeyDown(
-                                        event,
-                                        pupilIndex,
-                                        componentIndex,
-                                      )
-                                    }
-                                    disabled={editsDisabled}
-                                    placeholder="-"
-                                    title={
-                                      check.message ??
-                                      (missing ? 'Missing score' : undefined)
-                                    }
-                                    aria-label={`${pupilName(pupil)} ${component.name}, maximum ${component.maximumScore}${missing ? ', missing score' : ''}`}
-                                    aria-invalid={invalid ? true : undefined}
-                                    aria-describedby={
+                                  <span
+                                    className={`block py-1 text-right text-sm tabular-nums ${
                                       invalid
-                                        ? errorId
-                                        : `register-status-${pupilIndex}`
-                                    }
-                                    className={`w-16 rounded-md border px-1.5 py-1 text-right text-sm tabular-nums shadow-sm outline-none transition-colors focus:border-gradely-blue focus:ring-2 focus:ring-gradely-blue/30 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-gradely-muted ${
-                                      invalid
-                                        ? 'border-red-500 bg-red-50 text-red-800'
-                                        : missing
-                                          ? 'border-slate-300 bg-white'
-                                          : 'border-slate-300 bg-white'
+                                        ? 'font-semibold text-red-700'
+                                        : 'text-gradely-text'
                                     }`}
-                                  />
+                                  >
+                                    {printableScore(rawValue) || '—'}
+                                  </span>
                                   {missing ? (
                                     <span
                                       aria-hidden="true"
@@ -1433,56 +1219,15 @@ export default function ScoreEntryPage() {
                                 className="border border-slate-300 px-1 py-1"
                               >
                                 <div className="relative">
-                                  <input
-                                    id={`score-${pupilIndex}-${baseIndex + componentIndex}`}
-                                    type="text"
-                                    inputMode="decimal"
-                                    autoComplete="off"
-                                    value={rawValue}
-                                    onChange={(event) =>
-                                      updateScore(
-                                        pupil.pupilId,
-                                        component.id,
-                                        event.target.value,
-                                      )
-                                    }
-                                    onBlur={() => void autoSave.flush()}
-                                    onFocus={(event) =>
-                                      event.currentTarget.select()
-                                    }
-                                    onPaste={(event) =>
-                                      handleCellPaste(
-                                        event,
-                                        pupilIndex,
-                                        baseIndex + componentIndex,
-                                      )
-                                    }
-                                    onKeyDown={(event) =>
-                                      handleCellKeyDown(
-                                        event,
-                                        pupilIndex,
-                                        baseIndex + componentIndex,
-                                      )
-                                    }
-                                    disabled={editsDisabled}
-                                    placeholder="-"
-                                    title={
-                                      check.message ??
-                                      (missing ? 'Missing score' : undefined)
-                                    }
-                                    aria-label={`${pupilName(pupil)} ${component.name}, maximum ${component.maximumScore}${missing ? ', missing score' : ''}`}
-                                    aria-invalid={invalid ? true : undefined}
-                                    aria-describedby={
+                                  <span
+                                    className={`block py-1 text-right text-sm tabular-nums ${
                                       invalid
-                                        ? errorId
-                                        : `register-status-${pupilIndex}`
-                                    }
-                                    className={`w-16 rounded-md border px-1.5 py-1 text-right text-sm tabular-nums shadow-sm outline-none transition-colors focus:border-gradely-blue focus:ring-2 focus:ring-gradely-blue/30 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-gradely-muted ${
-                                      invalid
-                                        ? 'border-red-500 bg-red-50 text-red-800'
-                                        : 'border-slate-300 bg-white'
+                                        ? 'font-semibold text-red-700'
+                                        : 'text-gradely-text'
                                     }`}
-                                  />
+                                  >
+                                    {printableScore(rawValue) || '—'}
+                                  </span>
                                   {missing ? (
                                     <span
                                       aria-hidden="true"

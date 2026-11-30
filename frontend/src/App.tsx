@@ -34,7 +34,6 @@ import ReportsPage from './pages/dashboard/ReportsPage'
 import ResultReviewPage from './pages/dashboard/ResultReviewPage'
 import SchoolProfilePage from './pages/dashboard/SchoolProfilePage'
 import ScoreEntryPage from './pages/dashboard/ScoreEntryPage'
-import SbaRegisterPage from './pages/dashboard/SbaRegisterPage'
 import SubmissionsPage from './pages/dashboard/SubmissionsPage'
 import TeachersPage from './pages/dashboard/TeachersPage'
 import LoginPage from './pages/LoginPage'
@@ -230,14 +229,6 @@ function AppContent() {
                 <TeacherRoute>
                   <ScoreEntryPage />
                 </TeacherRoute>
-              }
-            />
-            <Route
-              path="assessments/register"
-              element={
-                <AssessmentRecordsRoute>
-                  <SbaRegisterPage />
-                </AssessmentRecordsRoute>
               }
             />
             <Route
