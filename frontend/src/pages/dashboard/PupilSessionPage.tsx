@@ -25,6 +25,7 @@ import {
   Panel,
 } from '../../components/ui'
 import PupilPhotoField from '../../components/PupilPhotoField'
+import PupilAssessmentModal from '../../components/PupilAssessmentModal'
 import { formatDate, pupilName } from '../../lib/format'
 import type { PreparedPupilPhoto } from '../../lib/images'
 import {
@@ -260,6 +261,7 @@ export default function PupilSessionPage() {
   const [withdrawBusy, setWithdrawBusy] = useState(false)
 
   const [statusBusy, setStatusBusy] = useState(false)
+  const [assessmentOpen, setAssessmentOpen] = useState(false)
 
   const canManage = role === 'CLASS_TEACHER' || role === 'SCHOOL_ADMIN'
 
@@ -595,11 +597,7 @@ export default function PupilSessionPage() {
           <ActionButton
             icon={ClipboardList}
             label="Assessment"
-            onClick={() =>
-              navigate('/dashboard/assessments/scores', {
-                state: { pupilId: pupil.id, classId: pupil.currentClassId },
-              })
-            }
+            onClick={() => setAssessmentOpen(true)}
           />
           <ActionButton
             icon={Pencil}
@@ -727,6 +725,16 @@ export default function PupilSessionPage() {
         onConfirm={() => void withdraw()}
         onCancel={() => setWithdrawOpen(false)}
       />
+
+      {schoolId ? (
+        <PupilAssessmentModal
+          open={assessmentOpen}
+          schoolId={schoolId}
+          pupil={pupil}
+          canEdit={canManage}
+          onClose={() => setAssessmentOpen(false)}
+        />
+      ) : null}
     </div>
   )
 }

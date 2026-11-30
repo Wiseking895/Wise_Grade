@@ -131,6 +131,12 @@ const NAV_ITEMS: NavItem[] = [  {
     roles: TEACHER_ROLES,
   },
   {
+    to: '/dashboard/assessments/register',
+    label: 'SBA register',
+    icon: ClipboardList,
+    roles: ['SCHOOL_ADMIN', 'CLASS_TEACHER', 'SUBJECT_TEACHER'],
+  },
+  {
     to: '/dashboard/assessments/submissions',
     label: 'Submissions',
     icon: ClipboardList,
@@ -158,6 +164,7 @@ const NAV_ITEMS: NavItem[] = [  {
 const SUBJECT_SESSION_PATHS = [
   '/dashboard',
   '/dashboard/assessments/scores',
+  '/dashboard/assessments/register',
   '/dashboard/assessments/submissions',
 ]
 
