@@ -154,6 +154,8 @@ export interface ReportInputRecord {
   daysAttended: number | null
   teacherRemarks: string | null
   attitude: string | null
+  interest: string | null
+  conduct: string | null
   closingDate: string | null
   reopeningDate: string | null
   updatedAt: Date
@@ -168,6 +170,8 @@ export interface ReportInputUpsert {
   daysAttended?: number | null
   teacherRemarks?: string | null
   attitude?: string | null
+  interest?: string | null
+  conduct?: string | null
   closingDate?: string | null
   reopeningDate?: string | null
 }

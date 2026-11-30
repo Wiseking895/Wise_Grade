@@ -222,6 +222,14 @@ export class FakeReportRepository implements ReportRepository {
         input.attitude !== undefined
           ? input.attitude
           : (existing?.attitude ?? null),
+      interest:
+        input.interest !== undefined
+          ? input.interest
+          : (existing?.interest ?? null),
+      conduct:
+        input.conduct !== undefined
+          ? input.conduct
+          : (existing?.conduct ?? null),
       closingDate:
         input.closingDate !== undefined
           ? input.closingDate

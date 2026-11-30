@@ -14,6 +14,7 @@ import {
   useState,
   type FormEvent,
 } from 'react'
+import { useNavigate } from 'react-router-dom'
 import FormField from '../../components/FormField'
 import PupilPhotoField from '../../components/PupilPhotoField'
 import { ApiError, apiAssetUrl } from '../../lib/api'
@@ -125,6 +126,7 @@ function isPupilDuplicateConflictMeta(
 
 export default function PupilsPage() {
   const { schoolId, isAdmin, role } = useSchool()
+  const navigate = useNavigate()
   // Pupil records are owned by the assigned class teacher. School
   // administrators and subject teachers have read-only visibility.
   const canManagePupils = role === 'CLASS_TEACHER'
@@ -274,26 +276,6 @@ export default function PupilsPage() {
     setFormError(null)
     setPendingPhoto(null)
     setFormOpen(true)
-  }
-
-  async function openDetail(pupil: Pupil) {
-    if (!schoolId) return
-
-    setDetailOpen(true)
-    setDetail(null)
-    setDetailError(null)
-    setDetailLoading(true)
-
-    try {
-      const response = await getPupil(schoolId, pupil.id)
-      setDetail(response.pupil)
-    } catch (cause) {
-      setDetailError(
-        cause instanceof Error ? cause.message : 'Could not load the pupil.',
-      )
-    } finally {
-      setDetailLoading(false)
-    }
   }
 
   async function persistPupil(
@@ -815,7 +797,7 @@ export default function PupilsPage() {
                           variant="secondary"
                           size="sm"
                           className="px-1"
-                          onClick={() => void openDetail(pupil)}
+                          onClick={() => navigate(`/dashboard/pupils/${pupil.id}`)}
                         >
                           <Eye aria-hidden="true" className="size-3.5" />
                           View

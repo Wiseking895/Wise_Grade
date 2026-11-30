@@ -21,8 +21,11 @@ import CalendarPage from './pages/dashboard/CalendarPage'
 import ClassesPage from './pages/dashboard/ClassesPage'
 import AttendancePage from './pages/dashboard/AttendancePage'
 import AttitudePage from './pages/dashboard/AttitudePage'
+import InterestPage from './pages/dashboard/InterestPage'
+import ConductPage from './pages/dashboard/ConductPage'
 import DashboardOverviewPage from './pages/dashboard/DashboardOverviewPage'
 import PupilsPage from './pages/dashboard/PupilsPage'
+import PupilSessionPage from './pages/dashboard/PupilSessionPage'
 import PupilDuplicatesPage from './pages/dashboard/PupilDuplicatesPage'
 import TeacherRemarksPage from './pages/dashboard/TeacherRemarksPage'
 import ReportCardPage from './pages/dashboard/ReportCardPage'
@@ -148,6 +151,14 @@ function AppContent() {
               }
             />
             <Route
+              path="pupils/:pupilId"
+              element={
+                <FullSchoolMemberRoute>
+                  <PupilSessionPage />
+                </FullSchoolMemberRoute>
+              }
+            />
+            <Route
               path="pupil-duplicates"
               element={
                 <SchoolAdminRoute>
@@ -176,6 +187,22 @@ function AppContent() {
               element={
                 <ClassTeacherRoute>
                   <AttitudePage />
+                </ClassTeacherRoute>
+              }
+            />
+            <Route
+              path="interest"
+              element={
+                <ClassTeacherRoute>
+                  <InterestPage />
+                </ClassTeacherRoute>
+              }
+            />
+            <Route
+              path="conduct"
+              element={
+                <ClassTeacherRoute>
+                  <ConductPage />
                 </ClassTeacherRoute>
               }
             />

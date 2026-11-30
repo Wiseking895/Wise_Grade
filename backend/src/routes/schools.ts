@@ -1284,6 +1284,40 @@ export function createSchoolsRouter(
     }
   })
 
+  router.get(
+    '/:schoolId/pupils/:pupilId/performance',
+    async (req, res, next) => {
+      try {
+        const access = requireAccess(req)
+        const pupilId = routeParam(req, 'pupilId')
+        const pupil = await schoolRepository.getPupil(access.schoolId, pupilId)
+
+        if (!pupil) {
+          throw new HttpError(404, 'Pupil not found')
+        }
+
+        const allowedClassIds = await accessibleClassIds(req)
+
+        if (
+          allowedClassIds !== undefined &&
+          (!pupil.currentClassId ||
+            !allowedClassIds.includes(pupil.currentClassId))
+        ) {
+          throw new HttpError(403, 'You do not have access to this pupil')
+        }
+
+        const performance = await schoolRepository.getPupilPerformanceHistory(
+          access.schoolId,
+          pupilId,
+        )
+
+        res.status(200).json({ data: { performance } })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
   router.patch(
     '/:schoolId/pupils/:pupilId',
     classTeacher,

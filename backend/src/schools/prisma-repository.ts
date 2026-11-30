@@ -4289,6 +4289,159 @@ export function createPrismaSchoolRepository(): SchoolRepository {
       }
     },
 
+    async getPupilPerformanceHistory(schoolId, pupilId) {
+      const prisma = getPrismaClient()
+
+      const pupil = await prisma.pupil.findFirst({
+        where: { id: pupilId, schoolId },
+        select: { id: true, firstName: true, lastName: true, otherNames: true },
+      })
+
+      if (!pupil) {
+        throw new HttpError(404, 'Pupil not found')
+      }
+
+      const [enrollments, classSubjects, scores] = await Promise.all([
+        prisma.pupilEnrollment.findMany({
+          where: { schoolId, pupilId },
+          include: {
+            class: { select: { name: true, level: true } },
+            academicYear: { select: { name: true } },
+          },
+          orderBy: [
+            { academicYear: { startsOn: 'asc' } },
+            { startedOn: 'asc' },
+          ],
+        }),
+        prisma.classSubject.findMany({
+          where: {
+            schoolId,
+            class: { enrollments: { some: { schoolId, pupilId } } },
+          },
+          include: { subject: { select: { name: true } } },
+          orderBy: { sortOrder: 'asc' },
+        }),
+        prisma.pupilSubjectScore.findMany({
+          where: { schoolId, pupilId },
+          select: {
+            classId: true,
+            subjectId: true,
+            finalScore: true,
+            academicTermId: true,
+            academicTerm: { select: { name: true, sequence: true } },
+          },
+        }),
+      ])
+
+      // A distinct historical class row for every enrollment instance. A pupil
+      // who repeated or transferred keeps each instance separate.
+      const classById = new Map<
+        string,
+        {
+          classId: string
+          className: string
+          level: string | null
+          academicYearId: string
+          academicYearName: string
+        }
+      >()
+
+      for (const enrollment of enrollments) {
+        if (!classById.has(enrollment.classId)) {
+          classById.set(enrollment.classId, {
+            classId: enrollment.classId,
+            className: enrollment.class.name,
+            level: enrollment.class.level,
+            academicYearId: enrollment.academicYearId,
+            academicYearName: enrollment.academicYear.name,
+          })
+        }
+      }
+
+      // Subjects offered by each historical class.
+      const subjectsByClass = new Map<
+        string,
+        Array<{ subjectId: string; subjectName: string }>
+      >()
+
+      for (const cs of classSubjects) {
+        const list = subjectsByClass.get(cs.classId) ?? []
+        list.push({
+          subjectId: cs.subjectId,
+          subjectName: cs.subject.name,
+        })
+        subjectsByClass.set(cs.classId, list)
+      }
+
+      // Term scores keyed by `${classId}:${subjectId}`.
+      const scoresByKey = new Map<
+        string,
+        Array<{
+          academicTermId: string
+          termName: string
+          sequence: number
+          score: number | null
+        }>
+      >()
+
+      for (const score of scores) {
+        const key = `${score.classId}:${score.subjectId}`
+        const list = scoresByKey.get(key) ?? []
+        list.push({
+          academicTermId: score.academicTermId,
+          termName: score.academicTerm.name,
+          sequence: score.academicTerm.sequence,
+          score: score.finalScore === null ? null : Number(score.finalScore),
+        })
+        scoresByKey.set(key, list)
+      }
+
+      const classes = [...classById.values()].map((cls) => {
+        const subjectList = subjectsByClass.get(cls.classId) ?? []
+
+        const subjects = subjectList.map((subject) => {
+          const terms = (scoresByKey.get(`${cls.classId}:${subject.subjectId}`) ?? [])
+            .sort((a, b) => a.sequence - b.sequence)
+            .map((term) => ({
+              academicTermId: term.academicTermId,
+              termName: term.termName,
+              score: term.score,
+            }))
+
+          const valid = terms.filter(
+            (term): term is { academicTermId: string; termName: string; score: number } =>
+              term.score !== null,
+          )
+          const average =
+            valid.length > 0
+              ? Math.round(
+                  (valid.reduce((sum, term) => sum + term.score, 0) /
+                    valid.length) *
+                    10,
+                ) / 10
+              : null
+
+          return {
+            subjectId: subject.subjectId,
+            subjectName: subject.subjectName,
+            average,
+            termCount: valid.length,
+            terms,
+          }
+        })
+
+        return { ...cls, subjects }
+      })
+
+      return {
+        pupilId: pupil.id,
+        fullName: [pupil.firstName, pupil.lastName, pupil.otherNames]
+          .filter(Boolean)
+          .join(' '),
+        classes,
+      }
+    },
+
     async updatePupilPhoto(schoolId, pupilId, input, audit) {
       const prisma = getPrismaClient()
 

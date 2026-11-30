@@ -832,13 +832,18 @@ describe('report PDF rendering', () => {
     )
     const boxes = (await extractPdfBoxes(result.data))[0]!
     const items = (await extractPdfTextItems(result.data))[0]!
-    const panel = boxes.find(
+    // Four remark panels are now drawn (teacher, attitude, interest, conduct)
+    // in a 2x2 grid, so measure from the bottom row to keep asserting that the
+    // signature follows the panels directly rather than being pushed to the
+    // bottom of the page.
+    const panels = boxes.filter(
       (box) =>
         box.width > 255 &&
         box.width < 268 &&
         box.height > 75 &&
         box.height <= 95,
-    )!
+    )
+    const panel = panels[panels.length - 1]!
     const printedName = items.find(
       (item) => item.text.trim() === 'Grace Mensah',
     )!

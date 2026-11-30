@@ -3,7 +3,34 @@ import type {
   ReportInput,
 } from './types'
 
-export type TermRecordKind = 'attendance' | 'remarks' | 'attitude'
+export type TermRecordKind =
+  | 'attendance'
+  | 'remarks'
+  | 'attitude'
+  | 'interest'
+  | 'conduct'
+
+export type TextRecordKind = Exclude<TermRecordKind, 'attendance'>
+
+export const TEXT_FIELD: Record<
+  TextRecordKind,
+  'teacherRemarks' | 'attitude' | 'interest' | 'conduct'
+> = {
+  remarks: 'teacherRemarks',
+  attitude: 'attitude',
+  interest: 'interest',
+  conduct: 'conduct',
+}
+
+export const TEXT_SAVED_FIELD: Record<
+  TextRecordKind,
+  'savedTeacherRemarks' | 'savedAttitude' | 'savedInterest' | 'savedConduct'
+> = {
+  remarks: 'savedTeacherRemarks',
+  attitude: 'savedAttitude',
+  interest: 'savedInterest',
+  conduct: 'savedConduct',
+}
 
 /**
  * One editable row on a Class Teacher term-records page. The saved values are
@@ -19,10 +46,14 @@ export interface TermRecordRow {
   daysAttended: string
   teacherRemarks: string
   attitude: string
+  interest: string
+  conduct: string
   savedDaysOpened: number | null
   savedDaysAttended: number | null
   savedTeacherRemarks: string | null
   savedAttitude: string | null
+  savedInterest: string | null
+  savedConduct: string | null
   savedAt: string | null
 }
 
@@ -50,10 +81,14 @@ export function rowsFromInputs(
           : String(input.daysAttended),
       teacherRemarks: input?.teacherRemarks ?? '',
       attitude: input?.attitude ?? '',
+      interest: input?.interest ?? '',
+      conduct: input?.conduct ?? '',
       savedDaysOpened: input?.daysOpened ?? null,
       savedDaysAttended: input?.daysAttended ?? null,
       savedTeacherRemarks: input?.teacherRemarks ?? null,
       savedAttitude: input?.attitude ?? null,
+      savedInterest: input?.interest ?? null,
+      savedConduct: input?.conduct ?? null,
       savedAt: input?.updatedAt ?? null,
     }
   })
@@ -209,16 +244,16 @@ export interface TextPlan {
 }
 
 export function buildTextPlan(
-  kind: 'remarks' | 'attitude',
+  kind: TextRecordKind,
   rows: TermRecordRow[],
 ): TextPlan {
   const maxLength = kind === 'remarks' ? 1000 : 400
+  const field = TEXT_FIELD[kind]
+  const savedField = TEXT_SAVED_FIELD[kind]
 
   const planned: TextPlanRow[] = rows.map((row) => {
-    const raw =
-      kind === 'remarks' ? row.teacherRemarks : row.attitude
-    const saved =
-      kind === 'remarks' ? row.savedTeacherRemarks : row.savedAttitude
+    const raw = row[field]
+    const saved = row[savedField]
     const trimmed = raw.trim()
     const error =
       trimmed.length > maxLength
@@ -251,7 +286,7 @@ export function isRowComplete(
     )
   }
 
-  return (kind === 'remarks' ? row.teacherRemarks : row.attitude).trim() !== ''
+  return row[TEXT_FIELD[kind]].trim() !== ''
 }
 
 export function completedCount(
@@ -283,7 +318,11 @@ export function completionSummary(
       ? 'attendance records'
       : kind === 'remarks'
         ? 'teacher remarks'
-        : 'attitude entries'
+        : kind === 'attitude'
+          ? 'attitude entries'
+          : kind === 'interest'
+            ? 'interest entries'
+            : 'conduct entries'
 
   if (total === 0) {
     return `No pupils are enrolled, so there are no ${noun} to complete.`

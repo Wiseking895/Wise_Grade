@@ -160,6 +160,8 @@ export interface ReportSnapshot {
   remarks: {
     teacher: string | null
     attitude: string | null
+    interest: string | null
+    conduct: string | null
   }
   ranking: {
     enabled: boolean
@@ -525,6 +527,8 @@ function fingerprintFor(
           daysAttended: input.daysAttended,
           teacherRemarks: input.teacherRemarks,
           attitude: input.attitude,
+          interest: input.interest,
+          conduct: input.conduct,
           closingDate: input.closingDate,
           reopeningDate: input.reopeningDate,
         }
@@ -1076,6 +1080,8 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
         remarks: {
           teacher: text(input?.teacherRemarks),
           attitude: text(input?.attitude),
+          interest: text(input?.interest),
+          conduct: text(input?.conduct),
         },
         ranking: {
           enabled: settings.rankingEnabled,

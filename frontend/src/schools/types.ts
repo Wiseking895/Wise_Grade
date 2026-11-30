@@ -187,6 +187,35 @@ export interface PupilDetail extends Pupil {
   enrollments: PupilEnrollment[]
 }
 
+export interface PupilPerformanceTerm {
+  academicTermId: string
+  termName: string
+  score: number | null
+}
+
+export interface PupilPerformanceSubject {
+  subjectId: string
+  subjectName: string
+  average: number | null
+  termCount: number
+  terms: PupilPerformanceTerm[]
+}
+
+export interface PupilPerformanceClass {
+  classId: string
+  className: string
+  level: string | null
+  academicYearId: string
+  academicYearName: string
+  subjects: PupilPerformanceSubject[]
+}
+
+export interface PupilPerformanceHistory {
+  pupilId: string
+  fullName: string
+  classes: PupilPerformanceClass[]
+}
+
 export interface Subject {
   id: string
   schoolId: string

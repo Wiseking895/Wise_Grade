@@ -76,6 +76,8 @@ export const reportInputSchema = z
       .nullable(),
     teacherRemarks: optionalText(1000),
     attitude: optionalText(400),
+    interest: optionalText(400),
+    conduct: optionalText(400),
     closingDate: optionalDate,
     reopeningDate: optionalDate,
   })

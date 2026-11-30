@@ -5,6 +5,8 @@ import {
   MessageSquareText,
   RefreshCw,
   Save,
+  ShieldCheck,
+  Sparkles,
   Users,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -37,8 +39,11 @@ import {
   initialDaysOpened,
   isRowComplete,
   rowsFromInputs,
+  TEXT_FIELD,
+  TEXT_SAVED_FIELD,
   type TermRecordKind,
   type TermRecordRow,
+  type TextRecordKind,
 } from '../../reports/term-records'
 import { useAcademicTerms } from '../../reports/use-academic-terms'
 import { useUnsavedChangesWarning } from '../../reports/use-unsaved-changes-warning'
@@ -88,6 +93,28 @@ const PAGE_COPY: Record<
     emptyTitle: 'No pupils in this class',
     emptyDescription:
       'Add pupils to this class before recording attitude notes for the term.',
+  },
+  interest: {
+    title: 'Interest',
+    description:
+      "Record each pupil's interests for the term using the same free-text form printed on the report card. No grading scale is applied, and the saved note is copied into the report snapshot at generation time.",
+    noun: 'Interest',
+    saveLabel: 'Save interest notes',
+    icon: Sparkles,
+    emptyTitle: 'No pupils in this class',
+    emptyDescription:
+      'Add pupils to this class before recording interest notes for the term.',
+  },
+  conduct: {
+    title: 'Conduct',
+    description:
+      "Record each pupil's conduct for the term using the same free-text form printed on the report card. No grading scale is applied, and the saved note is copied into the report snapshot at generation time.",
+    noun: 'Conduct',
+    saveLabel: 'Save conduct notes',
+    icon: ShieldCheck,
+    emptyTitle: 'No pupils in this class',
+    emptyDescription:
+      'Add pupils to this class before recording conduct notes for the term.',
   },
 }
 
@@ -424,11 +451,13 @@ export default function ClassTermRecordsPage({
   }
 
   async function saveTextRows(
-    textKind: 'remarks' | 'attitude',
+    textKind: TextRecordKind,
     targets: TermRecordRow[],
   ) {
     if (!schoolId || !selected) return
 
+    const field = TEXT_FIELD[textKind]
+    const savedField = TEXT_SAVED_FIELD[textKind]
     const plan = buildTextPlan(textKind, rows)
     const targetIds = new Set(targets.map((row) => row.pupilId))
     const planned = plan.rows.filter((row) => targetIds.has(row.pupilId))
@@ -449,11 +478,7 @@ export default function ClassTermRecordsPage({
     const changed = planned.filter((row) => row.dirty)
 
     if (changed.length === 0) {
-      setSuccess(
-        textKind === 'remarks'
-          ? 'There are no remark changes to save.'
-          : 'There are no attitude changes to save.',
-      )
+      setSuccess(`There are no ${copy.noun.toLowerCase()} changes to save.`)
       return
     }
 
@@ -471,9 +496,7 @@ export default function ClassTermRecordsPage({
             academicTermId: selected.termId,
             classId,
             pupilId: row.pupilId,
-            ...(textKind === 'remarks'
-              ? { teacherRemarks: row.value }
-              : { attitude: row.value }),
+            [field]: row.value,
           })
           return { row, updatedAt: response.input.updatedAt }
         } finally {
@@ -490,26 +513,16 @@ export default function ClassTermRecordsPage({
 
       if (result.status === 'fulfilled') {
         saved += 1
-        patchRow(
-          plannedRow.pupilId,
-          textKind === 'remarks'
-            ? {
-                savedTeacherRemarks: plannedRow.value,
-                savedAt: result.value.updatedAt,
-              }
-            : {
-                savedAttitude: plannedRow.value,
-                savedAt: result.value.updatedAt,
-              },
-        )
+        patchRow(plannedRow.pupilId, {
+          [savedField]: plannedRow.value,
+          savedAt: result.value.updatedAt,
+        })
         setRowError(plannedRow.pupilId, null)
       } else {
         const pupil = rows.find((row) => row.pupilId === plannedRow.pupilId)
         const message = errorMessage(
           result.reason,
-          textKind === 'remarks'
-            ? 'Could not save this remark.'
-            : 'Could not save this attitude note.',
+          `Could not save this ${copy.noun.toLowerCase()} note.`,
         )
         failures.push(`${pupil?.pupilName ?? 'Pupil'}: ${message}`)
         setRowError(plannedRow.pupilId, message)
@@ -524,13 +537,9 @@ export default function ClassTermRecordsPage({
       )
     } else {
       setSuccess(
-        textKind === 'remarks'
-          ? `Saved remarks for ${saved} ${
-              saved === 1 ? 'pupil' : 'pupils'
-            } in this class and term.`
-          : `Saved attitude notes for ${saved} ${
-              saved === 1 ? 'pupil' : 'pupils'
-            } in this class and term.`,
+        `Saved ${copy.noun.toLowerCase()} notes for ${saved} ${
+          saved === 1 ? 'pupil' : 'pupils'
+        } in this class and term.`,
       )
     }
   }
@@ -743,8 +752,8 @@ export default function ClassTermRecordsPage({
               const rowDirty = planRow?.dirty ?? false
               const rowComplete = isRowComplete(kind, row)
               const updated = savedLabel(row.savedAt)
-              const remarkValue = row.teacherRemarks
-              const attitudeValue = row.attitude
+              const textValue =
+                kind === 'attendance' ? '' : row[TEXT_FIELD[kind]]
 
               return (
                 <Panel key={row.pupilId}>
@@ -812,37 +821,20 @@ export default function ClassTermRecordsPage({
                       />
                     ) : null}
 
-                    {kind === 'remarks' ? (
+                    {kind !== 'attendance' ? (
                       <TextareaField
-                        label="Teacher's remark"
-                        rows={4}
-                        maxLength={1000}
-                        value={remarkValue}
+                        label={copy.noun}
+                        rows={kind === 'remarks' ? 4 : 3}
+                        maxLength={kind === 'remarks' ? 1000 : 400}
+                        value={textValue}
                         onChange={(event) =>
                           patchRow(row.pupilId, {
-                            teacherRemarks: event.target.value,
+                            [TEXT_FIELD[kind]]: event.target.value,
                           })
                         }
                         error={rowErrors[row.pupilId] ?? planRow?.error ?? undefined}
-                        placeholder="Write the class teacher's verified remark for this pupil. Leave blank rather than inventing a remark."
-                        hint={`${remarkValue.length}/1000 characters. Printed on the report card exactly as written.`}
-                      />
-                    ) : null}
-
-                    {kind === 'attitude' ? (
-                      <TextareaField
-                        label="Attitude"
-                        rows={3}
-                        maxLength={400}
-                        value={attitudeValue}
-                        onChange={(event) =>
-                          patchRow(row.pupilId, {
-                            attitude: event.target.value,
-                          })
-                        }
-                        error={rowErrors[row.pupilId] ?? planRow?.error ?? undefined}
-                        placeholder="Describe this pupil's attitude in the same free-text form used on the report card. Leave blank rather than inventing a note."
-                        hint={`${attitudeValue.length}/400 characters. Printed on the report card exactly as written.`}
+                        placeholder={`Describe this pupil's ${copy.noun.toLowerCase()} in the same free-text form used on the report card. Leave blank rather than inventing a note.`}
+                        hint={`${textValue.length}/${kind === 'remarks' ? 1000 : 400} characters. Printed on the report card exactly as written.`}
                       />
                     ) : null}
                   </div>

@@ -1413,6 +1413,9 @@ model ReportInput {
 
   teacherRemarks String? @db.VarChar(1000)
   attitude       String? @db.VarChar(400)
+  /// Qualitative pupil-development notes recorded per term by the class teacher.
+  interest String? @db.VarChar(400)
+  conduct  String? @db.VarChar(400)
 
   closingDate   DateTime? @db.Date
   reopeningDate DateTime? @db.Date

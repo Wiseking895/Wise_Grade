@@ -33,10 +33,14 @@ function row(overrides: Partial<TermRecordRow> = {}): TermRecordRow {
     daysAttended: '58',
     teacherRemarks: '',
     attitude: '',
+    interest: '',
+    conduct: '',
     savedDaysOpened: 60,
     savedDaysAttended: 58,
     savedTeacherRemarks: null,
     savedAttitude: null,
+    savedInterest: null,
+    savedConduct: null,
     savedAt: null,
     ...overrides,
   }
@@ -61,6 +65,8 @@ const input: ReportInput = {
   daysAttended: 57,
   teacherRemarks: 'A steady term.',
   attitude: 'Cooperative.',
+  interest: 'Reading and drawing.',
+  conduct: 'Well behaved.',
   closingDate: null,
   reopeningDate: null,
   updatedAt: '2026-07-01T10:00:00.000Z',
@@ -293,8 +299,10 @@ describe('class teacher term-record pages', () => {
     assert.match(page, /academicTermId: selected\.termId/)
     assert.match(page, /classId,/)
     assert.match(page, /pupilId: row\.pupilId/)
-    assert.match(page, /teacherRemarks: row\.value/)
-    assert.match(page, /attitude: row\.value/)
+    // The per-kind field is resolved through TEXT_FIELD so one shared page
+    // handles remarks, attitude, interest and conduct.
+    assert.match(page, /\[field\]: row\.value/)
+    assert.match(page, /TEXT_FIELD\[textKind\]/)
     assert.match(page, /discard them/)
   })
 

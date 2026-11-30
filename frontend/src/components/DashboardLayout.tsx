@@ -14,6 +14,8 @@ import {
   Menu,
   MessageSquareText,
   School,
+  ShieldCheck,
+  Sparkles,
   Table2,
   UserRound,
   Users,
@@ -107,6 +109,18 @@ const NAV_ITEMS: NavItem[] = [  {
     to: '/dashboard/attitude',
     label: 'Attitude',
     icon: HeartHandshake,
+    roles: CLASS_TEACHER_ROLES,
+  },
+  {
+    to: '/dashboard/interest',
+    label: 'Interest',
+    icon: Sparkles,
+    roles: CLASS_TEACHER_ROLES,
+  },
+  {
+    to: '/dashboard/conduct',
+    label: 'Conduct',
+    icon: ShieldCheck,
     roles: CLASS_TEACHER_ROLES,
   },
   {

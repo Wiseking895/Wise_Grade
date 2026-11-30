@@ -114,6 +114,8 @@ function mapInput(row: {
   daysAttended: number | null
   teacherRemarks: string | null
   attitude: string | null
+  interest: string | null
+  conduct: string | null
   closingDate: Date | null
   reopeningDate: Date | null
   updatedAt: Date
@@ -129,6 +131,8 @@ function mapInput(row: {
     daysAttended: row.daysAttended,
     teacherRemarks: row.teacherRemarks,
     attitude: row.attitude,
+    interest: row.interest,
+    conduct: row.conduct,
     closingDate: dateOnly(row.closingDate),
     reopeningDate: dateOnly(row.reopeningDate),
     updatedAt: row.updatedAt,
@@ -599,6 +603,8 @@ export function createPrismaReportRepository(): ReportRepository {
           daysAttended: input.daysAttended ?? null,
           teacherRemarks: input.teacherRemarks ?? null,
           attitude: input.attitude ?? null,
+          interest: input.interest ?? null,
+          conduct: input.conduct ?? null,
           closingDate: parseDate(input.closingDate) ?? null,
           reopeningDate: parseDate(input.reopeningDate) ?? null,
           updatedByMembershipId: actor.membershipId,
@@ -616,6 +622,8 @@ export function createPrismaReportRepository(): ReportRepository {
             ? { teacherRemarks: input.teacherRemarks }
             : {}),
           ...(input.attitude !== undefined ? { attitude: input.attitude } : {}),
+          ...(input.interest !== undefined ? { interest: input.interest } : {}),
+          ...(input.conduct !== undefined ? { conduct: input.conduct } : {}),
           ...(input.closingDate !== undefined
             ? { closingDate: parseDate(input.closingDate) }
             : {}),
@@ -643,6 +651,8 @@ export function createPrismaReportRepository(): ReportRepository {
           hasTeacherRemarks:
             row.teacherRemarks !== null && row.teacherRemarks.trim() !== '',
           hasAttitude: row.attitude !== null && row.attitude.trim() !== '',
+          hasInterest: row.interest !== null && row.interest.trim() !== '',
+          hasConduct: row.conduct !== null && row.conduct.trim() !== '',
         },
       )
 

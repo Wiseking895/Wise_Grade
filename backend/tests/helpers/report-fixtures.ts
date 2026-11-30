@@ -86,6 +86,8 @@ export interface FixturePupil {
   daysAttended?: number | null
   teacherRemarks?: string | null
   attitude?: string | null
+  interest?: string | null
+  conduct?: string | null
   photoReference?: string | null
   /** Enrollment timestamp; defaults to before any request in the fixtures. */
   enrolledAt?: Date
@@ -229,6 +231,8 @@ export function makeReportData(
       daysAttended: pupil.daysAttended === undefined ? 55 : pupil.daysAttended,
       teacherRemarks: pupil.teacherRemarks ?? null,
       attitude: pupil.attitude ?? null,
+      interest: pupil.interest ?? null,
+      conduct: pupil.conduct ?? null,
       closingDate: null,
       reopeningDate: null,
       updatedAt: new Date('2026-07-01T00:00:00.000Z'),

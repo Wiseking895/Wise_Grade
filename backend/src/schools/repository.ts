@@ -405,6 +405,37 @@ export interface MovePupilInput {
   startedOn?: string
 }
 
+/** One subject's term-by-term finalized scores for a historical class. */
+export interface PupilPerformanceSubject {
+  subjectId: string
+  subjectName: string
+  /** Average of the available finalized term scores (out of 100). */
+  average: number | null
+  /** Number of finalized terms that contributed to the average. */
+  termCount: number
+  terms: Array<{
+    academicTermId: string
+    termName: string
+    score: number | null
+  }>
+}
+
+/** One historical class enrollment and its per-subject performance. */
+export interface PupilPerformanceClass {
+  classId: string
+  className: string
+  level: string | null
+  academicYearId: string
+  academicYearName: string
+  subjects: PupilPerformanceSubject[]
+}
+
+export interface PupilPerformanceHistory {
+  pupilId: string
+  fullName: string
+  classes: PupilPerformanceClass[]
+}
+
 export interface CreateSubjectInput {
   name: string
   code?: string | null
@@ -783,6 +814,11 @@ export interface SchoolRepository {
     schoolId: string,
     pupilId: string,
   ): Promise<PupilPhotoRecord | null>
+  /** Read-only, school-scoped academic performance history across classes. */
+  getPupilPerformanceHistory(
+    schoolId: string,
+    pupilId: string,
+  ): Promise<PupilPerformanceHistory>
   updatePupilPhoto(
     schoolId: string,
     pupilId: string,

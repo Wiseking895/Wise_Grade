@@ -21,6 +21,7 @@ import type {
   PupilMergeInput,
   PupilMergePreview,
   PupilMergeResult,
+  PupilPerformanceHistory,
   PupilStatus,
   RegisterClassWithTeacherInput,
   RegisterTeacherInput,
@@ -269,6 +270,15 @@ export function listPupils(schoolId: string, query: PupilQuery = {}) {
 export function getPupil(schoolId: string, pupilId: string) {
   return apiRequest<{ pupil: PupilDetail }>(
     schoolPath(schoolId, `/pupils/${pupilId}`),
+  )
+}
+
+export function getPupilPerformanceHistory(
+  schoolId: string,
+  pupilId: string,
+) {
+  return apiRequest<{ performance: PupilPerformanceHistory }>(
+    schoolPath(schoolId, `/pupils/${pupilId}/performance`),
   )
 }
 

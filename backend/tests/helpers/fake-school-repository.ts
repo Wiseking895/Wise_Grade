@@ -47,6 +47,7 @@ import type {
   PupilMergePreviewRecord,
   PupilMergeResult,
   PupilPhotoRecord,
+  PupilPerformanceHistory,
   PupilRecord,
   RegisterClassWithTeacherInput,
   RegisterTeacherInput,
@@ -3005,6 +3006,50 @@ export class FakeSchoolRepository implements SchoolRepository {
     this.requirePupil(schoolId, pupilId)
     const photo = this.pupilPhotos.get(pupilId)
     return photo ? { ...photo } : null
+  }
+
+  async getPupilPerformanceHistory(
+    schoolId: string,
+    pupilId: string,
+  ): Promise<PupilPerformanceHistory> {
+    const pupil = this.requirePupil(schoolId, pupilId)
+
+    // The in-memory fake does not persist finalized scores; it returns the
+    // pupil's enrollment classes with their registered subjects and no scores,
+    // which is enough to exercise route authorization and the empty state.
+    const enrollmentClasses = [...this.enrollments.values()]
+      .filter((enrollment) => enrollment.pupilId === pupilId)
+      .sort((a, b) => a.startedOn.localeCompare(b.startedOn))
+
+    const classes = enrollmentClasses.map((enrollment) => {
+      const cls = this.classes.get(enrollment.classId)
+      const subjects = [...this.classSubjects.values()]
+        .filter((cs) => cs.classId === enrollment.classId)
+        .map((cs) => ({
+          subjectId: cs.subjectId,
+          subjectName: cs.subjectName,
+          average: null,
+          termCount: 0,
+          terms: [],
+        }))
+
+      return {
+        classId: enrollment.classId,
+        className: cls?.name ?? 'Class',
+        level: cls?.level ?? null,
+        academicYearId: enrollment.academicYearId,
+        academicYearName: enrollment.academicYearName,
+        subjects,
+      }
+    })
+
+    return {
+      pupilId: pupil.id,
+      fullName: [pupil.firstName, pupil.otherNames, pupil.lastName]
+        .filter(Boolean)
+        .join(' '),
+      classes,
+    }
   }
 
   async updatePupilPhoto(

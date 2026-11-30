@@ -203,7 +203,10 @@ const EXTREME_STYLE: ReportStyle = {
   academicTitleHeight: 12,
   columnHeaderHeight: 20,
   summaryHeight: 27,
-  remarksMin: 48,
+  // The extreme profile now renders four remark panels (teacher, attitude,
+  // interest, conduct) in a 2x2 grid, so its minimum panel height is slightly
+  // lower to keep the largest realistic subject list on one A4 page.
+  remarksMin: 42,
   signatureHeight: 42,
   gradingHeader: 13,
   gradingRow: 9.5,
@@ -726,12 +729,23 @@ function measureRemarksHeight(
   const width = (CONTENT_WIDTH - REMARK_GAP) / 2 - 8
   const teacher = safeText(state.snapshot.remarks.teacher)
   const attitude = safeText(state.snapshot.remarks.attitude)
-  const textHeightValue = Math.max(
+  const interest = safeText(state.snapshot.remarks.interest)
+  const conduct = safeText(state.snapshot.remarks.conduct)
+
+  const rowOne = Math.max(
     textHeight(state, teacher, 'regular', style.remarkSize, width, 1),
     textHeight(state, attitude, 'regular', style.remarkSize, width, 1),
   )
+  const rowTwo = Math.max(
+    textHeight(state, interest, 'regular', style.remarkSize, width, 1),
+    textHeight(state, conduct, 'regular', style.remarkSize, width, 1),
+  )
 
-  return Math.max(style.remarksMin, textHeightValue + 17)
+  return (
+    Math.max(style.remarksMin, rowOne + 17) +
+    Math.max(style.remarksMin, rowTwo + 17) +
+    4
+  )
 }
 
 function gradingRows(
@@ -1471,19 +1485,64 @@ function drawRemarks(
   style: ReportStyle,
 ): number {
   const { doc, snapshot } = state
-  const y = startY
-  const height = measureRemarksHeight(state, style)
   const width = (CONTENT_WIDTH - REMARK_GAP) / 2
-  const remarks = safeText(snapshot.remarks.teacher)
-  const attitude = safeText(snapshot.remarks.attitude)
+  const rowOneHeight = Math.max(
+    style.remarksMin,
+    Math.max(
+      textHeight(
+        state,
+        safeText(snapshot.remarks.teacher),
+        'regular',
+        style.remarkSize,
+        width - 8,
+        1,
+      ),
+      textHeight(
+        state,
+        safeText(snapshot.remarks.attitude),
+        'regular',
+        style.remarkSize,
+        width - 8,
+        1,
+      ),
+    ) + 17,
+  )
+  const rowTwoHeight = Math.max(
+    style.remarksMin,
+    Math.max(
+      textHeight(
+        state,
+        safeText(snapshot.remarks.interest),
+        'regular',
+        style.remarkSize,
+        width - 8,
+        1,
+      ),
+      textHeight(
+        state,
+        safeText(snapshot.remarks.conduct),
+        'regular',
+        style.remarkSize,
+        width - 8,
+        1,
+      ),
+    ) + 17,
+  )
 
-  const boxes = [
-    ["TEACHER'S REMARKS", remarks],
-    ['ATTITUDE', attitude],
-  ] as const
+  const boxes: Array<{ label: string; value: string }> = [
+    { label: "TEACHER'S REMARKS", value: safeText(snapshot.remarks.teacher) },
+    { label: 'ATTITUDE', value: safeText(snapshot.remarks.attitude) },
+    { label: 'INTEREST', value: safeText(snapshot.remarks.interest) },
+    { label: 'CONDUCT', value: safeText(snapshot.remarks.conduct) },
+  ]
 
-  boxes.forEach(([label, value], index) => {
-    const x = LEFT + index * (width + REMARK_GAP)
+  boxes.forEach((box, index) => {
+    const column = index % 2
+    const row = Math.floor(index / 2)
+    const x = LEFT + column * (width + REMARK_GAP)
+    const y = row === 0 ? startY : startY + rowOneHeight + 4
+    const height = row === 0 ? rowOneHeight : rowTwoHeight
+
     doc.save()
     doc.strokeColor(COLORS.border).lineWidth(0.8)
     doc.rect(x, y, width, height).stroke()
@@ -1492,7 +1551,7 @@ function drawRemarks(
       .font(state.fontBold)
       .fontSize(style.remarkLabelSize)
       .fillColor(COLORS.ink)
-      .text(label, x + 4, y + 3, {
+      .text(box.label, x + 4, y + 3, {
         width: width - 8,
         height: 9,
         ellipsis: true,
@@ -1501,14 +1560,14 @@ function drawRemarks(
       .font(state.fontRegular)
       .fontSize(style.remarkSize)
       .fillColor(COLORS.ink)
-      .text(value, x + 4, y + 14, {
+      .text(box.value, x + 4, y + 14, {
         width: width - 8,
         height: height - 17,
         lineGap: 1,
       })
   })
 
-  return y + height + style.sectionGap
+  return startY + rowOneHeight + rowTwoHeight + 4 + style.sectionGap
 }
 
 function drawSignature(
