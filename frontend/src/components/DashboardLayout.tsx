@@ -430,13 +430,13 @@ export default function DashboardLayout() {
 
             <div className="flex min-w-0 items-center gap-2 sm:gap-3">
               {memberships.length > 1 ? (
-                <label className="flex items-center gap-2 text-xs font-semibold text-gradely-muted">
+                <label className="flex min-w-0 items-center gap-2 text-xs font-semibold text-gradely-muted">
                   <span className="hidden sm:inline">School</span>
                   <select
                     aria-label="Switch school"
                     value={membership.schoolId}
                     onChange={(event) => selectSchool(event.target.value)}
-                    className="max-w-48 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-gradely-text shadow-sm"
+                    className="min-w-0 max-w-[8.5rem] rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-gradely-text shadow-sm sm:max-w-48"
                   >
                     {memberships.map((item) => (
                       <option key={item.schoolId} value={item.schoolId}>

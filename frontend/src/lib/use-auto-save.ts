@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import {
   AutoSaveEngine,
   type AutoSaveEngineOptions,
@@ -18,8 +18,12 @@ export interface UseAutoSaveOptions<T> {
 }
 
 export interface UseAutoSaveResult extends AutoSaveSnapshot {
-  /** Save pending edits immediately, e.g. on field blur. */
-  flush: () => Promise<void>
+  /**
+   * Save pending edits immediately and resolve to true once the backend has
+   * confirmed them. False means a validation rule or failed request still
+   * blocks the newest value.
+   */
+  flush: () => Promise<boolean>
   /** Retry the last failed save with the newest value. */
   retry: () => Promise<void>
 }
@@ -66,8 +70,24 @@ export function useAutoSave<T>({
     engine.setCanSave(canSave)
   }, [engine, canSave])
 
+  // Dispose only after the current effect generation has settled. React's
+  // StrictMode intentionally mounts, unmounts and remounts effects in
+  // development; disposing inside that simulated unmount would permanently
+  // disable the engine and leave edits stuck on "Unsaved changes".
+  const generation = useRef(0)
   useEffect(() => {
-    return () => engine.dispose()
+    generation.current += 1
+    const mountedGeneration = generation.current
+
+    return () => {
+      const timer = setTimeout(() => {
+        if (generation.current === mountedGeneration) engine.dispose()
+      }, 0)
+
+      // The timer is intentionally left to run; the generation check decides
+      // whether this was a real unmount or StrictMode's rehearsal.
+      void timer
+    }
   }, [engine])
 
   const snapshot = useSyncExternalStore(

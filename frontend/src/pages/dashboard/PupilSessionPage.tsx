@@ -2,6 +2,7 @@ import {
   Archive,
   ArrowLeft,
   BarChart3,
+  CalendarCheck,
   ClipboardList,
   GraduationCap,
   HeartHandshake,
@@ -623,6 +624,17 @@ export default function PupilSessionPage() {
             onClick={() =>
               navigate(
                 `/dashboard/interest?pupilId=${pupil.id}${
+                  pupil.currentClassId ? `&classId=${pupil.currentClassId}` : ''
+                }`,
+              )
+            }
+          />
+          <ActionButton
+            icon={CalendarCheck}
+            label="Attendance"
+            onClick={() =>
+              navigate(
+                `/dashboard/attendance?pupilId=${pupil.id}${
                   pupil.currentClassId ? `&classId=${pupil.currentClassId}` : ''
                 }`,
               )

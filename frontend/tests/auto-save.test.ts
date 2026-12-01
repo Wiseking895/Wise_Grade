@@ -312,6 +312,91 @@ describe('auto-save engine', () => {
     assert.equal(engine.getSnapshot().status, 'idle')
     assert.equal(engine.getSnapshot().hasPendingChanges, false)
   })
+
+  it('waits for an in-flight save and drains the newest value on flush', async () => {
+    const timers = manualTimers()
+    const saved: string[] = []
+    let releaseFirst: () => void = () => {}
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+
+    const engine = engineFor(
+      async (value) => {
+        saved.push(value.value)
+
+        if (saved.length === 1) {
+          await firstGate
+        }
+      },
+      timers,
+    )
+
+    engine.setEnabled(true)
+    engine.setValue({ value: 'first' })
+    timers.advance(800)
+    await settle()
+    assert.deepEqual(saved, ['first'])
+
+    // A newer edit lands while the first request is still open, then the
+    // screen navigates away and flushes.
+    engine.setValue({ value: 'second' })
+    const flushed = engine.flush()
+    let resolved = false
+    void flushed.then(() => {
+      resolved = true
+    })
+    await settle()
+    assert.equal(resolved, false, 'flush must wait for the open request')
+
+    releaseFirst()
+    const clean = await flushed
+
+    assert.equal(clean, true)
+    assert.deepEqual(saved, ['first', 'second'])
+    assert.equal(engine.getSnapshot().status, 'saved')
+    assert.equal(engine.getSnapshot().hasPendingChanges, false)
+  })
+
+  it('reports an unsafe flush while validation still blocks the value', async () => {
+    const timers = manualTimers()
+    const saved: string[] = []
+    const engine = engineFor(
+      async (value) => {
+        saved.push(value.value)
+      },
+      timers,
+    )
+
+    engine.setCanSave(false)
+    engine.setEnabled(true)
+    engine.setValue({ value: 'incomplete' })
+
+    const clean = await engine.flush()
+
+    assert.equal(clean, false)
+    assert.deepEqual(saved, [])
+    assert.equal(engine.getSnapshot().status, 'pending')
+  })
+
+  it('sends the newest pending value once when the screen is disposed', async () => {
+    const timers = manualTimers()
+    const saved: string[] = []
+    const engine = engineFor(
+      async (value) => {
+        saved.push(value.value)
+      },
+      timers,
+    )
+
+    engine.setEnabled(true)
+    engine.setValue({ value: 'typed then navigated' })
+    engine.dispose()
+    await settle()
+
+    assert.deepEqual(saved, ['typed then navigated'])
+    assert.equal(engine.getSnapshot().hasPendingChanges, true)
+  })
 })
 
 function source(path: string): Promise<string> {

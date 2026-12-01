@@ -68,6 +68,9 @@ export class AutoSaveEngine<T> {
   private inFlight = false
   private queued = false
   private disposed = false
+  private activeSave: Promise<void> | null = null
+  private activeKey: string | null = null
+  private lastRunSucceeded = false
   private timer: ReturnType<typeof setTimeout> | null = null
   private runId = 0
   private options: AutoSaveEngineOptions<T>
@@ -215,44 +218,63 @@ export class AutoSaveEngine<T> {
     }, delayMs)
   }
 
-  /** Save any pending edit now, for example when a field loses focus. */
-  flush = async (): Promise<void> => {
+  /**
+   * Save any pending edit now, for example when a field loses focus or a
+   * screen switches pupil. Resolves to true when the backend has confirmed
+   * everything, false when a validation rule or a failed request still blocks
+   * the pending value.
+   */
+  flush = async (): Promise<boolean> => {
     this.cancelTimer()
 
-    if (!this.enabled || this.latestKey === this.savedKey) {
-      return
+    if (this.disposed) return this.latestKey === this.savedKey
+    if (!this.enabled) return this.latestKey === this.savedKey
+
+    // Drain until the newest local value is confirmed. Each pass waits for any
+    // request already in flight, so navigating away cannot overtake a save.
+    for (let pass = 0; pass < 25; pass += 1) {
+      if (this.activeSave) {
+        await this.activeSave
+        continue
+      }
+
+      if (this.latestKey === this.savedKey) return true
+      if (!this.canSave) return false
+
+      await this.run()
+
+      if (this.snapshot.status === 'error') return false
+      if (!this.activeSave && this.latestKey === this.savedKey) return true
     }
 
-    if (this.inFlight) {
-      this.queued = true
-      return
-    }
-
-    await this.run()
+    return this.latestKey === this.savedKey && this.snapshot.status !== 'error'
   }
 
   /** Retry after a failure using the newest local value. */
   retry = async (): Promise<void> => {
     this.cancelTimer()
 
-    if (this.inFlight) {
-      this.queued = true
-      return
+    if (this.activeSave) {
+      await this.activeSave
     }
 
     if (!this.enabled || this.latestKey === this.savedKey) {
       return
     }
 
+    if (!this.canSave) return
+
     await this.run()
   }
 
   private async run(): Promise<void> {
+    this.cancelTimer()
+
     if (this.disposed || !this.enabled) return
 
-    if (this.inFlight) {
+    if (this.activeSave) {
       this.queued = true
-      return
+      return this.activeSave
     }
 
     if (!this.canSave) {
@@ -269,12 +291,36 @@ export class AutoSaveEngine<T> {
       return
     }
 
+    const task = this.performSave()
+    this.activeSave = task
+
+    try {
+      await task
+    } finally {
+      this.activeSave = null
+      this.activeKey = null
+
+      if (!this.disposed && this.queued) {
+        this.queued = false
+        // A newer edit arrived during the request. Save it immediately, but
+        // only when the previous request succeeded; a failure must wait for an
+        // explicit retry or another edit.
+        if (this.lastRunSucceeded) {
+          this.schedule(0)
+        }
+      }
+    }
+  }
+
+  private async performSave(): Promise<void> {
     const runId = ++this.runId
     const value = this.value
     const key = this.latestKey
 
     this.inFlight = true
     this.queued = false
+    this.activeKey = key
+    this.lastRunSucceeded = false
     this.publish({ status: 'saving', error: null, hasPendingChanges: true })
 
     let succeeded = false
@@ -316,22 +362,43 @@ export class AutoSaveEngine<T> {
       }
     } finally {
       this.inFlight = false
-
-      if (!this.disposed && this.queued) {
-        this.queued = false
-        // A newer edit arrived during the request. Save it immediately, but
-        // only when the previous request succeeded; a failure must wait for an
-        // explicit retry or another edit.
-        if (succeeded) {
-          this.schedule(0)
-        }
-      }
+      this.lastRunSucceeded = succeeded
     }
   }
 
+  /**
+   * Stop the engine. A pending edit is still sent once, best effort, so
+   * closing a screen or following a sidebar link does not silently discard a
+   * change the teacher just typed.
+   */
   dispose(): void {
-    this.disposed = true
     this.cancelTimer()
+
+    if (!this.disposed && this.enabled && this.canSave) {
+      const pendingKey = this.latestKey
+
+      if (pendingKey !== this.savedKey) {
+        const pendingValue = this.value
+        const active = this.activeSave
+
+        const saveLatest = () => {
+          if (pendingKey === this.savedKey) return
+          void Promise.resolve(this.options.save(pendingValue)).catch(
+            () => undefined,
+          )
+        }
+
+        if (active && this.activeKey === pendingKey) {
+          // The in-flight request already carries the newest value.
+        } else if (active) {
+          void active.finally(saveLatest)
+        } else {
+          saveLatest()
+        }
+      }
+    }
+
+    this.disposed = true
     this.listeners.clear()
   }
 }

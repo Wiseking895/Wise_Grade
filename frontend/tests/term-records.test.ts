@@ -322,3 +322,86 @@ describe('class teacher term-record pages', () => {
     assert.match(hook, /addEventListener\('click', onClick, true\)/)
   })
 })
+
+describe('pupil-level term-record workspaces', () => {
+  it('sends attendance, interest, conduct and attitude to the pupil workspace', async () => {
+    const wrappers = [
+      ['AttendancePage', 'attendance'],
+      ['InterestPage', 'interest'],
+      ['ConductPage', 'conduct'],
+      ['AttitudePage', 'attitude'],
+    ] as const
+
+    for (const [file, kind] of wrappers) {
+      const page = await source(`../src/pages/dashboard/${file}.tsx`)
+
+      assert.match(
+        page,
+        new RegExp(`<PupilTermRecordsPage kind="${kind}" />`),
+      )
+      assert.doesNotMatch(page, /ClassTermRecordsPage/)
+    }
+
+    // Teacher's Remarks is deliberately left on the class-level manual page.
+    const remarks = await source('../src/pages/dashboard/TeacherRemarksPage.tsx')
+    assert.match(remarks, /<ClassTermRecordsPage kind="remarks" \/>/)
+  })
+
+  it('opens the selected pupil directly with previous/next inside the class', async () => {
+    const page = await source('../src/pages/dashboard/PupilTermRecordsPage.tsx')
+
+    // The URL pupil id selects the editor; the roster only appears without it.
+    assert.match(page, /searchParams\.get\('pupilId'\)/)
+    assert.match(page, /key=\{selectedRow\.pupilId\}/)
+    assert.match(page, /position=\{position\}/)
+    assert.match(page, /rows\.length/)
+    assert.match(page, /ChevronLeft/)
+    assert.match(page, /ChevronRight/)
+    assert.match(page, /Previous/)
+    assert.match(page, /Next/)
+    assert.match(page, /All pupils/)
+    assert.match(page, /onBack=\{\(\) => void backToRoster\(\)\}/)
+
+    // Class and term survive navigation and refresh.
+    assert.match(page, /next\.set\('pupilId', nextPupilId\)/)
+    assert.match(page, /next\.set\('classId', classId\)/)
+    assert.match(page, /next\.set\('termId', effectiveTermId\)/)
+    assert.match(page, /next\.delete\('pupilId'\)/)
+
+    // The old scroll-into-list behaviour is gone from this screen.
+    assert.doesNotMatch(page, /scrollIntoView/)
+  })
+
+  it('autosaves every pupil record without a Save button', async () => {
+    const page = await source('../src/pages/dashboard/PupilTermRecordsPage.tsx')
+
+    assert.match(page, /useAutoSave/)
+    assert.match(page, /<AutoSaveIndicator/)
+    assert.match(page, /upsertReportInput/)
+    assert.match(page, /onRetry=\{\(\) => void autoSave\.retry\(\)\}/)
+    assert.match(page, /onBlur=\{\(\) => void autoSave\.flush\(\)\}/)
+
+    // Attendance writes both linked fields; text kinds write only their own.
+    assert.match(page, /daysOpened: opened,/)
+    assert.match(page, /daysAttended: attended,/)
+    assert.match(page, /\[field\]: stored/)
+
+    // Pending saves are awaited before a pupil/class/term change.
+    assert.match(page, /guardNavigation/)
+    assert.match(page, /flushRef/)
+    assert.match(page, /const clean = await flush\(\)/)
+
+    // No manual Save control or save-all path remains.
+    assert.doesNotMatch(page, /<Save\b/)
+    assert.doesNotMatch(page, /saveAll|saveRow|Save pupil/)
+    assert.doesNotMatch(page, /saveLabel/)
+  })
+
+  it('links attendance from the pupil session like the other record actions', async () => {
+    const page = await source('../src/pages/dashboard/PupilSessionPage.tsx')
+
+    assert.match(page, /import \{[\s\S]*CalendarCheck,[\s\S]*\} from 'lucide-react'/)
+    assert.match(page, /label="Attendance"/)
+    assert.match(page, /\/dashboard\/attendance\?pupilId=\$\{pupil\.id\}/)
+  })
+})

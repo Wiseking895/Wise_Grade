@@ -1,5 +1,5 @@
-import ClassTermRecordsPage from './ClassTermRecordsPage'
+import PupilTermRecordsPage from './PupilTermRecordsPage'
 
 export default function ConductPage() {
-  return <ClassTermRecordsPage kind="conduct" />
+  return <PupilTermRecordsPage kind="conduct" />
 }

@@ -35,7 +35,7 @@ export default function LocationIndicator() {
           placeLine ? `${placeLine}, ` : ''
         }${timeZone}`}
         title={placeLine ? `${placeLine}\n${timeZone}` : timeZone}
-        className="flex min-w-0 max-w-[10.5rem] shrink-0 items-center gap-2 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-left shadow-sm transition-colors hover:bg-gradely-light focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gradely-blue/40"
+        className="flex min-w-0 max-w-[10.5rem] items-center gap-2 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-left shadow-sm transition-colors hover:bg-gradely-light focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gradely-blue/40"
       >
         <MapPin
           aria-hidden="true"
