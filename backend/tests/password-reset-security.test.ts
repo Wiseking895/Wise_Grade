@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import { createApp } from '../src/app.js'
 import { env } from '../src/config/env.js'
 import { generateOpaqueToken, hashToken } from '../src/auth/tokens.js'
+import type { EmailService } from '../src/email/service.js'
 import {
   registrationBody,
   TEST_ORIGIN,
@@ -146,6 +147,75 @@ describe('password reset security', () => {
       .send({ token: secondToken, password: 'another-long-password' })
     expect(revoked.status).toBe(400)
     expect(revoked.body.error.code).toBe('password_reset_revoked')
+  })
+
+  it('waits for the reset email dispatch before responding', async () => {
+    let release!: () => void
+    let completed = false
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+
+    const slowEmail: EmailService = {
+      async send() {
+        await gate
+        completed = true
+        return { status: 'sent', id: 'slow-1' }
+      },
+      async verifyConnection() {
+        return { configured: true, ok: true }
+      },
+      async processOutbox() {
+        return { sent: 0, failed: 0, skipped: 0 }
+      },
+    }
+
+    const slowApp = createApp({
+      authRepository: repository,
+      emailService: slowEmail,
+    })
+
+    const pending = request(slowApp)
+      .post('/api/auth/password-reset/request')
+      .set('Origin', TEST_ORIGIN)
+      .send({ email: 'ada@example.com' })
+
+    let settled = false
+    void pending.then(
+      () => {
+        settled = true
+      },
+      () => {
+        settled = true
+      },
+    )
+
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    // The response must not be sent while the bearer-token email is still in
+    // flight; serverless runtimes can freeze un-awaited work.
+    expect(completed).toBe(false)
+    expect(settled).toBe(false)
+
+    release()
+    const response = await pending
+
+    expect(response.status).toBe(202)
+    expect(completed).toBe(true)
+  })
+
+  it('keeps the public response generic but audits a delivery failure', async () => {
+    email.nextResult = { status: 'failed', errorCode: 'ETIMEDOUT' }
+
+    const response = await requestReset('ada@example.com')
+
+    expect(response.status).toBe(202)
+    expect(response.body.data.message).toContain(
+      'If an account is associated with the email address',
+    )
+    expect(email.all('password-reset')).toHaveLength(0)
+    expect(repository.auditActions()).toContain('PASSWORD_RESET_REQUESTED')
+    expect(repository.auditActions()).toContain('PASSWORD_RESET_EMAIL_FAILED')
   })
 
   it('rate-limits repeated reset requests per origin', async () => {

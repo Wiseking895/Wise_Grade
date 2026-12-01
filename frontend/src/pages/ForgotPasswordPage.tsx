@@ -3,7 +3,7 @@ import { useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import AuthLayout from '../components/AuthLayout'
 import FormField from '../components/FormField'
-import { requestPasswordReset } from '../lib/api'
+import { ApiError, requestPasswordReset } from '../lib/api'
 
 /**
  * Forgotten-password request page.
@@ -15,6 +15,7 @@ import { requestPasswordReset } from '../lib/api'
 export default function ForgotPasswordPage() {
   const [email, setEmail] = useState('')
   const [emailError, setEmailError] = useState<string | null>(null)
+  const [submitError, setSubmitError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [sent, setSent] = useState(false)
 
@@ -47,15 +48,33 @@ export default function ForgotPasswordPage() {
     }
 
     setSubmitting(true)
+    setSubmitError(null)
 
     try {
       await requestPasswordReset(email.trim())
       setSent(true)
-    } catch {
-      // The backend never reveals whether the address exists. Even on an
-      // unexpected failure we show the generic confirmation so the caller can
-      // simply try again.
-      setSent(true)
+    } catch (cause) {
+      // The successful response is deliberately identical for known and unknown
+      // addresses, so account existence is never revealed. A real request
+      // failure (network, rate limit, server error) is not account-specific and
+      // must be shown honestly instead of pretending the email was sent.
+      if (cause instanceof ApiError && cause.status === 429) {
+        setSubmitError(
+          'Too many reset requests from this connection. Please wait a few minutes and try again.',
+        )
+      } else if (cause instanceof ApiError && cause.status === 0) {
+        setSubmitError(
+          'We could not connect to Wise Grade. Check your internet connection and try again.',
+        )
+      } else if (cause instanceof ApiError && cause.status >= 500) {
+        setSubmitError(
+          'The server could not send the reset request right now. Please try again in a moment.',
+        )
+      } else {
+        setSubmitError(
+          'We could not send the reset request. Please check the address and try again.',
+        )
+      }
     } finally {
       setSubmitting(false)
     }
@@ -124,8 +143,18 @@ export default function ForgotPasswordPage() {
           onChange={(event) => {
             setEmail(event.target.value)
             setEmailError(null)
+            setSubmitError(null)
           }}
         />
+
+        {submitError ? (
+          <div
+            role="alert"
+            className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+          >
+            {submitError}
+          </div>
+        ) : null}
 
         <button
           type="submit"

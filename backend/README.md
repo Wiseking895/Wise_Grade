@@ -932,8 +932,5 @@ Not implemented in Phase 6A:
 - Automatic refunds or credit notes for overpayments; excess is retained on the
   payment record for an explicit later decision.
 - Cloudflare R2 credentials in the repository; production must supply them.
-- Password-reset email (transactional email now covers administrator
-  verification, teacher credentials, first-login reminders and subject access
-  codes; password reset still only logs a development link).
 - Cross-instance rate limiting (the included limiter is in-process).
 - A full platform-administrator console for school onboarding beyond billing.

@@ -445,17 +445,20 @@ Enter a replacement code: ${payload.accessCodeUrl}`,
         heading: 'Reset your password',
         intro: `Hello ${payload.firstName}, we received a request to reset the password for your ${PRODUCT_NAME} account.`,
         bodyHtml: `${actionButton('Reset password', payload.resetUrl)}
-          <p style="margin:0 0 18px 0;font-size:14px;line-height:1.65;color:${BRAND.text};">This link is valid for ${payload.expiryMinutes} minutes and expires on ${escapeHtml(payload.expiresAt)}. It can only be used once.</p>
+          <p style="margin:0 0 18px 0;font-size:14px;line-height:1.65;color:${BRAND.text};">This link is valid for ${payload.expiryMinutes} minutes and expires on ${escapeHtml(payload.expiresAt)}. It can only be used once. If it has expired, request a new link from the ${PRODUCT_NAME} Forgot Password page.</p>
           ${warningBox('If you did not request a password reset, you can safely ignore this email. Your password will not change.')}
+          <p style="margin:0 0 16px 0;font-size:12px;line-height:1.6;color:${BRAND.muted};">If you need help, contact your school administrator.</p>
           <p style="margin:0 0 8px 0;font-size:12px;line-height:1.6;color:${BRAND.muted};">If the button does not work, copy this address into your browser:</p>
           <p style="margin:0 0 16px 0;font-size:12px;line-height:1.6;word-break:break-all;color:${BRAND.blue};">${escapeHtml(payload.resetUrl)}</p>`,
         bodyText: `Hello ${payload.firstName}, we received a request to reset the password for your ${PRODUCT_NAME} account.
 
 Reset your password: ${payload.resetUrl}
 
-This link is valid for ${payload.expiryMinutes} minutes and expires on ${payload.expiresAt}. It can only be used once.
+This link is valid for ${payload.expiryMinutes} minutes and expires on ${payload.expiresAt}. It can only be used once. If it has expired, request a new link from the ${PRODUCT_NAME} Forgot Password page.
 
-If you did not request a password reset, you can safely ignore this email. Your password will not change.`,
+If you did not request a password reset, you can safely ignore this email. Your password will not change.
+
+If you need help, contact your school administrator.`,
       })
       return { subject: `Reset your ${PRODUCT_NAME} password`, ...result }
     }

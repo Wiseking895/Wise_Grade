@@ -81,6 +81,33 @@ describe('forced first-login password change UI', () => {
   })
 })
 
+describe('password reset UI', () => {
+  it('requests a reset link and reports real request failures instead of faking success', async () => {
+    const page = await source('../src/pages/ForgotPasswordPage.tsx')
+
+    assert.match(page, /requestPasswordReset\(email\.trim\(\)\)/)
+    assert.match(page, /cause instanceof ApiError/)
+    assert.match(page, /cause\.status === 429/)
+    assert.match(page, /cause\.status === 0/)
+    assert.match(page, /cause\.status >= 500/)
+    assert.match(page, /role="alert"/)
+    // A failed request must not be treated as a sent email.
+    assert.doesNotMatch(page, /catch\s*\{\s*setSent\(true\)/)
+  })
+
+  it('reads the single-use token from the URL and reports backend reset states', async () => {
+    const page = await source('../src/pages/ResetPasswordPage.tsx')
+
+    assert.match(page, /useSearchParams/)
+    assert.match(page, /searchParams\.get\('token'\)/)
+    assert.match(page, /await resetPassword\(token, password\)/)
+    assert.match(page, /cause instanceof ApiError/)
+    assert.match(page, /This link is invalid, has expired, or has already been used/)
+    assert.doesNotMatch(page, /localStorage/)
+    assert.doesNotMatch(page, /sessionStorage/)
+  })
+})
+
 describe('subject access-code feedback', () => {
   it('explains invalid, expired and replaced codes', async () => {
     const page = await source('../src/pages/AccessCodePage.tsx')

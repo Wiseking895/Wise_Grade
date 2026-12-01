@@ -75,6 +75,44 @@ const SEND_TIMEOUT_MS = 20_000
 const CLAIM_LEASE_MS = SEND_TIMEOUT_MS + 60_000
 
 /**
+ * SMTP failures that are usually a cold relay, a dropped socket or temporary
+ * throttling rather than bad credentials or an invalid sender. They are worth
+ * one immediate retry, which is the only recovery available to a message whose
+ * plaintext bearer token is intentionally never stored in the outbox.
+ */
+const TRANSIENT_SMTP_ERROR_CODES: ReadonlySet<string> = new Set([
+  'ETIMEDOUT',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'EPIPE',
+  'EAI_AGAIN',
+  'EDNS',
+  'ESOCKET',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'SMTP_421',
+  'SMTP_450',
+  'SMTP_451',
+  'SMTP_452',
+])
+
+/** One short pause is enough to survive a cold connection without blowing the
+ * serverless function budget. */
+const INLINE_RETRY_DELAY_MS = 1_000
+const MAX_INLINE_ATTEMPTS_FOR_SENSITIVE = 2
+
+function isTransientSmtpFailure(errorCode: string): boolean {
+  return TRANSIENT_SMTP_ERROR_CODES.has(errorCode)
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms)
+  })
+}
+
+/**
  * Templates whose payload contains a bearer secret: a verification token,
  * temporary password or reusable access code.
  *
@@ -299,60 +337,85 @@ export class TransactionalEmailService implements EmailService {
       return { status: 'failed', errorCode: 'SMTP_NOT_CONFIGURED' }
     }
 
-    try {
-      await withTimeout(
-        this.transport.send({
-          ...message,
-          fromName: this.configuration.config.fromName,
-          fromAddress: this.configuration.config.fromAddress,
-          replyTo: this.configuration.config.replyTo,
-        }),
-        SEND_TIMEOUT_MS,
-      )
+    // A non-sensitive row can be retried later from the outbox. A sensitive
+    // row cannot, because its bearer secret is redacted at rest; retrying the
+    // SMTP submission inline is therefore its only recovery from a transient
+    // relay failure.
+    const maxInlineAttempts = options.permanentOnFailure
+      ? MAX_INLINE_ATTEMPTS_FOR_SENSITIVE
+      : 1
+    let attempt = options.attempt
+    let lastErrorCode = 'SMTP_DELIVERY_FAILED'
 
+    for (let inlineAttempt = 0; inlineAttempt < maxInlineAttempts; inlineAttempt += 1) {
       try {
-        await this.store.markSent(id, this.now())
+        await withTimeout(
+          this.transport.send({
+            ...message,
+            fromName: this.configuration.config.fromName,
+            fromAddress: this.configuration.config.fromAddress,
+            replyTo: this.configuration.config.replyTo,
+          }),
+          SEND_TIMEOUT_MS,
+        )
+
+        try {
+          await this.store.markSent(id, this.now())
+        } catch (error) {
+          // The message was accepted by the relay. A failed status update can at
+          // worst cause a retry, which is safer than losing the notification.
+          this.logger.error(
+            `[gradely-email] sent but could not record status outbox=${id} code=${sanitizeSmtpError(error)}`,
+          )
+        }
+
+        this.logger.info(`[gradely-email] sent outbox=${id} attempt=${attempt}`)
+        return { status: 'sent', id }
       } catch (error) {
-        // The message was accepted by the relay. A failed status update can at
-        // worst cause a retry, which is safer than losing the notification.
-        this.logger.error(
-          `[gradely-email] sent but could not record status outbox=${id} code=${sanitizeSmtpError(error)}`,
+        lastErrorCode = sanitizeSmtpError(error)
+        const retryInline =
+          inlineAttempt < maxInlineAttempts - 1 &&
+          isTransientSmtpFailure(lastErrorCode)
+
+        if (!retryInline) {
+          break
+        }
+
+        attempt += 1
+        this.logger.info(
+          `[gradely-email] transient relay failure, retrying inline outbox=${id} code=${lastErrorCode} attempt=${attempt}`,
         )
+        await delay(INLINE_RETRY_DELAY_MS)
       }
-
-      this.logger.info(`[gradely-email] sent outbox=${id}`)
-      return { status: 'sent', id }
-    } catch (error) {
-      const errorCode = sanitizeSmtpError(error)
-      const attempts = options.attempt
-      const permanent =
-        options.permanentOnFailure === true || attempts >= MAX_ATTEMPTS
-
-      try {
-        await this.store.markFailed(id, {
-          errorCode,
-          attempts,
-          nextAttemptAt: new Date(
-            this.now().getTime() +
-              (RETRY_DELAYS_MS[Math.min(attempts - 1, RETRY_DELAYS_MS.length - 1)] ??
-                RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1]!),
-          ),
-          permanent,
-        })
-      } catch (markError) {
-        this.logger.error(
-          `[gradely-email] could not record failure outbox=${id} code=${sanitizeSmtpError(markError)}`,
-        )
-      }
-
-      this.logger.warn(
-        `[gradely-email] delivery failed outbox=${id} code=${errorCode} attempt=${attempts}`,
-      )
-
-      return permanent
-        ? { status: 'failed', errorCode }
-        : { status: 'queued', id, errorCode }
     }
+
+    const permanent =
+      options.permanentOnFailure === true || attempt >= MAX_ATTEMPTS
+
+    try {
+      await this.store.markFailed(id, {
+        errorCode: lastErrorCode,
+        attempts: attempt,
+        nextAttemptAt: new Date(
+          this.now().getTime() +
+            (RETRY_DELAYS_MS[Math.min(attempt - 1, RETRY_DELAYS_MS.length - 1)] ??
+              RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1]!),
+        ),
+        permanent,
+      })
+    } catch (markError) {
+      this.logger.error(
+        `[gradely-email] could not record failure outbox=${id} code=${sanitizeSmtpError(markError)}`,
+      )
+    }
+
+    this.logger.warn(
+      `[gradely-email] delivery failed outbox=${id} code=${lastErrorCode} attempt=${attempt}`,
+    )
+
+    return permanent
+      ? { status: 'failed', errorCode: lastErrorCode }
+      : { status: 'queued', id, errorCode: lastErrorCode }
   }
 
   async processOutbox(limit = OUTBOX_BATCH_SIZE): Promise<OutboxRunResult> {

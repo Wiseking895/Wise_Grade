@@ -169,9 +169,21 @@ class MemoryOutboxStore implements EmailOutboxStore {
 class FakeTransport implements EmailTransport {
   readonly messages: OutgoingEmail[] = []
   verifyCalls = 0
+  sendAttempts = 0
   fail: { code: string } | null = null
+  /** Fails the next N sends with the given codes, then behaves normally. */
+  failures: string[] = []
 
   async send(message: OutgoingEmail): Promise<{ messageId: string | null }> {
+    this.sendAttempts += 1
+    const scriptedFailure = this.failures.shift()
+
+    if (scriptedFailure) {
+      throw Object.assign(new Error('Simulated transient relay failure'), {
+        code: scriptedFailure,
+      })
+    }
+
     if (this.fail) {
       throw Object.assign(new Error('Simulated relay rejection'), {
         code: this.fail.code,
@@ -510,6 +522,65 @@ describe('TransactionalEmailService delivery and outbox', () => {
     expect(retried).toEqual({ sent: 1, failed: 0, skipped: 0 })
     expect(store.values[0]?.status).toBe('SENT')
     expect(transport.messages).toHaveLength(1)
+  })
+
+  it('retries a transient relay failure inline for a non-retryable sensitive message', async () => {
+    const email = service()
+    // The reset payload is redacted at rest, so the outbox can never replay it.
+    // A single cold-relay timeout must therefore be retried during the request.
+    transport.failures = ['ETIMEDOUT']
+
+    const result = await email.send({
+      template: 'password-reset',
+      to: 'ada@example.com',
+      dedupeKey: 'password-reset:transient',
+      data: sampleData['password-reset'],
+    })
+
+    expect(result.status).toBe('sent')
+    expect(transport.sendAttempts).toBe(2)
+    expect(transport.messages).toHaveLength(1)
+    expect(store.values[0]?.status).toBe('SENT')
+  })
+
+  it('does not retry a permanent sensitive-message failure such as bad SMTP credentials', async () => {
+    const email = service()
+    transport.fail = { code: 'EAUTH' }
+
+    const result = await email.send({
+      template: 'password-reset',
+      to: 'ada@example.com',
+      dedupeKey: 'password-reset:permanent',
+      data: sampleData['password-reset'],
+    })
+
+    expect(result).toMatchObject({ status: 'failed', errorCode: 'EAUTH' })
+    expect(transport.sendAttempts).toBe(1)
+    expect(store.values[0]).toMatchObject({
+      status: 'FAILED',
+      attempts: 1,
+      lastErrorCode: 'EAUTH',
+    })
+  })
+
+  it('marks a sensitive message failed after the inline retries are exhausted', async () => {
+    const email = service()
+    transport.fail = { code: 'ETIMEDOUT' }
+
+    const result = await email.send({
+      template: 'password-reset',
+      to: 'ada@example.com',
+      dedupeKey: 'password-reset:exhausted',
+      data: sampleData['password-reset'],
+    })
+
+    expect(result).toMatchObject({ status: 'failed', errorCode: 'ETIMEDOUT' })
+    expect(transport.sendAttempts).toBe(2)
+    expect(store.values[0]).toMatchObject({
+      status: 'FAILED',
+      attempts: 2,
+      lastErrorCode: 'ETIMEDOUT',
+    })
   })
 
   it('prevents concurrent cron drains from delivering the same row twice', async () => {

@@ -188,9 +188,15 @@ same row twice. A crashed worker's lease expires and a later run retries it
 (at-least-once). Non-sensitive rows back off and stop after five attempts.
 
 Sensitive templates (administrator verification links, temporary teacher
-passwords and subject access codes) are stored with redacted payloads and are
-never retried. A failure marks them `FAILED`; the business flow requires a fresh
-resend or reissue.
+passwords, subject access codes and password-reset links) are stored with
+redacted payloads and are never retried from the Cron outbox. They are delivered
+inline during the originating request. If the relay returns a transient
+connection failure (for example `ETIMEDOUT`, `ECONNRESET` or an SMTP 4xx), the
+service retries the submission once after a one-second pause, which covers the
+common cold-connection timeout on serverless runtimes. A permanent failure marks
+the row `FAILED`; the business flow requires a fresh resend or reissue. Reset and
+credential requests therefore await the bounded SMTP attempt instead of
+returning before delivery has been accepted or rejected.
 
 On Vercel Pro, change the email schedule to `*/15 * * * *` for tighter retry
 latency. Keep the daily schedule on Hobby.

@@ -841,22 +841,66 @@ export function createAuthRouter(
             ipAddress: getClientIp(req),
           })
 
-          // Fire-and-forget delivery: the outbox persists the intent and the
-          // response never waits on SMTP, so known and unknown email paths stay
-          // fast and timing-neutral.
-          void email
-            .send({
-              template: 'password-reset',
-              to: user.email,
-              dedupeKey: `password-reset:${record.id}`,
-              data: {
-                firstName: user.firstName,
-                resetUrl: resetPasswordUrl(token),
-                expiresAt: formatEmailDateTime(expiresAt),
-                expiryMinutes: PASSWORD_RESET_TTL_MINUTES,
-              },
+          await recordAuditSafely({
+            actorUserId: user.id,
+            action: 'PASSWORD_RESET_REQUESTED',
+            entityType: 'User',
+            entityId: user.id,
+            metadata: { tokenId: record.id, expiresAt: expiresAt.toISOString() },
+            ipAddress: getClientIp(req),
+            userAgent: req.get('user-agent'),
+          })
+
+          // Deliver inline. The reset link contains a bearer token, so the
+          // outbox stores a redacted payload and cannot replay it later. On a
+          // serverless runtime an un-awaited send may also be frozen once the
+          // response is written. Awaiting the bounded SMTP attempt (the service
+          // retries transient relay failures once for sensitive templates) is
+          // what makes the reset email reliable.
+          const dispatch = await email.send({
+            template: 'password-reset',
+            to: user.email,
+            dedupeKey: `password-reset:${record.id}`,
+            data: {
+              firstName: user.firstName,
+              resetUrl: resetPasswordUrl(token),
+              expiresAt: formatEmailDateTime(expiresAt),
+              expiryMinutes: PASSWORD_RESET_TTL_MINUTES,
+            },
+          })
+
+          if (dispatch.status === 'sent') {
+            console.info(
+              `[gradely-auth] password-reset email sent outbox=${dispatch.id}`,
+            )
+          } else {
+            // Never return the token or provider detail to the client, and
+            // keep the public response identical so account existence is not
+            // revealed. The audit row and server log make the failure
+            // diagnosable without either secret.
+            const code =
+              dispatch.status === 'failed' || dispatch.status === 'queued'
+                ? dispatch.errorCode
+                : dispatch.status === 'not_configured'
+                  ? `SMTP_CONFIGURATION_INCOMPLETE:${dispatch.missing.join(',')}`
+                  : dispatch.status === 'duplicate'
+                    ? `DUPLICATE_SENT_${dispatch.sent}`
+                    : dispatch.status
+
+            console.error(
+              `[gradely-auth] password-reset email not delivered status=${dispatch.status} code=${code}`,
+            )
+
+            await recordAuditSafely({
+              actorUserId: user.id,
+              action: 'PASSWORD_RESET_EMAIL_FAILED',
+              entityType: 'User',
+              entityId: user.id,
+              metadata: { status: dispatch.status, errorCode: code },
+              ipAddress: getClientIp(req),
+              userAgent: req.get('user-agent'),
             })
-            .catch(() => undefined)
+          }
         } else {
           // Equalize the unknown/disabled path with a cheap throwaway hash so a
           // missing account does not complete visibly faster.
@@ -901,16 +945,32 @@ export function createAuthRouter(
         const context = await repository.findUserWithMemberships(result.userId)
 
         if (context) {
-          await email.send({
-            template: 'password-changed',
-            to: context.user.email,
-            dedupeKey: `password-changed:${context.user.id}:${Date.now()}`,
-            data: {
-              firstName: context.user.firstName,
-              loginUrl: loginUrl(),
-            },
-          })
+          try {
+            const dispatch = await email.send({
+              template: 'password-changed',
+              to: context.user.email,
+              dedupeKey: `password-changed:${context.user.id}:${Date.now()}`,
+              data: {
+                firstName: context.user.firstName,
+                loginUrl: loginUrl(),
+              },
+            })
+
+            if (dispatch.status !== 'sent') {
+              console.error(
+                `[gradely-auth] password-changed email not delivered status=${dispatch.status}`,
+              )
+            }
+          } catch {
+            // The password is already updated. A confirmation-email failure
+            // must never turn a successful reset into a client error.
+            console.error('[gradely-auth] password-changed email failed')
+          }
         }
+
+        console.info(
+          `[gradely-auth] password-reset completed userId=${result.userId}`,
+        )
 
         res.status(200).json({
           data: { message: 'Password updated. Sign in with your new password.' },
