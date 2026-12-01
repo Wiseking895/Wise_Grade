@@ -325,6 +325,121 @@ export interface SubmissionListFilter {
   subjectId?: string
 }
 
+export interface CompletionFilter {
+  academicTermId: string
+  /** Restrict the aggregation to one class. Omit for the whole school. */
+  classId?: string
+}
+
+export interface CompletionComponentRecord {
+  id: string
+  name: string
+  category: AssessmentComponentCategory
+}
+
+export interface CompletionSubmissionSummary {
+  id: string
+  status: ResultSubmissionStatus
+  version: number
+  createdByName: string
+  submittedAt: Date | null
+  reviewedAt: Date | null
+  reviewerName: string | null
+  pupilCount: number
+  completePupilCount: number
+}
+
+export interface CompletionSubjectRecord {
+  classId: string
+  className: string
+  subjectId: string
+  subjectName: string
+  pupilCount: number
+  totalComponents: number
+  completedComponents: number
+  percentage: number
+  sbaTotal: number
+  sbaCompleted: number
+  examTotal: number
+  examCompleted: number
+  incompletePupils: number
+  missingSbaComponents: number
+  missingExamComponents: number
+  submission: CompletionSubmissionSummary | null
+}
+
+export interface CompletionClassRecord {
+  classId: string
+  className: string
+  level: string | null
+  pupilCount: number
+  subjectCount: number
+  totalComponents: number
+  completedComponents: number
+  outstandingComponents: number
+  percentage: number
+  subjectsOutstanding: number
+  subjects: CompletionSubjectRecord[]
+}
+
+export interface AssessmentCompletionOverview {
+  academicYearId: string
+  academicTermId: string
+  termName: string
+  components: CompletionComponentRecord[]
+  classes: CompletionClassRecord[]
+  totalComponents: number
+  completedComponents: number
+  outstandingComponents: number
+  percentage: number
+  totalSubjects: number
+  classesOutstanding: number
+  subjectsOutstanding: number
+  summary: {
+    totalSubmissions: number
+    pending: number
+    accepted: number
+    returned: number
+    incompleteSubmissions: number
+  }
+}
+
+export interface BulkAcceptCandidate {
+  id: string
+  classId: string
+  className: string
+  subjectId: string
+  subjectName: string
+  version: number
+  submittedAt: Date | null
+  createdByName: string
+}
+
+export interface BulkAcceptPreview {
+  totalSubmissions: number
+  eligible: BulkAcceptCandidate[]
+  incomplete: number
+  alreadyAccepted: number
+  ineligible: number
+}
+
+export interface BulkAcceptFailure {
+  submissionId: string
+  className: string
+  subjectName: string
+  message: string
+}
+
+export interface BulkAcceptResult {
+  accepted: number
+  skippedIncomplete: number
+  skippedAlreadyAccepted: number
+  skippedIneligible: number
+  failed: number
+  candidates: BulkAcceptCandidate[]
+  failures: BulkAcceptFailure[]
+}
+
 export interface AssessmentRepository {
   getSettings(schoolId: string): Promise<AssessmentSettingsRecord>
   updateSettings(
@@ -429,6 +544,29 @@ export interface AssessmentRepository {
     schoolId: string,
     filter?: SubmissionListFilter,
   ): Promise<ResultSubmissionRecord[]>
+  /**
+   * Aggregates persisted AssessmentScore rows into school-wide completion
+   * totals. Only active pupils and active class subjects are counted.
+   */
+  getCompletionOverview(
+    schoolId: string,
+    filter: CompletionFilter,
+  ): Promise<AssessmentCompletionOverview>
+  /** Counts the submissions a bulk acceptance would accept or skip. */
+  previewBulkAccept(
+    schoolId: string,
+    filter: CompletionFilter,
+  ): Promise<BulkAcceptPreview>
+  /**
+   * Accepts every eligible submitted result in scope. Each submission keeps its
+   * own locked transaction and immutable audit entry, so one conflict never
+   * corrupts another row.
+   */
+  bulkAcceptComplete(
+    schoolId: string,
+    filter: CompletionFilter,
+    audit: AssessmentAuditContext,
+  ): Promise<BulkAcceptResult>
   getSubmission(
     schoolId: string,
     submissionId: string,

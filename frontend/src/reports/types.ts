@@ -250,6 +250,32 @@ export interface ReportCardDetail {
   input: ReportInput | null
 }
 
+export interface ReportCollectionItem {
+  reportCardId: string
+  pupilName: string
+  admissionNumber: string
+  className: string
+  version: number
+  pageCount: number
+}
+
+export interface ReportCollectionExclusion {
+  reportCardId: string
+  pupilName: string
+  admissionNumber: string
+  className: string
+  currentVersion: number
+  reason: string
+}
+
+export interface ReportCollectionPlan {
+  academicTermId: string
+  classId: string | null
+  totalCards: number
+  included: ReportCollectionItem[]
+  excluded: ReportCollectionExclusion[]
+}
+
 export interface GenerateReportsInput {
   academicYearId: string
   academicTermId: string

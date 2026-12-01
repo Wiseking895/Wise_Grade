@@ -211,3 +211,17 @@ export const reviewSubmissionSchema = z
     expectedVersion: z.number().int().min(0),
   })
   .strict()
+
+export const completionQuerySchema = z
+  .object({
+    academicTermId: uuid,
+    classId: uuid.optional(),
+  })
+  .strict()
+
+export const bulkAcceptSchema = z
+  .object({
+    academicTermId: uuid,
+    classId: uuid.optional(),
+  })
+  .strict()

@@ -127,9 +127,11 @@ export default function PupilsPage() {
   const { schoolId, isAdmin, role } = useSchool()
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
-  // Pupil records are owned by the assigned class teacher. School
-  // administrators and subject teachers have read-only visibility.
-  const canManagePupils = role === 'CLASS_TEACHER'
+  // School administrators can register pupils directly from the Pupil Session;
+  // class teachers keep their existing class-scoped registration workflow.
+  const canManagePupils =
+    role === 'CLASS_TEACHER' || role === 'SCHOOL_ADMIN'
+  const canEditPupils = role === 'CLASS_TEACHER'
   // Photographs are shared pupil identity data: the assigned class teacher and
   // a school administrator may manage them, while other staff remain read-only.
   const canManagePhotos =
@@ -601,7 +603,7 @@ export default function PupilsPage() {
         title="Pupils"
         description={
           isAdmin
-            ? 'Select a pupil to open their Pupil Session. School administrators can manage profile photographs; registration, editing and class moves are performed by the assigned class teacher.'
+            ? 'View and manage every pupil in the school. Register a new pupil, assign an existing class and, where supported, add a photograph. Select a pupil to open their Pupil Session.'
             : canManagePupils
               ? 'Select a pupil to open their Pupil Session, or register a new pupil. Search by name or admission number.'
               : 'Pupils currently enrolled in the classes assigned to you. Select one to open their Pupil Session.'
@@ -610,7 +612,7 @@ export default function PupilsPage() {
           canManagePupils ? (
             <Button onClick={openCreate}>
               <Plus aria-hidden="true" className="size-4" />
-              Add pupil
+              Register New Pupil
             </Button>
           ) : undefined
         }
@@ -740,7 +742,7 @@ export default function PupilsPage() {
             canManagePupils ? (
               <Button onClick={openCreate}>
                 <Plus aria-hidden="true" className="size-4" />
-                Add pupil
+                Register New Pupil
               </Button>
             ) : undefined
           }
@@ -824,7 +826,7 @@ export default function PupilsPage() {
                       <Eye aria-hidden="true" className="size-3.5" />
                       View
                     </Button>
-                    {canManagePupils ? (
+                    {canEditPupils ? (
                       <Button
                         variant="ghost"
                         size="sm"
@@ -1002,14 +1004,17 @@ export default function PupilsPage() {
                       {classes[0].name}
                     </p>
                     <p className="mt-1.5 text-xs text-gradely-muted">
-                      Pupils are registered into your assigned class.
+                      {isAdmin
+                        ? 'The new pupil is enrolled in the school’s only available class.'
+                        : 'Pupils are registered into your assigned class.'}
                     </p>
                   </div>
                 ) : classes.length === 0 ? (
                   <p className="rounded-xl border border-gradely-gold/30 bg-gradely-gold/10 p-3 text-sm text-[#7a5400]">
-                    No class is currently assigned to you. Ask a school
-                    administrator to assign you to a class before registering
-                    pupils.
+                    No class is available yet.{' '}
+                    {isAdmin
+                      ? 'Create a class before registering pupils.'
+                      : 'Ask a school administrator to assign you to a class before registering pupils.'}
                   </p>
                 ) : (
                   <SelectField
@@ -1021,9 +1026,9 @@ export default function PupilsPage() {
                         classId: event.target.value,
                       }))
                     }
-                    hint="Class and academic year must be supplied together."
+                    hint="Choose the class this pupil is joining. Class and academic year are enrolled together."
                   >
-                    <option value="">Not enrolled</option>
+                    <option value="">Select a class</option>
                     {classes.map((cls) => (
                       <option key={cls.id} value={cls.id}>
                         {cls.name}

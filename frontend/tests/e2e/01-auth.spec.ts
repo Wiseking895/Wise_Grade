@@ -26,23 +26,29 @@ test.describe('Phase 6C · authentication and route authorization', () => {
     for (const label of [
       'Overview',
       'School profile',
+      'School session',
       'Calendar',
+      'Pupils',
       'Teachers',
+      'Pupil duplicates',
       'Billing & payments',
-      'Released reports',
+      'Submissions',
+      'Result review',
+      'Reports',
     ]) {
       await expect(nav.getByRole('link', { name: label })).toBeVisible()
     }
 
-    // Academic operations belong to teaching staff, and report generation,
-    // review and release belong to the platform console.
+    // Score entry belongs to teaching staff. The old platform review/release
+    // surfaces no longer exist: school administrators accept results and request
+    // reports, while the platform only generates them.
     for (const label of [
       'Classes',
-      'Pupils',
-      'Subjects',
       'Score entry',
-      'Submissions',
+      'Attendance',
+      "Teacher's remarks",
       'Report release',
+      'Released reports',
     ]) {
       await expect(nav.getByRole('link', { name: label })).toHaveCount(0)
     }
@@ -60,25 +66,29 @@ test.describe('Phase 6C · authentication and route authorization', () => {
     await login(page, 'teacher')
 
     const nav = page.getByRole('navigation', { name: 'School dashboard' })
+    await expect(nav.getByRole('link', { name: 'Class Dashboard' })).toBeVisible()
     await expect(nav.getByRole('link', { name: 'Calendar' })).toBeVisible()
-    // Class teachers manage their class from the Class Dashboard; the
-    // standalone class listing belongs to subject teachers only.
-    await expect(nav.getByRole('link', { name: 'Classes' })).toHaveCount(0)
+    await expect(nav.getByRole('link', { name: 'Pupils' })).toBeVisible()
+    await expect(nav.getByRole('link', { name: 'Attendance' })).toBeVisible()
     await expect(
-      nav.getByRole('link', { name: 'Class Dashboard' }),
+      nav.getByRole('link', { name: "Teacher's remarks" }),
     ).toBeVisible()
     await expect(nav.getByRole('link', { name: 'Score entry' })).toBeVisible()
-    await expect(nav.getByRole('link', { name: 'Pupils' })).toBeVisible()
+    await expect(nav.getByRole('link', { name: 'Submissions' })).toBeVisible()
+    await expect(nav.getByRole('link', { name: 'Classes' })).toHaveCount(0)
     await expect(nav.getByRole('link', { name: 'Billing & payments' })).toHaveCount(0)
     await expect(nav.getByRole('link', { name: 'Report release' })).toHaveCount(0)
     await expect(nav.getByRole('link', { name: 'Teachers' })).toHaveCount(0)
+    await expect(nav.getByRole('link', { name: 'Result review' })).toHaveCount(0)
 
     // Direct navigation to an admin-only route bounces back to the dashboard.
     await page.goto('/dashboard/teachers')
     await expect(page).toHaveURL(/\/dashboard$/)
     await page.goto('/dashboard/billing')
     await expect(page).toHaveURL(/\/dashboard$/)
-    // The class listing is no longer a class-teacher route either.
+    await page.goto('/dashboard/assessments/review')
+    await expect(page).toHaveURL(/\/dashboard$/)
+    // The standalone class listing is not a class-teacher route.
     await page.goto('/dashboard/classes')
     await expect(page).toHaveURL(/\/dashboard$/)
   })
@@ -88,18 +98,22 @@ test.describe('Phase 6C · authentication and route authorization', () => {
   }) => {
     await login(page, 'platform')
 
-    await expect(page).toHaveURL(/\/platform/)
+    await expect(page).toHaveURL(/\/platform$/)
     await expect(
-      page.getByRole('heading', { name: 'Platform billing' }),
+      page.getByRole('heading', { name: 'Platform overview' }),
     ).toBeVisible()
 
     const nav = page.getByRole('navigation', { name: 'Platform dashboard' })
     await expect(
-      nav.getByRole('link', { name: 'Report review & release' }),
+      nav.getByRole('link', { name: 'Report requests' }),
     ).toBeVisible()
+    await expect(nav.getByRole('link', { name: 'Payments' })).toBeVisible()
+    await expect(
+      nav.getByRole('link', { name: 'Report review & release' }),
+    ).toHaveCount(0)
     await expect(
       nav.getByRole('link', { name: 'Billing & payments' }),
-    ).toBeVisible()
+    ).toHaveCount(0)
 
     // Platform admins have no school membership. The dashboard shell renders a
     // deliberate no-membership screen instead of exposing any school data.
@@ -133,7 +147,7 @@ test.describe('Phase 6C · authentication and route authorization', () => {
     await page.getByRole('button', { name: 'Sign in' }).click()
 
     await expect(page.getByRole('alert')).toContainText(
-      /invalid email or password/i,
+      'The email address or password is incorrect.',
     )
     await expect(page).toHaveURL(/\/login$/)
   })

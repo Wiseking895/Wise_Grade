@@ -524,3 +524,161 @@ describe('report service generation', () => {
     expect(withAttitude.daysAttended).toBeNull()
   })
 })
+
+describe('bulk report collections', () => {
+  async function releasedSetup() {
+    const context = setup()
+    const generated = await context.service.generate(
+      admin,
+      {
+        academicYearId: 'year-1',
+        academicTermId: 'term-1',
+        classId: 'class-1',
+        scope: 'CLASS',
+      },
+      audit,
+    )
+    context.repository.markBatchReleased(generated.batch.id)
+    return { ...context, generated }
+  }
+
+  it('plans every released report with pupil and admission identifiers', async () => {
+    const { service } = await releasedSetup()
+
+    const plan = await service.planReportCollection(admin, {
+      academicTermId: 'term-1',
+    })
+
+    expect(plan.totalCards).toBe(3)
+    expect(plan.included).toHaveLength(3)
+    expect(plan.excluded).toHaveLength(0)
+    expect(plan.classId).toBeNull()
+
+    for (const item of plan.included) {
+      expect(item.pupilName.length).toBeGreaterThan(0)
+      expect(item.admissionNumber.length).toBeGreaterThan(0)
+      expect(item.version).toBe(1)
+    }
+  })
+
+  it('archives individual released PDFs and records a bulk audit entry', async () => {
+    const { service, repository } = await releasedSetup()
+
+    const archive = await service.getReportArchive(
+      admin,
+      { academicTermId: 'term-1' },
+      audit,
+    )
+
+    expect(archive.data.subarray(0, 2).toString()).toBe('PK')
+    expect(archive.included).toHaveLength(3)
+    expect(archive.excluded).toHaveLength(0)
+    expect(archive.fileName).toMatch(/^term-reports\.zip$/)
+    expect(archive.checksum).toMatch(/^[0-9a-f]{64}$/)
+    expect(
+      repository.audits.filter(
+        (entry) => entry.action === 'REPORT_COLLECTION_DOWNLOADED',
+      ),
+    ).toHaveLength(3)
+  })
+
+  it('scopes the collection to a single class', async () => {
+    const { service } = await releasedSetup()
+
+    const plan = await service.planReportCollection(admin, {
+      academicTermId: 'term-1',
+      classId: 'class-1',
+    })
+
+    expect(plan.classId).toBe('class-1')
+    expect(plan.included).toHaveLength(3)
+
+    const archive = await service.getReportArchive(admin, {
+      academicTermId: 'term-1',
+      classId: 'class-1',
+    })
+
+    expect(archive.fileName).toBe('class-class-1-reports.zip')
+    expect(archive.included).toHaveLength(3)
+  })
+
+  it('disambiguates identical pupil names in the archive', async () => {
+    const { service, repository } = await releasedSetup()
+    const cards = [...repository.cards.values()]
+
+    expect(cards.length).toBeGreaterThanOrEqual(2)
+
+    for (const card of cards.slice(0, 2)) {
+      card.pupilName = 'Same Pupil'
+      card.admissionNumber = 'ADM-001'
+    }
+
+    const archive = await service.getReportArchive(admin, {
+      academicTermId: 'term-1',
+    })
+    const text = archive.data.toString('latin1')
+
+    expect(text).toContain('Same Pupil - ADM-001.pdf')
+    expect(text).toContain('Same Pupil - ADM-001 (2).pdf')
+  })
+
+  it('merges released reports into one printable PDF', async () => {
+    const { service } = await releasedSetup()
+
+    const print = await service.getReportCollectionPdf(
+      admin,
+      { academicTermId: 'term-1' },
+      audit,
+    )
+
+    expect(print.data.subarray(0, 5).toString()).toBe('%PDF-')
+    expect(print.included).toBe(3)
+    expect(print.pageCount).toBeGreaterThanOrEqual(3)
+    expect(print.fileName).toMatch(/^term-reports\.pdf$/)
+  })
+
+  it('reports cards without a released version as explicit exclusions', async () => {
+    const { service, repository } = await releasedSetup()
+    const version = [...repository.versions.values()][0]!
+
+    // Detach one version from its released batch to simulate a pupil whose
+    // report exists but has not been released to the school.
+    version.batchId = null
+
+    const plan = await service.planReportCollection(admin, {
+      academicTermId: 'term-1',
+    })
+
+    expect(plan.included).toHaveLength(2)
+    expect(plan.excluded).toHaveLength(1)
+    expect(plan.excluded[0]!.reason).toMatch(/released/i)
+    expect(plan.totalCards).toBe(3)
+  })
+
+  it('enforces tenant isolation for bulk collections', async () => {
+    const { service } = await releasedSetup()
+    const otherSchool = { ...admin, schoolId: 'school-2' }
+
+    const plan = await service.planReportCollection(otherSchool, {
+      academicTermId: 'term-1',
+    })
+    expect(plan.included).toHaveLength(0)
+    expect(plan.excluded).toHaveLength(0)
+
+    await expect(
+      service.getReportArchive(
+        otherSchool,
+        { academicTermId: 'term-1' },
+        audit,
+      ),
+    ).rejects.toMatchObject({ statusCode: 404 })
+
+    await expect(
+      service.getReportCollectionPdf(
+        otherSchool,
+        { academicTermId: 'term-1' },
+        audit,
+      ),
+    ).rejects.toMatchObject({ statusCode: 404 })
+  })
+})

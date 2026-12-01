@@ -380,3 +380,61 @@ describe('school role separation', () => {
     assert.doesNotMatch(app, /path="reports\/generate"/)
   })
 })
+
+/**
+ * Static checks for the enterprise completion, bulk review and bulk report
+ * surfaces. They assert that the features stay inside the existing
+ * destinations instead of introducing new sessions, routes or pages.
+ */
+describe('enterprise completion and bulk report surfaces', () => {
+  it('lets school administrators register pupils from the Pupil Session', async () => {
+    const page = await source('../src/pages/dashboard/PupilsPage.tsx')
+
+    assert.match(page, /role === 'CLASS_TEACHER' \|\| role === 'SCHOOL_ADMIN'/)
+    assert.match(page, /Register New Pupil/)
+    assert.match(page, /const canEditPupils = role === 'CLASS_TEACHER'/)
+  })
+
+  it('shows one combined completion overview on the school dashboard', async () => {
+    const page = await source('../src/pages/dashboard/DashboardOverviewPage.tsx')
+
+    assert.match(page, /getAssessmentCompletion/)
+    assert.match(page, /Assessment Completion Overview/)
+    assert.match(page, /School-wide completion/)
+    assert.match(page, /\/dashboard\/assessments\/review\?termId=/)
+    assert.match(page, /\/dashboard\/assessments\/review\?termId=[^\n]*&classId=/)
+  })
+
+  it('adds whole-school review, bulk acceptance and pupil-level gaps', async () => {
+    const page = await source('../src/pages/dashboard/ResultReviewPage.tsx')
+    const api = await source('../src/assessment/api.ts')
+
+    assert.match(page, /Accept All Complete Submissions/)
+    assert.match(page, /previewBulkAccept/)
+    assert.match(page, /bulkAcceptComplete/)
+    assert.match(page, /Missing components/)
+    assert.match(page, /<Drawer/)
+    assert.match(page, /Whole-school submissions/)
+    assert.match(page, /Search/)
+    assert.match(page, /Review status/)
+    assert.match(page, /classIdParam/)
+    assert.match(api, /export function getAssessmentCompletion/)
+    assert.match(api, /export function bulkAcceptComplete/)
+  })
+
+  it('prints and downloads every released report in scope', async () => {
+    const page = await source('../src/pages/dashboard/ReportsPage.tsx')
+    const api = await source('../src/reports/api.ts')
+
+    assert.match(page, /Print All Reports/)
+    assert.match(page, /Download All Reports/)
+    assert.match(page, /getReportCollectionPlan/)
+    assert.match(page, /fetchReportCollectionPrint/)
+    assert.match(page, /fetchReportCollectionArchive/)
+    assert.match(page, /ConfirmDialog/)
+    assert.match(page, /will be excluded/)
+    assert.match(api, /export function getReportCollectionPlan/)
+    assert.match(api, /export function fetchReportCollectionPrint/)
+    assert.match(api, /export function fetchReportCollectionArchive/)
+  })
+})

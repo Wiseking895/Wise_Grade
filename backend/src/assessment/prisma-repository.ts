@@ -20,6 +20,10 @@ import {
   STANDARD_POLICY_NAME,
 } from './defaults.js'
 import {
+  completionPercentage,
+  summarizeSubjectCompletion,
+} from './completion.js'
+import {
   earlyYearsPerformance,
   isEarlyYearsClass,
 } from './early-years.js'
@@ -34,6 +38,7 @@ import type { ReportTiePolicy } from '../reports/repository.js'
 import type {
   AssessmentActor,
   AssessmentAuditContext,
+  AssessmentCompletionOverview,
   AssessmentComponentInput,
   AssessmentComponentRecord,
   AssessmentPolicyInput,
@@ -41,7 +46,14 @@ import type {
   AssessmentPolicyUpdateInput,
   AssessmentRepository,
   AuthorizedClassSubject,
+  BulkAcceptCandidate,
+  BulkAcceptPreview,
+  BulkAcceptResult,
   ClassTeacherPermissionRecord,
+  CompletionClassRecord,
+  CompletionComponentRecord,
+  CompletionFilter,
+  CompletionSubjectRecord,
   GradeBandInput,
   GradingSchemeRecord,
   PupilScoreInput,
@@ -220,6 +232,417 @@ function mapPolicy(row: PolicyRow): AssessmentPolicyRecord {
     gradingScheme: mapScheme(row.gradingScheme),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
+  }
+}
+
+function componentRecord(
+  component: PolicyRow['components'][number],
+): CompletionComponentRecord {
+  return {
+    id: component.id,
+    name: component.name,
+    category: component.category,
+  }
+}
+
+function isSubjectComplete(
+  row: CompletionSubjectRecord | undefined,
+  submission: ResultSubmissionRecord,
+): boolean {
+  if (!row) {
+    return (
+      submission.pupilCount > 0 &&
+      submission.completePupilCount === submission.pupilCount
+    )
+  }
+
+  if (row.totalComponents > 0) {
+    return row.completedComponents === row.totalComponents
+  }
+
+  return (
+    submission.pupilCount > 0 &&
+    submission.completePupilCount === submission.pupilCount
+  )
+}
+
+/**
+ * Builds the school-wide completion picture from persisted score rows. Required
+ * components are resolved from the active policy for each class (class scope,
+ * then level scope, then term scope), exactly like score entry. Every eligible
+ * pupil multiplied by every active class subject multiplied by every required
+ * component contributes one unit to the denominator.
+ */
+async function buildCompletionOverview(
+  schoolId: string,
+  filter: CompletionFilter,
+): Promise<AssessmentCompletionOverview> {
+  const prisma = getPrismaClient()
+  const term = await prisma.academicTerm.findFirst({
+    where: { id: filter.academicTermId, schoolId },
+    select: { id: true, name: true, academicYearId: true },
+  })
+
+  if (!term) {
+    throw new HttpError(404, 'Academic term not found')
+  }
+
+  const classes = await prisma.schoolClass.findMany({
+    where: {
+      schoolId,
+      isArchived: false,
+      ...(filter.classId ? { id: filter.classId } : {}),
+    },
+    select: { id: true, name: true, level: true, sortOrder: true },
+    orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+  })
+
+  if (filter.classId && classes.length === 0) {
+    throw new HttpError(404, 'Class not found')
+  }
+
+  const empty: AssessmentCompletionOverview = {
+    academicYearId: term.academicYearId,
+    academicTermId: term.id,
+    termName: term.name,
+    components: [],
+    classes: [],
+    totalComponents: 0,
+    completedComponents: 0,
+    outstandingComponents: 0,
+    percentage: 0,
+    totalSubjects: 0,
+    classesOutstanding: 0,
+    subjectsOutstanding: 0,
+    summary: {
+      totalSubmissions: 0,
+      pending: 0,
+      accepted: 0,
+      returned: 0,
+      incompleteSubmissions: 0,
+    },
+  }
+
+  if (classes.length === 0) {
+    return empty
+  }
+
+  const classIds = classes.map((item) => item.id)
+
+  const [enrollments, classSubjects, policies, scores, submissions] =
+    await Promise.all([
+      prisma.pupilEnrollment.findMany({
+        where: {
+          schoolId,
+          academicYearId: term.academicYearId,
+          classId: { in: classIds },
+          status: 'ACTIVE',
+          pupil: { status: 'ACTIVE' },
+        },
+        select: { classId: true, pupilId: true },
+      }),
+      prisma.classSubject.findMany({
+        where: {
+          schoolId,
+          classId: { in: classIds },
+          isActive: true,
+          class: { isArchived: false },
+          subject: { isArchived: false },
+        },
+        select: {
+          classId: true,
+          subjectId: true,
+          sortOrder: true,
+          subject: { select: { name: true, isArchived: true } },
+        },
+      }),
+      prisma.assessmentPolicy.findMany({
+        where: {
+          schoolId,
+          academicTermId: term.id,
+          isActive: true,
+        },
+        include: policyInclude,
+        orderBy: { version: 'desc' },
+      }),
+      prisma.assessmentScore.findMany({
+        where: {
+          schoolId,
+          academicTermId: term.id,
+          classId: { in: classIds },
+        },
+        select: {
+          classId: true,
+          pupilId: true,
+          subjectId: true,
+          componentId: true,
+        },
+      }),
+      prisma.resultSubmission.findMany({
+        where: {
+          schoolId,
+          academicTermId: term.id,
+          ...(filter.classId ? { classId: filter.classId } : {}),
+        },
+        include: submissionInclude,
+      }),
+    ])
+
+  const policiesByScope = new Map<string, PolicyRow>()
+
+  for (const policy of policies) {
+    if (!policiesByScope.has(policy.scopeKey)) {
+      policiesByScope.set(policy.scopeKey, policy)
+    }
+  }
+
+  function policyFor(cls: (typeof classes)[number]): PolicyRow | null {
+    const level = normalizeLevel(cls.level)
+
+    return (
+      policiesByScope.get(`class:${cls.id}`) ??
+      (level ? policiesByScope.get(`level:${level}`) : undefined) ??
+      policiesByScope.get('term') ??
+      null
+    )
+  }
+
+  const pupilsByClass = new Map<string, Set<string>>()
+  const subjectsByClass = new Map<
+    string,
+    Array<{ subjectId: string; subjectName: string; sortOrder: number }>
+  >()
+
+  for (const cls of classes) {
+    pupilsByClass.set(cls.id, new Set())
+    subjectsByClass.set(cls.id, [])
+  }
+
+  for (const enrollment of enrollments) {
+    pupilsByClass.get(enrollment.classId)?.add(enrollment.pupilId)
+  }
+
+  for (const subject of classSubjects) {
+    subjectsByClass.get(subject.classId)?.push({
+      subjectId: subject.subjectId,
+      subjectName: subject.subject.name,
+      sortOrder: subject.sortOrder,
+    })
+  }
+
+  for (const subjects of subjectsByClass.values()) {
+    subjects.sort(
+      (a, b) =>
+        a.sortOrder - b.sortOrder ||
+        a.subjectName.localeCompare(b.subjectName),
+    )
+  }
+
+  const scoreKeys = new Set(
+    scores.map(
+      (score) =>
+        `${score.classId}|${score.pupilId}|${score.subjectId}|${score.componentId}`,
+    ),
+  )
+
+  const submissionsByPair = new Map<string, ResultSubmissionRecord>(
+    submissions.map((submission) => [
+      `${submission.classId}|${submission.subjectId}`,
+      mapSubmission(submission),
+    ]),
+  )
+
+  const componentUnion = new Map<string, CompletionComponentRecord>()
+  const classRecords: CompletionClassRecord[] = []
+  const outstandingSubjectIds = new Set<string>()
+  const allSubjectIds = new Set<string>()
+  let totalComponents = 0
+  let completedComponents = 0
+
+  for (const cls of classes) {
+    const pupils = Array.from(pupilsByClass.get(cls.id) ?? [])
+    const subjects = subjectsByClass.get(cls.id) ?? []
+    const policy = policyFor(cls)
+    const components = policy ? policy.components.map(componentRecord) : []
+
+    for (const component of components) {
+      componentUnion.set(component.id, component)
+    }
+
+    const subjectRecords: CompletionSubjectRecord[] = []
+    let classTotal = 0
+    let classCompleted = 0
+    let subjectsOutstanding = 0
+
+    for (const subject of subjects) {
+      allSubjectIds.add(subject.subjectId)
+
+      const summary = summarizeSubjectCompletion(
+        components,
+        pupils,
+        (pupilId, componentId) =>
+          scoreKeys.has(
+            `${cls.id}|${pupilId}|${subject.subjectId}|${componentId}`,
+          ),
+      )
+
+      const record: CompletionSubjectRecord = {
+        classId: cls.id,
+        className: cls.name,
+        subjectId: subject.subjectId,
+        subjectName: subject.subjectName,
+        pupilCount: summary.pupilCount,
+        totalComponents: summary.totalComponents,
+        completedComponents: summary.completedComponents,
+        percentage: summary.percentage,
+        sbaTotal: summary.sbaTotal,
+        sbaCompleted: summary.sbaCompleted,
+        examTotal: summary.examTotal,
+        examCompleted: summary.examCompleted,
+        incompletePupils: summary.incompletePupils,
+        missingSbaComponents: summary.missingSbaComponents,
+        missingExamComponents: summary.missingExamComponents,
+        submission:
+          submissionsByPair.get(`${cls.id}|${subject.subjectId}`) ?? null,
+      }
+
+      if (
+        summary.totalComponents > 0 &&
+        summary.completedComponents < summary.totalComponents
+      ) {
+        subjectsOutstanding += 1
+        outstandingSubjectIds.add(subject.subjectId)
+      }
+
+      subjectRecords.push(record)
+      classTotal += summary.totalComponents
+      classCompleted += summary.completedComponents
+    }
+
+    const classRecord: CompletionClassRecord = {
+      classId: cls.id,
+      className: cls.name,
+      level: cls.level,
+      pupilCount: pupils.length,
+      subjectCount: subjects.length,
+      totalComponents: classTotal,
+      completedComponents: classCompleted,
+      outstandingComponents: Math.max(0, classTotal - classCompleted),
+      percentage: completionPercentage(classCompleted, classTotal),
+      subjectsOutstanding,
+      subjects: subjectRecords,
+    }
+
+    classRecords.push(classRecord)
+    totalComponents += classTotal
+    completedComponents += classCompleted
+  }
+
+  const classOutstanding = classRecords.filter(
+    (item) =>
+      item.totalComponents > 0 &&
+      item.completedComponents < item.totalComponents,
+  ).length
+
+  const mappedSubmissions = submissions.map(mapSubmission)
+  const summary = {
+    totalSubmissions: mappedSubmissions.length,
+    pending: mappedSubmissions.filter((item) => item.status === 'SUBMITTED')
+      .length,
+    accepted: mappedSubmissions.filter((item) => item.status === 'ACCEPTED')
+      .length,
+    returned: mappedSubmissions.filter(
+      (item) => item.status === 'RETURNED_FOR_CORRECTION',
+    ).length,
+    incompleteSubmissions: mappedSubmissions.filter(
+      (item) => item.completePupilCount < item.pupilCount,
+    ).length,
+  }
+
+  return {
+    academicYearId: term.academicYearId,
+    academicTermId: term.id,
+    termName: term.name,
+    components: Array.from(componentUnion.values()),
+    classes: classRecords,
+    totalComponents,
+    completedComponents,
+    outstandingComponents: Math.max(0, totalComponents - completedComponents),
+    percentage: completionPercentage(completedComponents, totalComponents),
+    totalSubjects: allSubjectIds.size,
+    classesOutstanding: classOutstanding,
+    subjectsOutstanding: outstandingSubjectIds.size,
+    summary,
+  }
+}
+
+async function buildBulkAcceptPreview(
+  schoolId: string,
+  filter: CompletionFilter,
+): Promise<BulkAcceptPreview> {
+  const overview = await buildCompletionOverview(schoolId, filter)
+  const submissionRows = await getPrismaClient().resultSubmission.findMany({
+    where: {
+      schoolId,
+      academicTermId: filter.academicTermId,
+      ...(filter.classId ? { classId: filter.classId } : {}),
+    },
+    include: submissionInclude,
+  })
+
+  const subjectRows = new Map(
+    overview.classes.flatMap((cls) =>
+      cls.subjects.map(
+        (subject) =>
+          [`${subject.classId}|${subject.subjectId}`, subject] as const,
+      ),
+    ),
+  )
+
+  const candidates: BulkAcceptCandidate[] = []
+  let incomplete = 0
+  let alreadyAccepted = 0
+  let ineligible = 0
+
+  for (const row of submissionRows) {
+    const submission = mapSubmission(row)
+    const subject = subjectRows.get(
+      `${submission.classId}|${submission.subjectId}`,
+    )
+
+    if (submission.status === 'ACCEPTED') {
+      alreadyAccepted += 1
+      continue
+    }
+
+    if (submission.status !== 'SUBMITTED') {
+      ineligible += 1
+      continue
+    }
+
+    if (!isSubjectComplete(subject, submission)) {
+      incomplete += 1
+      continue
+    }
+
+    candidates.push({
+      id: submission.id,
+      classId: submission.classId,
+      className: submission.className,
+      subjectId: submission.subjectId,
+      subjectName: submission.subjectName,
+      version: submission.version,
+      submittedAt: submission.submittedAt,
+      createdByName: submission.createdByName,
+    })
+  }
+
+  return {
+    totalSubmissions: submissionRows.length,
+    eligible: candidates,
+    incomplete,
+    alreadyAccepted,
+    ineligible,
   }
 }
 
@@ -2916,6 +3339,57 @@ export function createPrismaAssessmentRepository(): AssessmentRepository {
       })
 
       return submissions.map(mapSubmission)
+    },
+
+    async getCompletionOverview(schoolId, filter) {
+      return buildCompletionOverview(schoolId, filter)
+    },
+
+    async previewBulkAccept(schoolId, filter) {
+      return buildBulkAcceptPreview(schoolId, filter)
+    },
+
+    async bulkAcceptComplete(schoolId, filter, audit) {
+      const preview = await buildBulkAcceptPreview(schoolId, filter)
+      const failures: BulkAcceptResult['failures'] = []
+      let accepted = 0
+
+      for (const candidate of preview.eligible) {
+        try {
+          await repo.reviewSubmission(
+            schoolId,
+            candidate.id,
+            {
+              decision: 'ACCEPTED',
+              comment:
+                'Bulk accepted: every required SBA and examination component is complete.',
+              expectedVersion: candidate.version,
+            },
+            audit,
+          )
+          accepted += 1
+        } catch (error) {
+          failures.push({
+            submissionId: candidate.id,
+            className: candidate.className,
+            subjectName: candidate.subjectName,
+            message:
+              error instanceof Error
+                ? error.message
+                : 'Could not accept this submission.',
+          })
+        }
+      }
+
+      return {
+        accepted,
+        skippedIncomplete: preview.incomplete,
+        skippedAlreadyAccepted: preview.alreadyAccepted,
+        skippedIneligible: preview.ineligible,
+        failed: failures.length,
+        candidates: preview.eligible,
+        failures,
+      }
     },
 
     async getSubmission(schoolId, submissionId) {

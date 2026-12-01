@@ -1231,31 +1231,39 @@ export function createSchoolsRouter(
     }
   })
 
-  router.post('/:schoolId/pupils', classTeacher, async (req, res, next) => {
-    try {
-      const access = requireAccess(req)
-      const input = parseBody(createPupilSchema, req.body)
+  router.post(
+    '/:schoolId/pupils',
+    requireRole('SCHOOL_ADMIN', 'CLASS_TEACHER'),
+    async (req, res, next) => {
+      try {
+        const access = requireAccess(req)
+        const input = parseBody(createPupilSchema, req.body)
 
-      if (!input.classId || !input.academicYearId) {
-        throw new HttpError(
-          400,
-          'Pupils must be registered into one of your assigned classes for an academic year',
+        if (!input.classId || !input.academicYearId) {
+          throw new HttpError(
+            400,
+            'Pupils must be registered into a class for an academic year',
+          )
+        }
+
+        // Class teachers remain limited to their own assigned class. A school
+        // administrator may register into any existing class in the school.
+        if (access.role === 'CLASS_TEACHER') {
+          await assertClassTeacherOwnsClass(req, input.classId)
+        }
+
+        const pupil = await schoolRepository.createPupil(
+          access.schoolId,
+          input,
+          auditContext(req),
         )
+
+        res.status(201).json({ data: { pupil } })
+      } catch (error) {
+        next(error)
       }
-
-      await assertClassTeacherOwnsClass(req, input.classId)
-
-      const pupil = await schoolRepository.createPupil(
-        access.schoolId,
-        input,
-        auditContext(req),
-      )
-
-      res.status(201).json({ data: { pupil } })
-    } catch (error) {
-      next(error)
-    }
-  })
+    },
+  )
 
   router.get('/:schoolId/pupils/:pupilId', async (req, res, next) => {
     try {

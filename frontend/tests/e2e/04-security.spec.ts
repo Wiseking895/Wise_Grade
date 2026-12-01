@@ -66,6 +66,11 @@ test.describe('Phase 6C · API security and tenant isolation', () => {
       '/api/platform/reports/batches',
       '/api/platform/reports/overview',
       '/api/schools/6f1e2d3c-0000-4000-8000-000000000000/reports/release/batches',
+      '/api/schools/6f1e2d3c-0000-4000-8000-000000000000/reports/collections/plan?academicTermId=6f1e2d3c-0000-4000-8000-000000000000',
+      '/api/schools/6f1e2d3c-0000-4000-8000-000000000000/reports/collections/print?academicTermId=6f1e2d3c-0000-4000-8000-000000000000',
+      '/api/schools/6f1e2d3c-0000-4000-8000-000000000000/reports/collections/archive?academicTermId=6f1e2d3c-0000-4000-8000-000000000000',
+      '/api/schools/6f1e2d3c-0000-4000-8000-000000000000/assessments/completion?academicTermId=6f1e2d3c-0000-4000-8000-000000000000',
+      '/api/schools/6f1e2d3c-0000-4000-8000-000000000000/assessments/submissions/accept-complete/preview?academicTermId=6f1e2d3c-0000-4000-8000-000000000000',
     ]
 
     for (const path of probes) {
@@ -174,6 +179,81 @@ test.describe('Phase 6C · API security and tenant isolation', () => {
       expect(own.status()).toBe(200)
     } finally {
       await other.dispose()
+    }
+  })
+
+  test('bulk report collections and result review enforce roles and tenant boundaries', async ({
+    request,
+  }) => {
+    const sessionA = await loginAs(request, ACCOUNTS.admin)
+    const schoolA = sessionA.memberships.find(
+      (membership) => membership.schoolName === SCHOOL_A,
+    )
+    expect(schoolA).toBeTruthy()
+
+    const termsResponse = await request.get(
+      `${API}/api/schools/${schoolA?.schoolId}/academic-terms`,
+    )
+    expect(termsResponse.status()).toBe(200)
+    const termsBody = (await termsResponse.json()) as {
+      data: { terms: Array<{ id: string }> }
+    }
+    const termId = termsBody.data.terms[0]?.id
+    expect(termId).toBeTruthy()
+
+    // The owning school administrator can plan a collection.
+    const ownPlan = await request.get(
+      `${API}/api/schools/${schoolA?.schoolId}/reports/collections/plan?academicTermId=${termId}`,
+    )
+    expect(ownPlan.status()).toBe(200)
+
+    // A different tenant cannot use the collection or review surfaces.
+    const other = await playwrightRequest.newContext()
+    try {
+      const sessionB = await loginAs(other, ACCOUNTS.otherAdmin)
+      const schoolB = sessionB.memberships[0]
+      expect(schoolB.schoolName).toBe('Phase 6C Other College')
+
+      for (const path of [
+        `/api/schools/${schoolB.schoolId}/reports/collections/plan?academicTermId=${termId}`,
+        `/api/schools/${schoolB.schoolId}/reports/collections/print?academicTermId=${termId}`,
+        `/api/schools/${schoolB.schoolId}/reports/collections/archive?academicTermId=${termId}`,
+        `/api/schools/${schoolB.schoolId}/assessments/completion?academicTermId=${termId}`,
+        `/api/schools/${schoolB.schoolId}/assessments/submissions/accept-complete/preview?academicTermId=${termId}`,
+      ]) {
+        const response = await request.get(`${API}${path}`)
+        expect(
+          [403, 404],
+          `expected tenant isolation for ${path}, received ${response.status()}`,
+        ).toContain(response.status())
+      }
+    } finally {
+      await other.dispose()
+    }
+
+    // Teachers are denied both bulk collections and school-wide review.
+    await loginAs(request, ACCOUNTS.teacher)
+    for (const path of [
+      `/api/schools/${schoolA?.schoolId}/reports/collections/plan?academicTermId=${termId}`,
+      `/api/schools/${schoolA?.schoolId}/reports/collections/archive?academicTermId=${termId}`,
+      `/api/schools/${schoolA?.schoolId}/assessments/completion?academicTermId=${termId}`,
+      `/api/schools/${schoolA?.schoolId}/assessments/submissions/accept-complete/preview?academicTermId=${termId}`,
+    ]) {
+      const response = await request.get(`${API}${path}`)
+      expect(response.status(), `expected 403 for ${path}`).toBe(403)
+    }
+
+    // A platform super administrator has no school membership and is denied.
+    await loginAs(request, ACCOUNTS.platform)
+    for (const path of [
+      `/api/schools/${schoolA?.schoolId}/reports/collections/plan?academicTermId=${termId}`,
+      `/api/schools/${schoolA?.schoolId}/assessments/completion?academicTermId=${termId}`,
+    ]) {
+      const response = await request.get(`${API}${path}`)
+      expect(
+        [403, 404],
+        `expected platform denial for ${path}, received ${response.status()}`,
+      ).toContain(response.status())
     }
   })
 

@@ -16,6 +16,7 @@ import type {
   ReportCard,
   ReportCardDetail,
   ReportClass,
+  ReportCollectionPlan,
   ReportEligibilityResult,
   ReportInput,
   ReportInputUpsert,
@@ -85,6 +86,96 @@ async function fetchPrivateBlob(
   }
 
   return response.blob()
+}
+
+export interface ReportBundle {
+  blob: Blob
+  fileName: string | null
+  includedCount: number | null
+  excludedCount: number
+  excluded: string[]
+}
+
+function decodeHeader(value: string | null): string | null {
+  if (!value) return null
+
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+async function fetchReportBundle(
+  path: string,
+  accept: string,
+): Promise<ReportBundle> {
+  if (API_CONFIGURATION_ERROR) {
+    throw new ApiError(0, API_CONFIGURATION_ERROR)
+  }
+
+  let response: Response
+
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      credentials: 'include',
+      headers: { Accept: accept },
+    })
+  } catch {
+    throw new ApiError(
+      0,
+      'Could not reach the Wise Grade API. Check that the backend is running.',
+    )
+  }
+
+  if (!response.ok) {
+    const isJson = response.headers
+      .get('content-type')
+      ?.includes('application/json')
+    const payload = isJson
+      ? ((await response.json()) as {
+          error?: { message?: string; details?: [] }
+        })
+      : null
+
+    throw new ApiError(
+      response.status,
+      payload?.error?.message ?? `Request failed (${response.status})`,
+      payload?.error?.details ?? [],
+    )
+  }
+
+  const blob = await response.blob()
+  const excludedRaw = decodeHeader(response.headers.get('X-Report-Excluded'))
+  let excluded: string[] = []
+
+  if (excludedRaw) {
+    try {
+      const parsed: unknown = JSON.parse(excludedRaw)
+      if (Array.isArray(parsed)) {
+        excluded = parsed.filter(
+          (item): item is string => typeof item === 'string',
+        )
+      }
+    } catch {
+      excluded = []
+    }
+  }
+
+  const includedRaw = response.headers.get('X-Report-Included-Count')
+  const excludedRawCount = response.headers.get('X-Report-Excluded-Count')
+  const includedCount = includedRaw === null ? NaN : Number(includedRaw)
+  const excludedCount = excludedRawCount === null ? NaN : Number(excludedRawCount)
+
+  return {
+    blob,
+    fileName: decodeHeader(response.headers.get('X-Report-File-Name')),
+    includedCount: Number.isFinite(includedCount) ? includedCount : null,
+    excludedCount: Number.isFinite(excludedCount)
+      ? excludedCount
+      : excluded.length,
+    excluded,
+  }
 }
 
 export function getReportSettings(
@@ -271,6 +362,57 @@ export function fetchClassCollection(
       `/classes/${classId}/collection${queryString({ academicTermId })}`,
     ),
     'application/pdf',
+  )
+}
+
+/**
+ * Metadata for the bulk Print All / Download All actions: which pupils have a
+ * released report and which are excluded, so the UI never silently drops one.
+ */
+export function getReportCollectionPlan(
+  schoolId: string,
+  filter: { academicTermId: string; classId?: string },
+) {
+  return apiRequest<{ plan: ReportCollectionPlan }>(
+    reportPath(
+      schoolId,
+      `/collections/plan${queryString({
+        academicTermId: filter.academicTermId,
+        classId: filter.classId,
+      })}`,
+    ),
+  )
+}
+
+export function fetchReportCollectionPrint(
+  schoolId: string,
+  filter: { academicTermId: string; classId?: string },
+) {
+  return fetchReportBundle(
+    reportPath(
+      schoolId,
+      `/collections/print${queryString({
+        academicTermId: filter.academicTermId,
+        classId: filter.classId,
+      })}`,
+    ),
+    'application/pdf',
+  )
+}
+
+export function fetchReportCollectionArchive(
+  schoolId: string,
+  filter: { academicTermId: string; classId?: string },
+) {
+  return fetchReportBundle(
+    reportPath(
+      schoolId,
+      `/collections/archive${queryString({
+        academicTermId: filter.academicTermId,
+        classId: filter.classId,
+      })}`,
+    ),
+    'application/zip',
   )
 }
 

@@ -311,7 +311,13 @@ export function createApp(options: AppOptions = {}): Express {
       // Cross-origin JavaScript can only read safelisted response headers
       // unless they are explicitly exposed. CSV downloads use the server's
       // filename from Content-Disposition.
-      exposedHeaders: ['Content-Disposition'],
+      exposedHeaders: [
+        'Content-Disposition',
+        'X-Report-File-Name',
+        'X-Report-Included-Count',
+        'X-Report-Excluded-Count',
+        'X-Report-Excluded',
+      ],
       // Answer preflights directly with 204 and cache the result for 10 minutes.
       preflightContinue: false,
       optionsSuccessStatus: 204,

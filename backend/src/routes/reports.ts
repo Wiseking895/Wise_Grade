@@ -25,6 +25,7 @@ import type { ReportWorkflowService } from '../reports/workflow-service.js'
 import {
   reportAssetSchema,
   reportClassesQuerySchema,
+  reportCollectionQuerySchema,
   reportEligibilityQuerySchema,
   reportInputQuerySchema,
   reportInputSchema,
@@ -133,6 +134,49 @@ function sendPdf(res: Response, data: Buffer, fileName: string): void {
   res.setHeader('Cache-Control', 'private, no-store')
   res.setHeader('X-Content-Type-Options', 'nosniff')
   res.status(200).send(data)
+}
+
+function sendZip(res: Response, data: Buffer, fileName: string): void {
+  res.setHeader('Content-Type', 'application/zip')
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="${fileName.replace(/["\\]/g, '')}"`,
+  )
+  res.setHeader('Cache-Control', 'private, no-store')
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.status(200).send(data)
+}
+
+/**
+ * Exposes partial-batch metadata for the bulk report actions. The values are
+ * URL-encoded so non-ASCII pupil names remain valid HTTP header content.
+ */
+function setReportBundleHeaders(
+  res: Response,
+  options: {
+    included: number
+    excluded: Array<{
+      pupilName: string
+      admissionNumber: string
+      reason: string
+    }>
+    fileName: string
+  },
+): void {
+  res.setHeader('X-Report-File-Name', encodeURIComponent(options.fileName))
+  res.setHeader('X-Report-Included-Count', String(options.included))
+  res.setHeader('X-Report-Excluded-Count', String(options.excluded.length))
+  res.setHeader(
+    'X-Report-Excluded',
+    encodeURIComponent(
+      JSON.stringify(
+        options.excluded.map(
+          (item) =>
+            `${item.pupilName} (${item.admissionNumber}): ${item.reason}`,
+        ),
+      ),
+    ),
+  )
 }
 
 /**
@@ -304,6 +348,73 @@ export function createReportsRouter(
           auditFromRequest(req),
         )
         sendPdf(res, collection.data, collection.fileName)
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  // -----------------------------------------------------------------------
+  // Bulk Print All / Download All (term-wide or class-scoped)
+  // -----------------------------------------------------------------------
+
+  router.get(
+    '/:schoolId/reports/collections/plan',
+    admin,
+    async (req, res, next) => {
+      try {
+        const query = parseQuery(reportCollectionQuerySchema, req.query)
+        const plan = await service.planReportCollection(
+          actorFromRequest(req),
+          query,
+        )
+        res.status(200).json({ data: { plan } })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  router.get(
+    '/:schoolId/reports/collections/print',
+    admin,
+    async (req, res, next) => {
+      try {
+        const query = parseQuery(reportCollectionQuerySchema, req.query)
+        const collection = await service.getReportCollectionPdf(
+          actorFromRequest(req),
+          query,
+          auditFromRequest(req),
+        )
+        setReportBundleHeaders(res, {
+          included: collection.included,
+          excluded: collection.excluded,
+          fileName: collection.fileName,
+        })
+        sendPdf(res, collection.data, collection.fileName)
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  router.get(
+    '/:schoolId/reports/collections/archive',
+    admin,
+    async (req, res, next) => {
+      try {
+        const query = parseQuery(reportCollectionQuerySchema, req.query)
+        const archive = await service.getReportArchive(
+          actorFromRequest(req),
+          query,
+          auditFromRequest(req),
+        )
+        setReportBundleHeaders(res, {
+          included: archive.included.length,
+          excluded: archive.excluded,
+          fileName: archive.fileName,
+        })
+        sendZip(res, archive.data, archive.fileName)
       } catch (error) {
         next(error)
       }

@@ -272,3 +272,112 @@ export interface SubmissionFilter {
   classId?: string
   subjectId?: string
 }
+
+export interface CompletionComponent {
+  id: string
+  name: string
+  category: AssessmentComponentCategory
+}
+
+export interface CompletionSubmissionSummary {
+  id: string
+  status: ResultSubmissionStatus
+  version: number
+  createdByName: string
+  submittedAt: string | null
+  reviewedAt: string | null
+  reviewerName: string | null
+  pupilCount: number
+  completePupilCount: number
+}
+
+export interface CompletionSubject {
+  classId: string
+  className: string
+  subjectId: string
+  subjectName: string
+  pupilCount: number
+  totalComponents: number
+  completedComponents: number
+  percentage: number
+  sbaTotal: number
+  sbaCompleted: number
+  examTotal: number
+  examCompleted: number
+  incompletePupils: number
+  missingSbaComponents: number
+  missingExamComponents: number
+  submission: CompletionSubmissionSummary | null
+}
+
+export interface CompletionClass {
+  classId: string
+  className: string
+  level: string | null
+  pupilCount: number
+  subjectCount: number
+  totalComponents: number
+  completedComponents: number
+  outstandingComponents: number
+  percentage: number
+  subjectsOutstanding: number
+  subjects: CompletionSubject[]
+}
+
+export interface AssessmentCompletionOverview {
+  academicYearId: string
+  academicTermId: string
+  termName: string
+  components: CompletionComponent[]
+  classes: CompletionClass[]
+  totalComponents: number
+  completedComponents: number
+  outstandingComponents: number
+  percentage: number
+  totalSubjects: number
+  classesOutstanding: number
+  subjectsOutstanding: number
+  summary: {
+    totalSubmissions: number
+    pending: number
+    accepted: number
+    returned: number
+    incompleteSubmissions: number
+  }
+}
+
+export interface BulkAcceptCandidate {
+  id: string
+  classId: string
+  className: string
+  subjectId: string
+  subjectName: string
+  version: number
+  submittedAt: string | null
+  createdByName: string
+}
+
+export interface BulkAcceptPreview {
+  totalSubmissions: number
+  eligible: BulkAcceptCandidate[]
+  incomplete: number
+  alreadyAccepted: number
+  ineligible: number
+}
+
+export interface BulkAcceptFailure {
+  submissionId: string
+  className: string
+  subjectName: string
+  message: string
+}
+
+export interface BulkAcceptResult {
+  accepted: number
+  skippedIncomplete: number
+  skippedAlreadyAccepted: number
+  skippedIneligible: number
+  failed: number
+  candidates: BulkAcceptCandidate[]
+  failures: BulkAcceptFailure[]
+}

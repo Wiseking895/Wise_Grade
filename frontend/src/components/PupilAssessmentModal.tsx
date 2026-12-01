@@ -193,6 +193,15 @@ export default function PupilAssessmentModal({
     () => categoryRawTotal(examComponents, values),
     [examComponents, values],
   )
+  const weightSummary = useMemo(() => {
+    const sum = (items: typeof components) =>
+      items.reduce((total, component) => total + Number(component.weightPercent), 0)
+
+    return {
+      sba: sum(sbaComponents),
+      exam: sum(examComponents),
+    }
+  }, [examComponents, sbaComponents])
   const preview = useMemo(
     () =>
       view?.policy
@@ -512,7 +521,8 @@ export default function PupilAssessmentModal({
 
                 {examComponents.length > 0 ? (
                   <p className="text-xs text-gradely-muted">
-                    SBA contributes 60% and the examination 40% of the final
+                    SBA contributes {formatScore(weightSummary.sba)}% and the
+                    examination {formatScore(weightSummary.exam)}% of the final
                     score out of 100. Changes save automatically and are kept as
                     a draft until the class teacher submits the sheet.
                   </p>

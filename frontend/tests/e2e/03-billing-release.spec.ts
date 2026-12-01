@@ -2,9 +2,12 @@ import { Buffer } from 'node:buffer'
 import { expect, test, type Page } from '@playwright/test'
 import {
   EVIDENCE_PNG_BASE64,
+  PASSWORD,
   SCHOOL_A,
   chooseTerm,
+  countPdfPages,
   login,
+  readStoredZipEntries,
   signOut,
   trackPageErrors,
 } from './support'
@@ -18,15 +21,35 @@ async function openPlatformTab(page: Page, tab: string): Promise<void> {
 
 async function openPlatformBatch(page: Page): Promise<void> {
   await page.goto('/platform/reports')
-  const inspect = page.getByRole('button', { name: 'Inspect' }).first()
-  await expect(inspect).toBeVisible()
-  await inspect.click()
-  await expect(
-    page.getByText('Controlled release is deliberate and audited'),
-  ).toBeVisible()
+  const row = page.getByRole('row').filter({ hasText: SCHOOL_A }).first()
+  await expect(row).toBeVisible()
+  // A released batch exposes "View outcome"; a still-pending one says "Inspect".
+  await row
+    .getByRole('button', { name: /^(Inspect|View outcome)$/ })
+    .click()
 }
 
-test.describe.serial('Phase 6C · billing, payment and controlled release', () => {
+/**
+ * Sensitive platform actions require a fresh password confirmation. The modal
+ * appears after the action's own confirmation dialog is accepted.
+ */
+async function confirmPlatformIdentity(page: Page): Promise<void> {
+  const dialog = page.getByRole('dialog', { name: 'Confirm your identity' })
+  await expect(dialog).toBeVisible()
+  await dialog.getByLabel('Current password').fill(PASSWORD)
+  await dialog.getByRole('button', { name: 'Confirm', exact: true }).click()
+  await expect(dialog).toBeHidden()
+}
+
+/**
+ * Phase 6C billing and bulk-delivery verification.
+ *
+ * Payment is now independent of the academic workflow. Reports are generated
+ * and released by the platform immediately, so a school can preview and
+ * download them even while an invoice is unpaid. This spec therefore exercises
+ * invoicing and manual payment separately from report delivery.
+ */
+test.describe.serial('Phase 6C · billing and bulk report delivery', () => {
   test('platform issues a per-pupil invoice for the generated batch', async ({
     page,
   }) => {
@@ -39,6 +62,7 @@ test.describe.serial('Phase 6C · billing, payment and controlled release', () =
     await page.getByLabel('Term').selectOption({ label: 'Term 1' })
 
     await page.getByRole('button', { name: 'Create draft' }).click()
+    await confirmPlatformIdentity(page)
 
     await expect(
       page.getByRole('status').filter({ hasText: 'created for 2 unique pupils' }),
@@ -52,6 +76,7 @@ test.describe.serial('Phase 6C · billing, payment and controlled release', () =
     const dialog = page.getByRole('dialog')
     await expect(dialog).toContainText('Issue this invoice?')
     await dialog.getByRole('button', { name: 'Issue invoice' }).click()
+    await confirmPlatformIdentity(page)
 
     await expect(row).toContainText('Issued')
     await expect(row).toContainText(/GH₵10\.00/)
@@ -65,27 +90,70 @@ test.describe.serial('Phase 6C · billing, payment and controlled release', () =
     await signOut(page)
   })
 
-  test('platform cannot approve an unpaid batch', async ({ page }) => {
+  test('released request needs no platform approval or release action', async ({
+    page,
+  }) => {
+    const pageErrors = trackPageErrors(page)
     await login(page, 'platform')
     await openPlatformBatch(page)
 
     await expect(
-      page.getByText('Eligibility problems block approval and release'),
-    ).toBeVisible()
-    await expect(
       page.getByText(
-        'The corresponding invoice is not fully paid. Payment verification alone does not authorise release.',
+        'Generated. The school can preview, print and download every report.',
       ),
     ).toBeVisible()
+    await expect(
+      page.getByText('Complete. No further platform action is required.'),
+    ).toBeVisible()
 
+    // The removed two-step approval/release workflow must not reappear.
+    await expect(
+      page.getByRole('button', { name: 'Approve for release' }),
+    ).toHaveCount(0)
+    await expect(
+      page.getByRole('button', { name: 'Release to school' }),
+    ).toHaveCount(0)
+    await expect(
+      page.getByText('Controlled release is deliberate and audited'),
+    ).toHaveCount(0)
+
+    await page.screenshot({
+      path: '.artifacts/phase6c/screenshots/platform-batch-released.png',
+      fullPage: true,
+    })
+
+    expect(pageErrors).toEqual([])
     await signOut(page)
   })
 
-  test('school submits full manual payment evidence', async ({ page }) => {
+  test('school previews the released report while unpaid, then submits payment', async ({
+    page,
+  }) => {
     const pageErrors = trackPageErrors(page)
     await login(page, 'admin')
-    await page.goto('/dashboard/billing')
 
+    // Billing independence: the released report is readable before any payment.
+    await page.goto('/dashboard/reports')
+    await chooseTerm(page)
+    const row = page.getByRole('row').filter({ hasText: 'Mensah' })
+    await expect(row).toBeVisible()
+    await row.getByRole('link', { name: 'Preview' }).click()
+
+    await expect(
+      page.getByText('RELEASED — PRIVATE SCHOOL ACCESS'),
+    ).toBeVisible()
+    await expect(
+      page.getByTitle('Report card preview for Ama Mensah Akua'),
+    ).toBeVisible()
+
+    const downloadPromise = page.waitForEvent('download')
+    await page.getByRole('button', { name: 'Download released PDF' }).click()
+    const download = await downloadPromise
+    expect(download.suggestedFilename()).toMatch(/\.pdf$/i)
+    await download.saveAs('./.artifacts/phase6c/ama-mensah-report-card.pdf')
+
+    // Now settle the invoice manually.
+    await page.goto('/dashboard/billing')
     await expect(
       page.getByRole('heading', { name: 'Billing & payments' }),
     ).toBeVisible()
@@ -147,6 +215,7 @@ test.describe.serial('Phase 6C · billing, payment and controlled release', () =
     const dialog = page.getByRole('dialog')
     await expect(dialog).toContainText('Verify this payment?')
     await dialog.getByRole('button', { name: 'Verify payment' }).click()
+    await confirmPlatformIdentity(page)
 
     await expect(
       page.getByRole('status').filter({ hasText: /Payment verified: .* applied to/ }),
@@ -164,77 +233,7 @@ test.describe.serial('Phase 6C · billing, payment and controlled release', () =
     await signOut(page)
   })
 
-  test('paid batch is approved and stays private until release', async ({
-    page,
-  }) => {
-    const pageErrors = trackPageErrors(page)
-    await login(page, 'platform')
-    await openPlatformBatch(page)
-
-    // Platform generation already places the batch in the review queue, so the
-    // next deliberate step is approval. Approval keeps the reports private.
-    const approve = page.getByRole('button', { name: 'Approve for release' })
-    await expect(approve).toBeEnabled()
-    await approve.click()
-
-    const approveDialog = page.getByRole('dialog')
-    await expect(approveDialog).toContainText('Approve this batch?')
-    await approveDialog.getByRole('button', { name: 'Approve', exact: true }).click()
-
-    await expect(
-      page.getByRole('button', { name: 'Release to school' }),
-    ).toBeEnabled()
-    await expect(
-      page.getByText(/Approved.*not released/).first(),
-    ).toBeVisible()
-
-    await page.screenshot({
-      path: '.artifacts/phase6c/screenshots/platform-approved-not-released.png',
-      fullPage: true,
-    })
-
-    // The school still cannot see the reports before explicit release.
-    await signOut(page)
-    await login(page, 'admin')
-    await page.goto('/dashboard/reports')
-    await chooseTerm(page)
-    await expect(
-      page.getByRole('heading', { name: 'No released reports yet' }),
-    ).toBeVisible()
-    await signOut(page)
-
-    expect(pageErrors).toEqual([])
-  })
-
-  test('platform releases the batch through a second explicit action', async ({
-    page,
-  }) => {
-    const pageErrors = trackPageErrors(page)
-    await login(page, 'platform')
-    await openPlatformBatch(page)
-
-    const release = page.getByRole('button', { name: 'Release to school' })
-    await expect(release).toBeEnabled()
-    await release.click()
-
-    const confirm = page.getByRole('dialog')
-    await expect(confirm).toContainText('Release this batch to the school?')
-    await confirm.getByRole('button', { name: 'Release to school' }).click()
-
-    await expect(
-      page.getByText('Released. No further platform action is available.'),
-    ).toBeVisible()
-
-    await page.screenshot({
-      path: '.artifacts/phase6c/screenshots/platform-released.png',
-      fullPage: true,
-    })
-
-    expect(pageErrors).toEqual([])
-    await signOut(page)
-  })
-
-  test('school previews and downloads the released private PDF', async ({
+  test('school downloads and prints a class-scoped report collection', async ({
     page,
   }) => {
     const pageErrors = trackPageErrors(page)
@@ -242,34 +241,75 @@ test.describe.serial('Phase 6C · billing, payment and controlled release', () =
     await page.goto('/dashboard/reports')
     await chooseTerm(page)
 
-    const row = page.getByRole('row').filter({ hasText: 'Mensah' })
-    await expect(row).toBeVisible()
-    await row.getByRole('link', { name: 'Preview' }).click()
+    await page.getByLabel('Class filter').selectOption({ label: 'Basic 5A' })
+    await expect(page.getByText(/2 ready · 0 excluded/).first()).toBeVisible()
 
-    await expect(
-      page.getByText('RELEASED — PRIVATE SCHOOL ACCESS'),
-    ).toBeVisible()
-    await expect(
-      page.getByRole('heading', { name: 'Report card preview' }),
-    ).toBeVisible()
-    await expect(
-      page.getByTitle('Report card preview for Ama Mensah Akua'),
-    ).toBeVisible()
+    // Class-scoped ZIP: only the two Basic 5A pupils, each a valid PDF.
+    await page.getByRole('button', { name: 'Download All Reports' }).click()
+    const zipDialog = page.getByRole('dialog', {
+      name: 'Download all reports as a ZIP?',
+    })
+    await expect(zipDialog).toContainText(
+      '2 report PDFs for Basic 5A will be packaged into one ZIP.',
+    )
 
-    const downloadPromise = page.waitForEvent('download')
-    await page.getByRole('button', { name: 'Download released PDF' }).click()
-    const download = await downloadPromise
+    const zipDownloadPromise = page.waitForEvent('download')
+    await zipDialog.getByRole('button', { name: 'Download ZIP' }).click()
+    const zipDownload = await zipDownloadPromise
+    expect(zipDownload.suggestedFilename()).toMatch(/\.zip$/i)
 
-    expect(download.suggestedFilename()).toMatch(/\.pdf$/i)
-    const path = './.artifacts/phase6c/downloads/ama-mensah-report-card.pdf'
-    await download.saveAs(path)
+    const zipPath = await zipDownload.path()
+    expect(zipPath).toBeTruthy()
+    const { readFile } = await import('node:fs/promises')
+    const entries = readStoredZipEntries(await readFile(zipPath!))
+    expect(entries).toHaveLength(2)
+    const names = entries.map((entry) => entry.name)
+    expect(names).toContain('Ama Mensah Akua - ADM-6C-001.pdf')
+    expect(names).toContain('Kojo Owusu - ADM-6C-002.pdf')
+    for (const entry of entries) {
+      expect(entry.data.subarray(0, 5).toString('latin1')).toBe('%PDF-')
+      expect(countPdfPages(entry.data)).toBeGreaterThanOrEqual(1)
+    }
+
+    // Class-scoped combined print: the request carries the class filter and the
+    // merged document contains exactly one page per pupil in the class.
+    const printResponse = page.waitForResponse(
+      (response) =>
+        response.url().includes('/reports/collections/print') &&
+        response.url().includes('classId=') &&
+        response.request().method() === 'GET',
+    )
+    await page.getByRole('button', { name: 'Print All Reports' }).click()
+    const printed = await printResponse
+    expect(printed.status()).toBe(200)
+    expect(printed.headers()['content-type']).toContain('application/pdf')
+    const printPdf = Buffer.from(await printed.body())
+    expect(printPdf.subarray(0, 5).toString('latin1')).toBe('%PDF-')
+    expect(countPdfPages(printPdf)).toBe(2)
+    await expect(
+      page
+        .getByRole('status')
+        .filter({ hasText: 'Opened 2 reports in one print view' }),
+    ).toBeVisible()
 
     await page.screenshot({
-      path: '.artifacts/phase6c/screenshots/report-card-released.png',
+      path: '.artifacts/phase6c/screenshots/class-collection-downloaded.png',
       fullPage: true,
     })
 
     expect(pageErrors).toEqual([])
+    await signOut(page)
+  })
+
+  test('teaching staff cannot reach bulk report collections', async ({
+    page,
+  }) => {
+    await login(page, 'teacher')
+    await page.goto('/dashboard/reports')
+    await expect(page).toHaveURL(/\/dashboard$/)
+    await expect(
+      page.getByRole('button', { name: 'Download All Reports' }),
+    ).toHaveCount(0)
     await signOut(page)
   })
 })

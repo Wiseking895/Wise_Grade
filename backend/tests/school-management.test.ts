@@ -513,19 +513,63 @@ describe('Phase 3 school management', () => {
       }
     }
 
-    it('denies pupil registration to school administrators', async () => {
+    it('lets school administrators register pupils into an existing class', async () => {
       const classId = schools.classByName(ctx.schoolId, 'Basic 1').id
+
+      // Registration still requires an explicit academic year, so the class
+      // alone is never enough to create an enrolment.
+      const missingYear = await ctx.admin
+        .post(`/api/schools/${ctx.schoolId}/pupils`)
+        .set('Origin', TEST_ORIGIN)
+        .send({
+          firstName: 'Ama',
+          lastName: 'Mensah',
+          admissionNumber: 'GVA-ADMIN-001',
+          classId,
+        })
+
+      expect(missingYear.status).toBe(400)
+
+      const plan = buildAcademicYearPlan(
+        academicStartYearFor(todayInCalendar()),
+      )
+      const year = await schools.createAcademicYear(
+        ctx.schoolId,
+        {
+          name: plan.name,
+          startsOn: plan.startsOn,
+          endsOn: plan.endsOn,
+          isCurrent: true,
+        },
+        { actorUserId: ctx.adminUserId },
+      )
+
       const response = await ctx.admin
         .post(`/api/schools/${ctx.schoolId}/pupils`)
         .set('Origin', TEST_ORIGIN)
         .send({
           firstName: 'Ama',
           lastName: 'Mensah',
-          admissionNumber: 'GVA-001',
+          otherNames: 'Akosua',
+          admissionNumber: 'GVA-ADMIN-001',
+          gender: 'FEMALE',
+          dateOfBirth: '2016-04-12',
           classId,
+          academicYearId: year.id,
+          startedOn: plan.startsOn,
         })
 
-      expect(response.status).toBe(403)
+      expect(response.status).toBe(201)
+      expect(response.body.data.pupil).toMatchObject({
+        firstName: 'Ama',
+        lastName: 'Mensah',
+        admissionNumber: 'GVA-ADMIN-001',
+        currentClassName: 'Basic 1',
+        status: 'ACTIVE',
+      })
+      expect(schools.auditActions()).toEqual(
+        expect.arrayContaining(['PUPIL_CREATED']),
+      )
     })
 
     it('registers pupils through their class teacher, prevents duplicate admission numbers, and supports search', async () => {

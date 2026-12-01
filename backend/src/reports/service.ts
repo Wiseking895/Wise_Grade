@@ -36,6 +36,7 @@ import {
   type EligibilityFailure,
   type ReportSnapshot,
 } from './snapshot.js'
+import { buildZipArchive, safeZipName } from './zip.js'
 
 export interface UploadReportAssetInput {
   kind: 'EMBLEM' | 'CREST' | 'SIGNATURE'
@@ -113,6 +114,40 @@ export interface ReportPreviewResult {
   pageCount: number
   fileName: string
   checksum: string
+}
+
+export interface ReportCollectionItem {
+  reportCardId: string
+  pupilName: string
+  admissionNumber: string
+  className: string
+  version: number
+  pageCount: number
+}
+
+export interface ReportCollectionExclusion {
+  reportCardId: string
+  pupilName: string
+  admissionNumber: string
+  className: string
+  currentVersion: number
+  reason: string
+}
+
+export interface ReportCollectionPlan {
+  academicTermId: string
+  classId: string | null
+  totalCards: number
+  included: ReportCollectionItem[]
+  excluded: ReportCollectionExclusion[]
+}
+
+export interface ReportArchiveResult {
+  data: Buffer
+  fileName: string
+  checksum: string
+  included: ReportCollectionItem[]
+  excluded: ReportCollectionExclusion[]
 }
 
 export interface ReportServiceOptions {
@@ -1817,6 +1852,311 @@ export class ReportService {
       pageCount: merged.getPageCount(),
       fileName: `class-reports-${safeClass}.pdf`,
       checksum: sha256(data),
+    }
+  }
+
+  /**
+   * Resolves the released report versions for a term-wide or class-scoped
+   * collection. Cards without a released version are returned as explicit
+   * exclusions so the UI can explain why a pupil is absent from a bulk action.
+   */
+  private async collectReleasedCards(
+    actor: ReportActor,
+    filter: { academicTermId: string; classId?: string },
+  ): Promise<{
+    items: Array<{ card: ReportCardRecord; version: ReportVersionSummary }>
+    excluded: ReportCollectionExclusion[]
+  }> {
+    const [allCards, releasedCards] = await Promise.all([
+      this.repository.listCards(actor, {
+        academicTermId: filter.academicTermId,
+        classId: filter.classId,
+        releasedOnly: false,
+        accessibleClassIds: null,
+      }),
+      this.repository.listCards(actor, {
+        academicTermId: filter.academicTermId,
+        classId: filter.classId,
+        releasedOnly: true,
+        accessibleClassIds: null,
+      }),
+    ])
+
+    const releasedIds = new Set(releasedCards.map((card) => card.id))
+    const items: Array<{
+      card: ReportCardRecord
+      version: ReportVersionSummary
+    }> = []
+    const excluded: ReportCollectionExclusion[] = []
+
+    for (const card of allCards) {
+      if (!releasedIds.has(card.id)) {
+        excluded.push({
+          reportCardId: card.id,
+          pupilName: card.pupilName,
+          admissionNumber: card.admissionNumber,
+          className: card.className,
+          currentVersion: card.currentVersion,
+          reason: 'No released report version is available for this pupil.',
+        })
+        continue
+      }
+
+      const detail = await this.repository.getCard(actor, card.id)
+      const selected = detail?.versions.find(
+        (version) => version.releaseStatus === 'RELEASED',
+      )
+
+      if (!selected) {
+        excluded.push({
+          reportCardId: card.id,
+          pupilName: card.pupilName,
+          admissionNumber: card.admissionNumber,
+          className: card.className,
+          currentVersion: card.currentVersion,
+          reason: 'No released report version is available for this pupil.',
+        })
+        continue
+      }
+
+      items.push({ card, version: selected })
+    }
+
+    return { items, excluded }
+  }
+
+  /**
+   * Metadata-only plan for the prominent Print All / Download All actions. It
+   * lets the UI show counts, exclusions and partial-failure context before any
+   * bytes are generated.
+   */
+  async planReportCollection(
+    actor: ReportActor,
+    filter: { academicTermId: string; classId?: string },
+  ): Promise<ReportCollectionPlan> {
+    const { items, excluded } = await this.collectReleasedCards(actor, filter)
+
+    return {
+      academicTermId: filter.academicTermId,
+      classId: filter.classId ?? null,
+      totalCards:
+        items.length +
+        excluded.length,
+      included: items.map(({ card, version }) => ({
+        reportCardId: card.id,
+        pupilName: card.pupilName,
+        admissionNumber: card.admissionNumber,
+        className: card.className,
+        version: version.version,
+        pageCount: version.pageCount,
+      })),
+      excluded,
+    }
+  }
+
+  private collectionFileName(
+    filter: { academicTermId: string; classId?: string },
+    kind: 'print' | 'archive',
+  ): string {
+    const scope = filter.classId
+      ? `class-${filter.classId.slice(0, 8)}`
+      : 'term'
+
+    return kind === 'print'
+      ? `${scope}-reports.pdf`
+      : `${scope}-reports.zip`
+  }
+
+  /**
+   * Merges every released report in scope into one printable PDF so Print All
+   * uses a single print dialog with each pupil on new pages. Failures are
+   * skipped and reported rather than aborting the whole batch.
+   */
+  async getReportCollectionPdf(
+    actor: ReportActor,
+    filter: { academicTermId: string; classId?: string },
+    audit?: ReportAuditContext,
+  ): Promise<
+    ReportPreviewResult & {
+      included: number
+      excluded: ReportCollectionExclusion[]
+    }
+  > {
+    const { items, excluded } = await this.collectReleasedCards(actor, filter)
+    const merged = await PDFDocument.create()
+    let included = 0
+
+    for (const { card, version } of items) {
+      try {
+        const detail = await this.repository.getCard(actor, card.id)
+        const selected = detail?.versions.find(
+          (candidate) => candidate.version === version.version,
+        )
+
+        if (!selected || !isSnapshot(selected.snapshot)) {
+          excluded.push({
+            reportCardId: card.id,
+            pupilName: card.pupilName,
+            admissionNumber: card.admissionNumber,
+            className: card.className,
+            currentVersion: card.currentVersion,
+            reason: 'The released report snapshot could not be read.',
+          })
+          continue
+        }
+
+        const assets = await this.loadAssets(selected.snapshot)
+        const rendered = await this.renderPdf(selected.snapshot, assets, {
+          released: true,
+        })
+        const source = await PDFDocument.load(rendered.data)
+        const pages = await merged.copyPages(
+          source,
+          source.getPageIndices(),
+        )
+
+        for (const page of pages) {
+          merged.addPage(page)
+        }
+
+        included += 1
+
+        if (audit) {
+          await this.repository.recordReportAccess(
+            actor,
+            card.id,
+            'REPORT_COLLECTION_DOWNLOADED',
+            audit,
+          )
+        }
+      } catch {
+        excluded.push({
+          reportCardId: card.id,
+          pupilName: card.pupilName,
+          admissionNumber: card.admissionNumber,
+          className: card.className,
+          currentVersion: card.currentVersion,
+          reason: 'This report could not be rendered and was excluded.',
+        })
+      }
+    }
+
+    if (included === 0) {
+      throw new HttpError(
+        404,
+        'No released reports are available for the selected scope.',
+      )
+    }
+
+    const data = Buffer.from(await merged.save())
+
+    return {
+      data,
+      pageCount: merged.getPageCount(),
+      fileName: this.collectionFileName(filter, 'print'),
+      checksum: sha256(data),
+      included,
+      excluded,
+    }
+  }
+
+  /**
+   * Bundles every released report in scope into a ZIP of individual PDFs named
+   * after the pupil and admission number. Rendering failures are collected as
+   * exclusions so a partial batch is still usable.
+   */
+  async getReportArchive(
+    actor: ReportActor,
+    filter: { academicTermId: string; classId?: string },
+    audit?: ReportAuditContext,
+  ): Promise<ReportArchiveResult> {
+    const { items, excluded } = await this.collectReleasedCards(actor, filter)
+    const entries: Array<{ name: string; data: Buffer }> = []
+    const usedNames = new Set<string>()
+    const included: ReportCollectionItem[] = []
+
+    for (const { card, version } of items) {
+      try {
+        const detail = await this.repository.getCard(actor, card.id)
+        const selected = detail?.versions.find(
+          (candidate) => candidate.version === version.version,
+        )
+
+        if (!selected || !isSnapshot(selected.snapshot)) {
+          excluded.push({
+            reportCardId: card.id,
+            pupilName: card.pupilName,
+            admissionNumber: card.admissionNumber,
+            className: card.className,
+            currentVersion: card.currentVersion,
+            reason: 'The released report snapshot could not be read.',
+          })
+          continue
+        }
+
+        const assets = await this.loadAssets(selected.snapshot)
+        const rendered = await this.renderPdf(selected.snapshot, assets, {
+          released: true,
+        })
+
+        const baseName = safeZipName(
+          `${card.pupilName} - ${card.admissionNumber}`,
+          `report-${card.id.slice(0, 8)}`,
+        )
+        let fileName = `${baseName}.pdf`
+        let suffix = 2
+
+        while (usedNames.has(fileName)) {
+          fileName = `${baseName} (${suffix}).pdf`
+          suffix += 1
+        }
+
+        usedNames.add(fileName)
+        entries.push({ name: fileName, data: rendered.data })
+        included.push({
+          reportCardId: card.id,
+          pupilName: card.pupilName,
+          admissionNumber: card.admissionNumber,
+          className: card.className,
+          version: version.version,
+          pageCount: version.pageCount,
+        })
+
+        if (audit) {
+          await this.repository.recordReportAccess(
+            actor,
+            card.id,
+            'REPORT_COLLECTION_DOWNLOADED',
+            audit,
+          )
+        }
+      } catch {
+        excluded.push({
+          reportCardId: card.id,
+          pupilName: card.pupilName,
+          admissionNumber: card.admissionNumber,
+          className: card.className,
+          currentVersion: card.currentVersion,
+          reason: 'This report could not be rendered and was excluded.',
+        })
+      }
+    }
+
+    if (entries.length === 0) {
+      throw new HttpError(
+        404,
+        'No released reports are available for the selected scope.',
+      )
+    }
+
+    const data = buildZipArchive(entries)
+
+    return {
+      data,
+      fileName: this.collectionFileName(filter, 'archive'),
+      checksum: sha256(data),
+      included,
+      excluded,
     }
   }
 

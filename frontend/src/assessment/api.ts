@@ -1,6 +1,9 @@
 import { apiRequest } from '../lib/api'
 import type {
+  AssessmentCompletionOverview,
   AuthorizedClassSubject,
+  BulkAcceptPreview,
+  BulkAcceptResult,
   ResultAuditEntry,
   ResultReview,
   ResultReviewDecision,
@@ -71,6 +74,43 @@ export function listSubmissions(
   const suffix = params.size > 0 ? `?${params.toString()}` : ''
   return apiRequest<{ submissions: ResultSubmission[] }>(
     assessmentPath(schoolId, `/submissions${suffix}`),
+  )
+}
+
+export function getAssessmentCompletion(
+  schoolId: string,
+  query: { academicTermId: string; classId?: string },
+) {
+  const params = new URLSearchParams({ academicTermId: query.academicTermId })
+  if (query.classId) params.set('classId', query.classId)
+
+  return apiRequest<{ overview: AssessmentCompletionOverview }>(
+    assessmentPath(schoolId, `/completion?${params.toString()}`),
+  )
+}
+
+export function previewBulkAccept(
+  schoolId: string,
+  query: { academicTermId: string; classId?: string },
+) {
+  const params = new URLSearchParams({ academicTermId: query.academicTermId })
+  if (query.classId) params.set('classId', query.classId)
+
+  return apiRequest<{ preview: BulkAcceptPreview }>(
+    assessmentPath(
+      schoolId,
+      `/submissions/accept-complete/preview?${params.toString()}`,
+    ),
+  )
+}
+
+export function bulkAcceptComplete(
+  schoolId: string,
+  input: { academicTermId: string; classId?: string },
+) {
+  return apiRequest<{ result: BulkAcceptResult }>(
+    assessmentPath(schoolId, '/submissions/accept-complete'),
+    { method: 'POST', body: input },
   )
 }
 

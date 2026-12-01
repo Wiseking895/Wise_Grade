@@ -1,5 +1,7 @@
 import {
+  AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   Download,
   Eye,
   FileText,
@@ -14,6 +16,7 @@ import { Link } from 'react-router-dom'
 import {
   Badge,
   Button,
+  ConfirmDialog,
   EmptyState,
   ErrorNotice,
   LoadingPanel,
@@ -25,7 +28,10 @@ import { formatDateTime } from '../../lib/format'
 import { useSchool } from '../../schools/use-school'
 import {
   fetchClassCollection,
+  fetchReportCollectionArchive,
+  fetchReportCollectionPrint,
   fetchStoredReportPdf,
+  getReportCollectionPlan,
   getReportRequest,
   listReportCards,
   listReportClasses,
@@ -42,6 +48,7 @@ import type {
   ReportBatchDetail,
   ReportCard,
   ReportClass,
+  ReportCollectionPlan,
   ReportReleaseBatchSummary,
   ReportRequestClassSummary,
 } from '../../reports/types'
@@ -96,9 +103,35 @@ function downloadBlob(blob: Blob, fileName: string) {
   URL.revokeObjectURL(url)
 }
 
-function openBlobForPrint(blob: Blob) {
+function openPrintWindow(): Window | null {
+  const opened = window.open('', '_blank')
+  if (opened) {
+    try {
+      opened.opener = null
+    } catch {
+      // Cross-origin windows may reject the assignment; the tab still opened.
+    }
+  }
+  return opened
+}
+
+function openBlobForPrint(blob: Blob, target?: Window | null) {
   const url = URL.createObjectURL(blob)
-  const opened = window.open(url, '_blank', 'noopener,noreferrer')
+  // A tab opened synchronously by the click keeps the browser's popup
+  // allowance. When there is no pre-opened target, fall back to opening here
+  // and detect a blocked popup without using `noopener` (which makes
+  // window.open return null even on success).
+  const opened = target ?? window.open(url, '_blank')
+  if (opened !== null && target) {
+    opened.location.href = url
+  }
+  if (opened) {
+    try {
+      opened.opener = null
+    } catch {
+      // Cross-origin windows may reject the assignment; the tab still opened.
+    }
+  }
   // Revoke after the new tab has had a chance to load the document.
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
   return opened !== null
@@ -129,6 +162,15 @@ export default function ReportsPage() {
   const [submitting, setSubmitting] = useState(false)
   const [busyCardId, setBusyCardId] = useState<string | null>(null)
   const [collectionBusy, setCollectionBusy] = useState(false)
+  const [plan, setPlan] = useState<ReportCollectionPlan | null>(null)
+  const [planLoading, setPlanLoading] = useState(false)
+  const [planError, setPlanError] = useState<string | null>(null)
+  const [planRefreshKey, setPlanRefreshKey] = useState(0)
+  const [bulkPrintBusy, setBulkPrintBusy] = useState(false)
+  const [bulkDownloadBusy, setBulkDownloadBusy] = useState(false)
+  const [bulkNotice, setBulkNotice] = useState<string | null>(null)
+  const [exclusionsOpen, setExclusionsOpen] = useState(false)
+  const [confirmArchiveOpen, setConfirmArchiveOpen] = useState(false)
 
   useEffect(() => {
     if (!schoolId || !selected) {
@@ -163,6 +205,43 @@ export default function ReportsPage() {
       cancelled = true
     }
   }, [schoolId, selected])
+
+  useEffect(() => {
+    if (!schoolId || !selectedTermId) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setPlan(null)
+      return
+    }
+
+    let cancelled = false
+
+    void (async () => {
+      try {
+        setPlanLoading(true)
+        setPlanError(null)
+        const response = await getReportCollectionPlan(schoolId, {
+          academicTermId: selectedTermId,
+          classId: classId || undefined,
+        })
+        if (!cancelled) setPlan(response.plan)
+      } catch (cause) {
+        if (!cancelled) {
+          setPlan(null)
+          setPlanError(
+            cause instanceof Error
+              ? cause.message
+              : 'Could not check which reports are ready for bulk actions.',
+          )
+        }
+      } finally {
+        if (!cancelled) setPlanLoading(false)
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [schoolId, selectedTermId, classId, planRefreshKey])
 
   const loadWorkspace = useCallback(async () => {
     if (!schoolId || !selected) {
@@ -211,8 +290,16 @@ export default function ReportsPage() {
   }, [loadWorkspace])
 
   const currentRequest = requestDetail?.batch ?? null
+  // Requests created from accepted results are auto-approved for generation.
+  // They still wait for the platform until every report has been produced, so
+  // the school must see the "awaiting platform generation" notice for APPROVED
+  // requests that have not generated anything yet. Legacy requests queued for
+  // platform review are covered as well.
   const awaitingGeneration =
-    currentRequest?.releaseStatus === 'PENDING_PLATFORM_REVIEW'
+    currentRequest?.releaseStatus === 'PENDING_PLATFORM_REVIEW' ||
+    (currentRequest?.releaseStatus === 'APPROVED' &&
+      currentRequest.generatedCount === 0 &&
+      currentRequest.failedCount === 0)
   const requestInFlight =
     currentRequest?.releaseStatus === 'PENDING_PLATFORM_REVIEW' ||
     currentRequest?.releaseStatus === 'APPROVED'
@@ -328,6 +415,97 @@ export default function ReportsPage() {
     }
   }
 
+  async function printAllReports() {
+    if (!schoolId || !selectedTermId) return
+
+    // Open the print tab synchronously in the click gesture; the combined PDF
+    // is fetched afterwards and loaded into that tab. Opening after the await
+    // is blocked by popup blockers in most browsers.
+    const printWindow = openPrintWindow()
+
+    try {
+      setBulkPrintBusy(true)
+      setError(null)
+      setBulkNotice(null)
+      const bundle = await fetchReportCollectionPrint(schoolId, {
+        academicTermId: selectedTermId,
+        classId: classId || undefined,
+      })
+      const opened = openBlobForPrint(bundle.blob, printWindow)
+
+      if (!opened) {
+        setError('Allow pop-ups to open the combined reports for printing.')
+        return
+      }
+
+      const parts = [
+        `Opened ${bundle.includedCount ?? 'all'} report${
+          bundle.includedCount === 1 ? '' : 's'
+        } in one print view`,
+      ]
+
+      if (bundle.excludedCount > 0) {
+        parts.push(`${bundle.excludedCount} excluded`)
+      }
+
+      setBulkNotice(`${parts.join(' · ')}. Each pupil starts on a new page.`)
+    } catch (cause) {
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : 'Could not prepare the combined reports for printing.',
+      )
+    } finally {
+      setBulkPrintBusy(false)
+    }
+  }
+
+  async function downloadAllReports() {
+    if (!schoolId || !selectedTermId) return
+
+    try {
+      setBulkDownloadBusy(true)
+      setError(null)
+      setBulkNotice(null)
+      const bundle = await fetchReportCollectionArchive(schoolId, {
+        academicTermId: selectedTermId,
+        classId: classId || undefined,
+      })
+      downloadBlob(bundle.blob, bundle.fileName ?? 'reports.zip')
+
+      const parts = [
+        `${bundle.includedCount ?? 'All'} report${
+          bundle.includedCount === 1 ? '' : 's'
+        } downloaded as individual PDFs`,
+      ]
+
+      if (bundle.excludedCount > 0) {
+        parts.push(
+          `${bundle.excludedCount} excluded${
+            bundle.excluded.length > 0
+              ? `: ${bundle.excluded.slice(0, 5).join('; ')}${
+                  bundle.excluded.length > 5 ? '…' : ''
+                }`
+              : ''
+          }`,
+        )
+      }
+
+      setBulkNotice(`${parts.join(' · ')}.`)
+      setConfirmArchiveOpen(false)
+      setPlanRefreshKey((current) => current + 1)
+    } catch (cause) {
+      setConfirmArchiveOpen(false)
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : 'Could not prepare the report archive.',
+      )
+    } finally {
+      setBulkDownloadBusy(false)
+    }
+  }
+
   const headerActions = (
     <Button
       variant="secondary"
@@ -335,6 +513,7 @@ export default function ReportsPage() {
       onClick={() => {
         void loadWorkspace()
         void reloadTerms()
+        setPlanRefreshKey((current) => current + 1)
       }}
       loading={loading || termsLoading}
     >
@@ -344,6 +523,11 @@ export default function ReportsPage() {
   )
 
   const classSummaries = requestDetail?.classes ?? []
+  const selectedClassName = classes.find((item) => item.id === classId)?.name
+  const collectionScopeLabel = classId
+    ? (selectedClassName ?? 'the selected class')
+    : (selected?.label ?? 'this term')
+  const bulkReady = Boolean(plan && plan.included.length > 0) && !planLoading
 
   return (
     <div className="space-y-6">
@@ -607,6 +791,92 @@ export default function ReportsPage() {
           </div>
         </div>
 
+        <div className="border-b border-slate-200 bg-gradely-blue/5 px-4 py-4 sm:px-5">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div className="min-w-0">
+              <p className="text-sm font-bold text-gradely-text">
+                Bulk report actions
+              </p>
+              <p className="mt-0.5 text-xs leading-relaxed text-gradely-muted">
+                {selected
+                  ? `${classId ? 'Selected class' : 'Whole school'} · ${selected.label}`
+                  : 'Select an academic term to print or download every released report.'}
+                {planLoading
+                  ? ' · Checking released reports…'
+                  : plan
+                    ? ` · ${plan.included.length} ready · ${plan.excluded.length} excluded`
+                    : ''}
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                onClick={() => void printAllReports()}
+                loading={bulkPrintBusy}
+                disabled={!bulkReady}
+              >
+                <Printer aria-hidden="true" className="size-4" />
+                Print All Reports
+              </Button>
+              <Button
+                variant="secondary"
+                onClick={() => setConfirmArchiveOpen(true)}
+                disabled={!bulkReady || bulkDownloadBusy}
+              >
+                <Download aria-hidden="true" className="size-4" />
+                Download All Reports
+              </Button>
+            </div>
+          </div>
+
+          {planError ? (
+            <p className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+              {planError}
+            </p>
+          ) : null}
+
+          {plan && plan.excluded.length > 0 ? (
+            <div className="mt-3 rounded-xl border border-gradely-gold/30 bg-gradely-gold/10 p-3">
+              <button
+                type="button"
+                onClick={() => setExclusionsOpen((current) => !current)}
+                aria-expanded={exclusionsOpen}
+                className="flex w-full items-center justify-between gap-2 text-left"
+              >
+                <span className="flex items-center gap-2 text-sm font-semibold text-[#7a5400]">
+                  <AlertTriangle aria-hidden="true" className="size-4" />
+                  {plan.excluded.length} report
+                  {plan.excluded.length === 1 ? '' : 's'} will be excluded
+                </span>
+                <ChevronDown
+                  aria-hidden="true"
+                  className={`size-4 shrink-0 text-[#7a5400] transition-transform ${
+                    exclusionsOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+              {exclusionsOpen ? (
+                <ul className="mt-2 space-y-1 text-xs text-[#7a5400]">
+                  {plan.excluded.map((item) => (
+                    <li key={item.reportCardId}>
+                      <span className="font-semibold">{item.pupilName}</span>{' '}
+                      ({item.admissionNumber}, {item.className}): {item.reason}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          ) : null}
+
+          {bulkNotice ? (
+            <p
+              role="status"
+              className="mt-3 rounded-xl border border-gradely-green/30 bg-gradely-green/10 px-3 py-2 text-sm font-medium text-[#137026]"
+            >
+              {bulkNotice}
+            </p>
+          ) : null}
+        </div>
+
         {loading || termsLoading ? (
           <div className="p-5">
             <LoadingPanel label="Loading generated reports…" />
@@ -707,6 +977,28 @@ export default function ReportsPage() {
           </div>
         )}
       </Panel>
+
+      <ConfirmDialog
+        open={confirmArchiveOpen}
+        title="Download all reports as a ZIP?"
+        description={
+          plan
+            ? `${plan.included.length} report PDF${
+                plan.included.length === 1 ? '' : 's'
+              } for ${collectionScopeLabel} will be packaged into one ZIP. Each file is named with the pupil name and admission number.${
+                plan.excluded.length > 0
+                  ? ` ${plan.excluded.length} report${
+                      plan.excluded.length === 1 ? '' : 's'
+                    } will be excluded because no released version is available.`
+                  : ''
+              }`
+            : 'No released reports are available for the selected scope.'
+        }
+        confirmLabel="Download ZIP"
+        busy={bulkDownloadBusy}
+        onConfirm={() => void downloadAllReports()}
+        onCancel={() => setConfirmArchiveOpen(false)}
+      />
     </div>
   )
 }

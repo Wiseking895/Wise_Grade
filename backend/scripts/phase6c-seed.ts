@@ -15,6 +15,7 @@
  * phase6c fixtures.
  */
 import { PrismaPg } from '@prisma/adapter-pg'
+import { STANDARD_ASSESSMENT_COMPONENTS } from '../src/assessment/defaults.js'
 import { hashPassword } from '../src/auth/password.js'
 import { loadProjectEnvFile } from '../src/config/env-file.js'
 import { PrismaClient } from '../src/generated/prisma/client.js'
@@ -322,31 +323,23 @@ async function main(): Promise<void> {
         gradingSchemeId: schemeA.id,
         name: 'Phase 6C Term Policy',
         description:
-          'SBA 40% and examination 60%, synthetic policy for browser QA.',
+          'NaCCA standard five components: Individual Test, Group Work, Class Test and Project /15 each, Examination /100. Synthetic policy for browser QA.',
         scopeKey: 'term',
         version: 1,
         isActive: true,
+        // The four SBA components are summed into one Class Score /60 and
+        // scaled to 30%; the examination /100 is scaled to 70%.
+        calculationMode: 'GROUPED_SBA',
         components: {
-          create: [
-            {
-              schoolId: schoolA.id,
-              key: 'sba',
-              name: 'Class Score',
-              category: 'SBA',
-              maximumScore: 40,
-              weightPercent: 40,
-              sortOrder: 1,
-            },
-            {
-              schoolId: schoolA.id,
-              key: 'exam',
-              name: 'End of Term Exam',
-              category: 'EXAM',
-              maximumScore: 60,
-              weightPercent: 60,
-              sortOrder: 2,
-            },
-          ],
+          create: STANDARD_ASSESSMENT_COMPONENTS.map((component) => ({
+            schoolId: schoolA.id,
+            key: component.key,
+            name: component.name,
+            category: component.category,
+            maximumScore: component.maximumScore,
+            weightPercent: component.weightPercent,
+            sortOrder: component.sortOrder ?? 0,
+          })),
         },
       },
     })

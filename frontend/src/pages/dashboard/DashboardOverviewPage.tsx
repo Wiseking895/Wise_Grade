@@ -1,7 +1,9 @@
 import {
   BookOpen,
   CalendarDays,
+  ClipboardList,
   GraduationCap,
+  RefreshCw,
   School,
   UserRound,
   Users,
@@ -15,12 +17,15 @@ import ClassSubjectsManager from '../../components/ClassSubjectsManager'
 import {
   Badge,
   Button,
+  EmptyState,
   ErrorNotice,
   LoadingPanel,
   PageHeader,
   Panel,
   SelectField,
 } from '../../components/ui'
+import { getAssessmentCompletion } from '../../assessment/api'
+import type { AssessmentCompletionOverview } from '../../assessment/types'
 import { formatDate, statusLabel } from '../../lib/format'
 import { useSchool } from '../../schools/use-school'
 import {
@@ -34,6 +39,7 @@ import {
   listTeachers,
   getSchoolProfile,
 } from '../../schools/api'
+import { useAcademicTerms } from '../../reports/use-academic-terms'
 import type {
   AcademicYear,
   ClassDashboardClass,
@@ -103,6 +109,83 @@ function StatCard({
   )
 }
 
+function CompletionBar({
+  percentage,
+  sbaShare,
+  examShare,
+  className = '',
+}: {
+  percentage: number
+  /** Share of the full denominator already completed in each category. */
+  sbaShare: number
+  examShare: number
+  className?: string
+}) {
+  const safe = Math.min(100, Math.max(0, percentage))
+  const sbaWidth = Math.min(safe, Math.max(0, sbaShare))
+  const examWidth = Math.min(safe - sbaWidth, Math.max(0, examShare))
+
+  return (
+    <div
+      role="progressbar"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(safe)}
+      className={`flex h-2.5 w-full overflow-hidden rounded-full bg-slate-200 ${className}`}
+    >
+      <span
+        className="h-full bg-gradely-navy transition-[width] duration-500"
+        style={{ width: `${sbaWidth}%` }}
+      />
+      <span
+        className="h-full bg-gradely-blue transition-[width] duration-500"
+        style={{ width: `${examWidth}%` }}
+      />
+    </div>
+  )
+}
+
+function CompletionStat({
+  label,
+  value,
+  tone = 'neutral',
+}: {
+  label: string
+  value: string | number
+  tone?: 'neutral' | 'warning' | 'success'
+}) {
+  const valueTone =
+    tone === 'warning'
+      ? 'text-[#7a5400]'
+      : tone === 'success'
+        ? 'text-[#137026]'
+        : 'text-gradely-navy'
+
+  return (
+    <div className="rounded-xl border border-slate-200 bg-white px-3 py-2.5">
+      <p className="text-[0.65rem] font-bold tracking-wide text-gradely-muted uppercase">
+        {label}
+      </p>
+      <p className={`mt-1 text-lg font-extrabold tabular-nums ${valueTone}`}>
+        {value}
+      </p>
+    </div>
+  )
+}
+
+function completionTone(
+  completed: number,
+  total: number,
+): 'success' | 'warning' | 'neutral' {
+  if (total <= 0) return 'neutral'
+  return completed >= total ? 'success' : 'warning'
+}
+
+function completionLabel(completed: number, total: number): string {
+  if (total <= 0) return 'No entries'
+  return completed >= total ? 'Complete' : 'Outstanding'
+}
+
 export default function DashboardOverviewPage() {
   const { role, isSubjectSession } = useSchool()
 
@@ -118,6 +201,52 @@ function GeneralDashboard() {
   const [data, setData] = useState<OverviewData | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  const {
+    options: termOptions,
+    selectedTermId,
+    setSelectedTermId,
+    loading: completionTermsLoading,
+  } = useAcademicTerms(schoolId)
+  const [completion, setCompletion] =
+    useState<AssessmentCompletionOverview | null>(null)
+  const [completionLoading, setCompletionLoading] = useState(false)
+  const [completionError, setCompletionError] = useState<string | null>(null)
+  const [completionRefreshKey, setCompletionRefreshKey] = useState(0)
+
+  useEffect(() => {
+    if (!schoolId || !isAdmin || !selectedTermId) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setCompletion(null)
+      return
+    }
+
+    let cancelled = false
+
+    void (async () => {
+      try {
+        setCompletionLoading(true)
+        setCompletionError(null)
+        const response = await getAssessmentCompletion(schoolId, {
+          academicTermId: selectedTermId,
+        })
+        if (!cancelled) setCompletion(response.overview)
+      } catch (cause) {
+        if (!cancelled) {
+          setCompletionError(
+            cause instanceof Error
+              ? cause.message
+              : 'Could not load assessment completion.',
+          )
+        }
+      } finally {
+        if (!cancelled) setCompletionLoading(false)
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [schoolId, isAdmin, selectedTermId, completionRefreshKey])
 
   const load = useCallback(async () => {
     if (!schoolId) return
@@ -209,6 +338,26 @@ function GeneralDashboard() {
         0,
       ) ?? 0)
 
+  const completionSbaCompleted =
+    completion?.classes.reduce(
+      (total, cls) =>
+        total +
+        cls.subjects.reduce((sum, subject) => sum + subject.sbaCompleted, 0),
+      0,
+    ) ?? 0
+  const completionExamCompleted =
+    completion?.classes.reduce(
+      (total, cls) =>
+        total +
+        cls.subjects.reduce((sum, subject) => sum + subject.examCompleted, 0),
+      0,
+    ) ?? 0
+  const completionTotal = completion?.totalComponents ?? 0
+  const completionSbaShare =
+    completionTotal > 0 ? (completionSbaCompleted / completionTotal) * 100 : 0
+  const completionExamShare =
+    completionTotal > 0 ? (completionExamCompleted / completionTotal) * 100 : 0
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -267,6 +416,351 @@ function GeneralDashboard() {
               />
             ) : null}
           </div>
+
+          {isAdmin ? (
+            <Panel className="overflow-hidden p-0">
+              <div className="flex flex-col gap-3 border-b border-slate-200 px-4 py-4 sm:px-5 lg:flex-row lg:items-center lg:justify-between">
+                <div>
+                  <h2 className="text-base font-bold text-gradely-text">
+                    Assessment Completion Overview
+                  </h2>
+                  <p className="mt-1 text-sm text-gradely-muted">
+                    One combined measure of saved SBA and examination scores
+                    across every eligible pupil and active class subject.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-end gap-2">
+                  {termOptions.length > 0 ? (
+                    <div className="min-w-48">
+                      <SelectField
+                        label="Academic term"
+                        value={selectedTermId}
+                        onChange={(event) =>
+                          setSelectedTermId(event.target.value)
+                        }
+                        disabled={completionTermsLoading}
+                      >
+                        {termOptions.map((option) => (
+                          <option key={option.termId} value={option.termId}>
+                            {option.label}
+                          </option>
+                        ))}
+                      </SelectField>
+                    </div>
+                  ) : null}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() =>
+                      setCompletionRefreshKey((current) => current + 1)
+                    }
+                    loading={completionLoading}
+                  >
+                    <RefreshCw aria-hidden="true" className="size-4" />
+                    Refresh
+                  </Button>
+                </div>
+              </div>
+
+              {completionError ? (
+                <div className="p-4 sm:p-5">
+                  <ErrorNotice
+                    message={completionError}
+                    onRetry={() =>
+                      setCompletionRefreshKey((current) => current + 1)
+                    }
+                  />
+                </div>
+              ) : null}
+
+              {completionLoading && !completion ? (
+                <div className="space-y-3 p-4 sm:p-5">
+                  <div className="h-28 animate-pulse rounded-xl bg-slate-100" />
+                  <div className="h-10 animate-pulse rounded-lg bg-slate-100" />
+                  <div className="h-10 animate-pulse rounded-lg bg-slate-100" />
+                  <div className="h-10 animate-pulse rounded-lg bg-slate-100" />
+                </div>
+              ) : null}
+
+              {!completionLoading && !completionError && !completion ? (
+                <div className="p-4 sm:p-5">
+                  <EmptyState
+                    icon={ClipboardList}
+                    title="No assessment completion data yet"
+                    description="Select an academic term. Completion appears once classes, subjects, pupils and an assessment policy exist."
+                  />
+                </div>
+              ) : null}
+
+              {completion && !completionError ? (
+                <>
+                  <Link
+                    to={`/dashboard/assessments/review?termId=${completion.academicTermId}`}
+                    className="block border-b border-slate-200 transition-colors hover:bg-gradely-light/60"
+                  >
+                    <div className="grid gap-5 p-4 sm:p-5 lg:grid-cols-[minmax(0,1fr)_20rem] lg:items-center">
+                      <div>
+                        <div className="flex flex-wrap items-end justify-between gap-3">
+                          <div>
+                            <p className="text-xs font-bold tracking-wide text-gradely-muted uppercase">
+                              School-wide completion
+                            </p>
+                            <p className="mt-1 text-4xl font-extrabold tracking-tight text-gradely-navy tabular-nums">
+                              {completion.percentage.toFixed(1)}%
+                            </p>
+                          </div>
+                          <Badge
+                            tone={completionTone(
+                              completion.completedComponents,
+                              completion.totalComponents,
+                            )}
+                          >
+                            {completionLabel(
+                              completion.completedComponents,
+                              completion.totalComponents,
+                            )}
+                          </Badge>
+                        </div>
+
+                        <CompletionBar
+                          percentage={completion.percentage}
+                          sbaShare={completionSbaShare}
+                          examShare={completionExamShare}
+                          className="mt-4 h-3"
+                        />
+
+                        <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-gradely-muted">
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="size-2 rounded-full bg-gradely-navy" />
+                            SBA {completionSbaCompleted.toLocaleString()}
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="size-2 rounded-full bg-gradely-blue" />
+                            Examination{' '}
+                            {completionExamCompleted.toLocaleString()}
+                          </span>
+                          <span>
+                            {completion.completedComponents.toLocaleString()} of{' '}
+                            {completion.totalComponents.toLocaleString()}{' '}
+                            required entries
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <CompletionStat
+                          label="Completed"
+                          value={completion.completedComponents.toLocaleString()}
+                          tone="success"
+                        />
+                        <CompletionStat
+                          label="Required"
+                          value={completion.totalComponents.toLocaleString()}
+                        />
+                        <CompletionStat
+                          label="Classes outstanding"
+                          value={completion.classesOutstanding}
+                          tone={
+                            completion.classesOutstanding > 0
+                              ? 'warning'
+                              : 'success'
+                          }
+                        />
+                        <CompletionStat
+                          label="Subjects outstanding"
+                          value={completion.subjectsOutstanding}
+                          tone={
+                            completion.subjectsOutstanding > 0
+                              ? 'warning'
+                              : 'success'
+                          }
+                        />
+                      </div>
+                    </div>
+                  </Link>
+
+                  {completion.classes.length === 0 ? (
+                    <div className="p-4 sm:p-5">
+                      <EmptyState
+                        icon={School}
+                        title="No active classes"
+                        description="Create a class and enrol pupils to begin tracking assessment completion."
+                      />
+                    </div>
+                  ) : (
+                    <>
+                      <div className="hidden lg:block">
+                        <div className="grid grid-cols-[1.25fr_2fr_0.7fr_0.8fr_0.9fr_0.75fr_0.8fr] gap-3 border-b border-slate-200 bg-gradely-light px-4 py-2.5 text-[0.65rem] font-bold tracking-wide text-gradely-muted uppercase sm:px-5">
+                          <span>Class</span>
+                          <span>Combined progress</span>
+                          <span className="text-right">%</span>
+                          <span className="text-right">Done</span>
+                          <span className="text-right">Total</span>
+                          <span className="text-right">Out.</span>
+                          <span className="text-right">Status</span>
+                        </div>
+                        {completion.classes.map((cls) => {
+                          const total = cls.totalComponents
+                          const sbaCompleted = cls.subjects.reduce(
+                            (sum, subject) => sum + subject.sbaCompleted,
+                            0,
+                          )
+                          const examCompleted = cls.subjects.reduce(
+                            (sum, subject) => sum + subject.examCompleted,
+                            0,
+                          )
+                          return (
+                            <Link
+                              key={cls.classId}
+                              to={`/dashboard/assessments/review?termId=${completion.academicTermId}&classId=${cls.classId}`}
+                              className="grid grid-cols-[1.25fr_2fr_0.7fr_0.8fr_0.9fr_0.75fr_0.8fr] items-center gap-3 border-b border-slate-100 px-4 py-3 text-sm transition-colors last:border-0 hover:bg-gradely-light/60 sm:px-5"
+                            >
+                              <span className="min-w-0">
+                                <span className="block truncate font-semibold text-gradely-text">
+                                  {cls.className}
+                                </span>
+                                <span className="block text-xs text-gradely-muted">
+                                  {cls.pupilCount} pupils ·{' '}
+                                  {cls.subjectCount} subjects
+                                </span>
+                              </span>
+                              <CompletionBar
+                                percentage={cls.percentage}
+                                sbaShare={
+                                  total > 0
+                                    ? (sbaCompleted / total) * 100
+                                    : 0
+                                }
+                                examShare={
+                                  total > 0
+                                    ? (examCompleted / total) * 100
+                                    : 0
+                                }
+                              />
+                              <span className="text-right font-bold tabular-nums text-gradely-navy">
+                                {cls.percentage.toFixed(1)}%
+                              </span>
+                              <span className="text-right tabular-nums text-gradely-text">
+                                {cls.completedComponents.toLocaleString()}
+                              </span>
+                              <span className="text-right tabular-nums text-gradely-muted">
+                                {total.toLocaleString()}
+                              </span>
+                              <span
+                                className={`text-right font-semibold tabular-nums ${
+                                  cls.outstandingComponents > 0
+                                    ? 'text-[#7a5400]'
+                                    : 'text-gradely-muted'
+                                }`}
+                              >
+                                {cls.outstandingComponents.toLocaleString()}
+                              </span>
+                              <span className="flex justify-end">
+                                <Badge
+                                  tone={completionTone(
+                                    cls.completedComponents,
+                                    total,
+                                  )}
+                                >
+                                  {completionLabel(
+                                    cls.completedComponents,
+                                    total,
+                                  )}
+                                </Badge>
+                              </span>
+                            </Link>
+                          )
+                        })}
+                      </div>
+
+                      <div className="divide-y divide-slate-100 lg:hidden">
+                        {completion.classes.map((cls) => {
+                          const total = cls.totalComponents
+                          const sbaCompleted = cls.subjects.reduce(
+                            (sum, subject) => sum + subject.sbaCompleted,
+                            0,
+                          )
+                          const examCompleted = cls.subjects.reduce(
+                            (sum, subject) => sum + subject.examCompleted,
+                            0,
+                          )
+                          return (
+                            <Link
+                              key={cls.classId}
+                              to={`/dashboard/assessments/review?termId=${completion.academicTermId}&classId=${cls.classId}`}
+                              className="block p-4 transition-colors hover:bg-gradely-light/60"
+                            >
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="min-w-0">
+                                  <p className="truncate font-semibold text-gradely-text">
+                                    {cls.className}
+                                  </p>
+                                  <p className="text-xs text-gradely-muted">
+                                    {cls.pupilCount} pupils ·{' '}
+                                    {cls.subjectCount} subjects
+                                  </p>
+                                </div>
+                                <Badge
+                                  tone={completionTone(
+                                    cls.completedComponents,
+                                    total,
+                                  )}
+                                >
+                                  {completionLabel(
+                                    cls.completedComponents,
+                                    total,
+                                  )}
+                                </Badge>
+                              </div>
+                              <div className="mt-3 flex items-center gap-3">
+                                <CompletionBar
+                                  percentage={cls.percentage}
+                                  sbaShare={
+                                    total > 0
+                                      ? (sbaCompleted / total) * 100
+                                      : 0
+                                  }
+                                  examShare={
+                                    total > 0
+                                      ? (examCompleted / total) * 100
+                                      : 0
+                                  }
+                                  className="flex-1"
+                                />
+                                <span className="text-sm font-bold tabular-nums text-gradely-navy">
+                                  {cls.percentage.toFixed(1)}%
+                                </span>
+                              </div>
+                              <div className="mt-2 grid grid-cols-3 gap-2 text-xs text-gradely-muted">
+                                <span>
+                                  Done{' '}
+                                  <strong className="text-gradely-text">
+                                    {cls.completedComponents.toLocaleString()}
+                                  </strong>
+                                </span>
+                                <span>
+                                  Total{' '}
+                                  <strong className="text-gradely-text">
+                                    {total.toLocaleString()}
+                                  </strong>
+                                </span>
+                                <span>
+                                  Out.{' '}
+                                  <strong className="text-[#7a5400]">
+                                    {cls.outstandingComponents.toLocaleString()}
+                                  </strong>
+                                </span>
+                              </div>
+                            </Link>
+                          )
+                        })}
+                      </div>
+                    </>
+                  )}
+                </>
+              ) : null}
+            </Panel>
+          ) : null}
 
           <div className="grid gap-6">
             <Panel>

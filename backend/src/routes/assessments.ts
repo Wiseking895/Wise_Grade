@@ -25,7 +25,9 @@ import type {
 } from '../assessment/repository.js'
 import {
   assessmentSettingsSchema,
+  bulkAcceptSchema,
   classTeacherPermissionSchema,
+  completionQuerySchema,
   reviewSubmissionSchema,
   saveDraftSchema,
   scoreEntryQuerySchema,
@@ -444,6 +446,67 @@ export function createAssessmentsRouter(
       next(error)
     }
   })
+
+  // School-wide completion aggregation. The denominator is built from
+  // persisted AssessmentScore rows for every active pupil, active class subject
+  // and required policy component, so SBA and examination work contribute to
+  // one combined percentage.
+  router.get(
+    '/:schoolId/assessments/completion',
+    admin,
+    async (req, res, next) => {
+      try {
+        const access = requireAccess(req)
+        const query = parseQuery(completionQuerySchema, req.query)
+        const overview = await assessmentRepository.getCompletionOverview(
+          access.schoolId,
+          query,
+        )
+        res.status(200).json({ data: { overview } })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  // Registered before the `:submissionId` route so "accept-complete" is never
+  // interpreted as a submission identifier.
+  router.get(
+    '/:schoolId/assessments/submissions/accept-complete/preview',
+    admin,
+    async (req, res, next) => {
+      try {
+        const access = requireAccess(req)
+        const query = parseQuery(completionQuerySchema, req.query)
+        const preview = await assessmentRepository.previewBulkAccept(
+          access.schoolId,
+          query,
+        )
+        res.status(200).json({ data: { preview } })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  router.post(
+    '/:schoolId/assessments/submissions/accept-complete',
+    admin,
+    async (req, res, next) => {
+      try {
+        const access = requireAccess(req)
+        const input = parseBody(bulkAcceptSchema, req.body)
+        const result = await assessmentRepository.bulkAcceptComplete(
+          access.schoolId,
+          input,
+          auditFromRequest(req),
+        )
+        res.status(200).json({ data: { result } })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
 
   router.get(
     '/:schoolId/assessments/submissions/:submissionId',
