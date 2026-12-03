@@ -531,6 +531,11 @@ export interface RegisterTeacherResult {
 export interface UpdateTeacherInput {
   firstName?: string
   lastName?: string
+  /**
+   * Changes the globally shared sign-in identity in place. The account id,
+   * password, memberships and academic records are preserved.
+   */
+  email?: string
   phone?: string | null
   /** Reassign a class teacher to an existing class in the same school. */
   classId?: string

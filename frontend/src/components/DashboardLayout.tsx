@@ -40,9 +40,12 @@ interface NavItem {
 const ADMIN_ROLES: SchoolRole[] = ['SCHOOL_ADMIN']
 const TEACHER_ROLES: SchoolRole[] = ['CLASS_TEACHER', 'SUBJECT_TEACHER']
 const CLASS_TEACHER_ROLES: SchoolRole[] = ['CLASS_TEACHER']
+// Subject teachers reach the same pupil directory read-only so they can open a
+// pupil's individual Assessment section for their assigned subjects.
 const PUPIL_MANAGEMENT_ROLES: SchoolRole[] = [
   'SCHOOL_ADMIN',
   'CLASS_TEACHER',
+  'SUBJECT_TEACHER',
 ]
 const ALL_SCHOOL_ROLES: SchoolRole[] = [
   'SCHOOL_ADMIN',
@@ -157,6 +160,7 @@ const NAV_ITEMS: NavItem[] = [  {
  */
 const SUBJECT_SESSION_PATHS = [
   '/dashboard',
+  '/dashboard/pupils',
   '/dashboard/assessments/scores',
   '/dashboard/assessments/submissions',
 ]

@@ -4,6 +4,7 @@ import { createApp } from '../src/app.js'
 import {
   registrationBody,
   TEST_ORIGIN,
+  TEST_PASSWORD,
 } from './helpers/auth-fixtures.js'
 import { CaptureEmailService } from './helpers/capture-email-service.js'
 import { FakeAuthRepository } from './helpers/fake-auth-repository.js'
@@ -218,31 +219,99 @@ describe('administrator teacher management', () => {
     expect(ctx.email.all('email-change-verification')).toHaveLength(0)
   })
 
-  it('rejects a direct request that tries to change a teacher email', async () => {
+  it('changes a teacher email in place and starts verification without a new account', async () => {
     const teacher = await registerClassTeacher()
+    const newEmail = 'ama.renamed@greenvalley.test'
+    await ctx.auth.setPasswordForTesting(teacher.teacher.email, TEST_PASSWORD)
     ctx.email.messages.length = 0
 
     const response = await patchTeacher(teacher.teacher.membershipId, {
-      email: 'attacker@greenvalley.test',
+      email: `  ${newEmail.toUpperCase()}  `,
     })
 
-    expect(response.status).toBe(400)
-    expect(response.body.error.code).toBe('email_change_forbidden')
-    expect(response.body.error.details).toEqual([
-      expect.objectContaining({ field: 'email' }),
-    ])
-
-    // Neither the account nor any verification state changed.
-    expect(ctx.auth.getUserSnapshot(teacher.teacher.email)?.email).toBe(
-      teacher.teacher.email,
+    expect(response.status).toBe(200)
+    expect(response.body.data.emailChanged).toBe(true)
+    expect(response.body.data.emailVerificationEmail).toBe('sent')
+    expect(response.body.data.teacher).toMatchObject({
+      membershipId: teacher.teacher.membershipId,
+      userId: teacher.teacher.userId,
+      email: newEmail,
+      role: 'CLASS_TEACHER',
+      firstName: 'Ama',
+    })
+    expect(JSON.stringify(response.body)).not.toMatch(
+      /password|temporaryPassword|token/i,
     )
+
+    // The same account was updated, not replaced. The new address is unverified
+    // and the old address no longer identifies it.
+    const account = ctx.auth.getUserSnapshot(newEmail)
+    expect(account?.id).toBe(teacher.teacher.userId)
+    expect(account?.emailVerificationRequired).toBe(true)
+    expect(account?.emailVerifiedAt).toBeNull()
+    expect(ctx.auth.getUserSnapshot(teacher.teacher.email)).toBeUndefined()
+
+    // Membership, role, school and the active class assignment are preserved.
+    const membership = ctx.auth.getMembershipById(teacher.teacher.membershipId)
+    expect(membership?.userId).toBe(teacher.teacher.userId)
+    expect(membership?.role).toBe('CLASS_TEACHER')
+    expect(membership?.schoolId).toBe(ctx.schoolId)
+    expect(membership?.status).toBe('ACTIVE')
+    const assignments = await ctx.schools.listTeacherAssignments(ctx.schoolId)
     expect(
-      ctx.auth.getUserSnapshot('attacker@greenvalley.test'),
-    ).toBeUndefined()
-    expect(ctx.email.all('email-change-verification')).toHaveLength(0)
+      assignments.classTeachers.some(
+        (assignment) =>
+          assignment.membershipId === teacher.teacher.membershipId &&
+          assignment.endedAt === null,
+      ),
+    ).toBe(true)
+
+    // The verification message goes to the new address, and the change is
+    // audited against the account that was edited.
+    const message = ctx.email.last('email-change-verification')
+    expect(message?.to).toBe(newEmail)
+    expect(message?.data).toMatchObject({
+      previousEmail: teacher.teacher.email,
+    })
+    expect(
+      ctx.schools.audits.some(
+        (audit) =>
+          audit.action === 'TEACHER_EMAIL_CHANGED' &&
+          audit.entityId === teacher.teacher.userId,
+      ),
+    ).toBe(true)
+
+    // The new address signs in. The old address no longer resolves to the
+    // account, so it cannot be used for a password reset either.
+    const loginNew = await request(ctx.app)
+      .post('/api/auth/login')
+      .set('Origin', TEST_ORIGIN)
+      .send({ email: newEmail, password: TEST_PASSWORD })
+    expect(loginNew.status).toBe(200)
+
+    const loginOld = await request(ctx.app)
+      .post('/api/auth/login')
+      .set('Origin', TEST_ORIGIN)
+      .send({ email: teacher.teacher.email, password: TEST_PASSWORD })
+    expect(loginOld.status).toBe(401)
+
+    const resetNew = await request(ctx.app)
+      .post('/api/auth/password-reset/request')
+      .set('Origin', TEST_ORIGIN)
+      .send({ email: newEmail })
+    expect(resetNew.status).toBe(202)
+    expect(ctx.email.last('password-reset')?.to).toBe(newEmail)
+
+    ctx.email.messages.length = 0
+    const resetOld = await request(ctx.app)
+      .post('/api/auth/password-reset/request')
+      .set('Origin', TEST_ORIGIN)
+      .send({ email: teacher.teacher.email })
+    expect(resetOld.status).toBe(202)
+    expect(ctx.email.all('password-reset')).toHaveLength(0)
   })
 
-  it('cannot bypass the restriction by mixing a permitted field with an email', async () => {
+  it('updates a permitted field together with a new email in one request', async () => {
     const teacher = await registerClassTeacher()
 
     const response = await patchTeacher(teacher.teacher.membershipId, {
@@ -250,14 +319,71 @@ describe('administrator teacher management', () => {
       email: 'mixed@greenvalley.test',
     })
 
-    expect(response.status).toBe(400)
-    expect(response.body.error.code).toBe('email_change_forbidden')
+    expect(response.status).toBe(200)
+    expect(response.body.data.teacher).toMatchObject({
+      firstName: 'Changed',
+      email: 'mixed@greenvalley.test',
+    })
     expect(
-      ctx.auth.getUserSnapshot(teacher.teacher.email)?.firstName,
-    ).toBe('Ama')
-    expect(
-      ctx.auth.getUserSnapshot('mixed@greenvalley.test'),
-    ).toBeUndefined()
+      ctx.auth.getUserSnapshot('mixed@greenvalley.test')?.firstName,
+    ).toBe('Changed')
+    expect(ctx.auth.getUserSnapshot(teacher.teacher.email)).toBeUndefined()
+  })
+
+  it('rejects an email that another account already owns without changing anything', async () => {
+    const first = await registerClassTeacher({ email: uniqueEmail('owner') })
+    const second = await registerClassTeacher({
+      email: uniqueEmail('taken'),
+      className: 'Basic 2',
+    })
+    ctx.email.messages.length = 0
+
+    const response = await patchTeacher(first.teacher.membershipId, {
+      email: second.teacher.email,
+    })
+
+    expect(response.status).toBe(409)
+    expect(response.body.error.code).toBe('email_in_use')
+    expect(ctx.auth.getUserSnapshot(first.teacher.email)?.email).toBe(
+      first.teacher.email,
+    )
+    expect(ctx.auth.getUserSnapshot(second.teacher.email)?.id).toBe(
+      second.teacher.userId,
+    )
+    expect(ctx.email.all('email-change-verification')).toHaveLength(0)
+  })
+
+  it('rejects an invalid email and denies the change to non-administrators', async () => {
+    const teacher = await registerClassTeacher()
+    await ctx.auth.setPasswordForTesting(teacher.teacher.email, TEST_PASSWORD)
+    ctx.email.messages.length = 0
+
+    const invalid = await patchTeacher(teacher.teacher.membershipId, {
+      email: 'not-an-email',
+    })
+    expect(invalid.status).toBe(400)
+    expect(ctx.auth.getUserSnapshot(teacher.teacher.email)?.email).toBe(
+      teacher.teacher.email,
+    )
+
+    const teacherAgent = request.agent(ctx.app)
+    const login = await teacherAgent
+      .post('/api/auth/login')
+      .set('Origin', TEST_ORIGIN)
+      .send({ email: teacher.teacher.email, password: TEST_PASSWORD })
+    expect(login.status).toBe(200)
+
+    const denied = await teacherAgent
+      .patch(
+        `/api/schools/${ctx.schoolId}/teachers/${teacher.teacher.membershipId}`,
+      )
+      .set('Origin', TEST_ORIGIN)
+      .send({ email: 'teacher-cannot@greenvalley.test' })
+    expect(denied.status).toBe(403)
+    expect(ctx.auth.getUserSnapshot(teacher.teacher.email)?.email).toBe(
+      teacher.teacher.email,
+    )
+    expect(ctx.email.all('email-change-verification')).toHaveLength(0)
   })
 
   it('rejects a cross-school membership id for both edit and removal', async () => {

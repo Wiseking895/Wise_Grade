@@ -741,11 +741,92 @@ describe('Phase 3 school management', () => {
         })
       expect(crossSchool.status).toBe(403)
     })
-  })
 
-  // -----------------------------------------------------------------------
-  // Class dashboard
-  // -----------------------------------------------------------------------
+    it('paginates the pupil list with stable ordering and preserves search and filters', async () => {
+      const teacher = await registerClassTeacher('Basic 1')
+      const plan = buildAcademicYearPlan(
+        academicStartYearFor(todayInCalendar()),
+      )
+      const year = await schools.createAcademicYear(
+        ctx.schoolId,
+        {
+          name: plan.name,
+          startsOn: plan.startsOn,
+          endsOn: plan.endsOn,
+          isCurrent: true,
+        },
+        { actorUserId: ctx.adminUserId },
+      )
+      const classId = teacher.classId
+
+      const createPupil = (firstName: string, lastName: string, admissionNumber: string) =>
+        ctx.admin
+          .post(`/api/schools/${ctx.schoolId}/pupils`)
+          .set('Origin', TEST_ORIGIN)
+          .send({
+            firstName,
+            lastName,
+            admissionNumber,
+            classId,
+            academicYearId: year.id,
+            startedOn: plan.startsOn,
+          })
+
+      // Two pupils share a last name so the id tie-breaker is what keeps a
+      // deterministic order across pages.
+      const zara = await createPupil('Zara', 'Boateng', 'GVA-P1')
+      const ama = await createPupil('Ama', 'Mensah', 'GVA-P2')
+      const kojo = await createPupil('Kojo', 'Mensah', 'GVA-P3')
+      expect([zara.status, ama.status, kojo.status]).toEqual([201, 201, 201])
+
+      const page1 = await ctx.admin.get(
+        `/api/schools/${ctx.schoolId}/pupils?page=1&pageSize=2`,
+      )
+      expect(page1.status).toBe(200)
+      expect(page1.body.data.total).toBe(3)
+      expect(page1.body.data.pupils.map((pupil: { admissionNumber: string }) => pupil.admissionNumber)).toEqual([
+        'GVA-P1',
+        'GVA-P2',
+      ])
+
+      const page2 = await ctx.admin.get(
+        `/api/schools/${ctx.schoolId}/pupils?page=2&pageSize=2`,
+      )
+      expect(page2.body.data.pupils.map((pupil: { admissionNumber: string }) => pupil.admissionNumber)).toEqual([
+        'GVA-P3',
+      ])
+
+      // Going back to page one returns the same first page, never a duplicate
+      // or skipped row.
+      const backToPage1 = await ctx.admin.get(
+        `/api/schools/${ctx.schoolId}/pupils?page=1&pageSize=2`,
+      )
+      expect(backToPage1.body.data.pupils.map((pupil: { admissionNumber: string }) => pupil.admissionNumber)).toEqual([
+        'GVA-P1',
+        'GVA-P2',
+      ])
+
+      // Search narrows the total without losing the ordering.
+      const searched = await ctx.admin.get(
+        `/api/schools/${ctx.schoolId}/pupils?q=men&page=1&pageSize=2`,
+      )
+      expect(searched.body.data.total).toBe(2)
+      expect(searched.body.data.pupils.map((pupil: { admissionNumber: string }) => pupil.admissionNumber)).toEqual([
+        'GVA-P2',
+        'GVA-P3',
+      ])
+
+      // A class filter keeps the same stable order.
+      const byClass = await ctx.admin.get(
+        `/api/schools/${ctx.schoolId}/pupils?classId=${classId}&page=1&pageSize=2`,
+      )
+      expect(byClass.body.data.total).toBe(3)
+      expect(byClass.body.data.pupils.map((pupil: { admissionNumber: string }) => pupil.admissionNumber)).toEqual([
+        'GVA-P1',
+        'GVA-P2',
+      ])
+    })
+  })
 
   describe('class dashboard', () => {
     async function registerClassTeacher(

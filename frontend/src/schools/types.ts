@@ -557,6 +557,8 @@ export interface ClassRegistrationResult {
 export interface UpdateTeacherInput {
   firstName?: string
   lastName?: string
+  /** Changes the existing account's sign-in email in place. */
+  email?: string
   phone?: string | null
   /** Reassign a class teacher to another existing class in this school. */
   classId?: string
@@ -564,6 +566,10 @@ export interface UpdateTeacherInput {
 
 export interface UpdateTeacherResult {
   teacher: Teacher
+  /** True only when the sign-in email actually changed. */
+  emailChanged?: boolean
+  /** Honest dispatch outcome for the email-change verification message. */
+  emailVerificationEmail?: 'sent' | 'queued' | 'not_sent' | null
 }
 
 export interface RemoveTeacherResult {

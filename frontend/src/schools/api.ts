@@ -412,8 +412,8 @@ export function registerTeacher(
 
 /**
  * Edits a teacher's permitted profile fields without ever setting or returning
- * a password. The globally shared email address is intentionally not editable
- * from the school workspace; only a platform administrator can change it.
+ * a password. A changed email updates the existing account in place and starts
+ * the established email-change verification flow.
  */
 export function updateTeacher(
   schoolId: string,

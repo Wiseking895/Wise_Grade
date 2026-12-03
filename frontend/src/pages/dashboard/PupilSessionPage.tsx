@@ -264,7 +264,12 @@ export default function PupilSessionPage() {
   const [statusBusy, setStatusBusy] = useState(false)
   const [assessmentOpen, setAssessmentOpen] = useState(false)
 
+  // Pupil-record management stays with the assigned class teacher and school
+  // administrator. A subject teacher may open the profile and enter SBA for
+  // their own subjects, but never manages the pupil record itself.
   const canManage = role === 'CLASS_TEACHER' || role === 'SCHOOL_ADMIN'
+  const isSubjectTeacher = role === 'SUBJECT_TEACHER'
+  const canEnterAssessment = canManage || isSubjectTeacher
 
   const load = useCallback(async () => {
     if (!schoolId || !pupilId) return
@@ -592,7 +597,9 @@ export default function PupilSessionPage() {
         </div>
       </section>
 
-      {/* Two-column action layout */}
+      {/* Two-column action layout. A subject teacher only sees the individual
+          Assessment entry point; every other profile section belongs to the
+          class teacher or school administrator. */}
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="space-y-3">
           <ActionButton
@@ -600,74 +607,88 @@ export default function PupilSessionPage() {
             label="Assessment"
             onClick={() => setAssessmentOpen(true)}
           />
-          <ActionButton
-            icon={Pencil}
-            label="Edit"
-            onClick={() =>
-              navigate(`/dashboard/pupils?edit=${pupil.id}`)
-            }
-          />
-          <ActionButton
-            icon={HeartHandshake}
-            label="Attitude"
-            onClick={() =>
-              navigate(
-                `/dashboard/attitude?pupilId=${pupil.id}${
-                  pupil.currentClassId ? `&classId=${pupil.currentClassId}` : ''
-                }`,
-              )
-            }
-          />
-          <ActionButton
-            icon={Sparkles}
-            label="Interest"
-            onClick={() =>
-              navigate(
-                `/dashboard/interest?pupilId=${pupil.id}${
-                  pupil.currentClassId ? `&classId=${pupil.currentClassId}` : ''
-                }`,
-              )
-            }
-          />
-          <ActionButton
-            icon={CalendarCheck}
-            label="Attendance"
-            onClick={() =>
-              navigate(
-                `/dashboard/attendance?pupilId=${pupil.id}${
-                  pupil.currentClassId ? `&classId=${pupil.currentClassId}` : ''
-                }`,
-              )
-            }
-          />
+          {!isSubjectTeacher ? (
+            <>
+              <ActionButton
+                icon={Pencil}
+                label="Edit"
+                onClick={() =>
+                  navigate(`/dashboard/pupils?edit=${pupil.id}`)
+                }
+              />
+              <ActionButton
+                icon={HeartHandshake}
+                label="Attitude"
+                onClick={() =>
+                  navigate(
+                    `/dashboard/attitude?pupilId=${pupil.id}${
+                      pupil.currentClassId
+                        ? `&classId=${pupil.currentClassId}`
+                        : ''
+                    }`,
+                  )
+                }
+              />
+              <ActionButton
+                icon={Sparkles}
+                label="Interest"
+                onClick={() =>
+                  navigate(
+                    `/dashboard/interest?pupilId=${pupil.id}${
+                      pupil.currentClassId
+                        ? `&classId=${pupil.currentClassId}`
+                        : ''
+                    }`,
+                  )
+                }
+              />
+              <ActionButton
+                icon={CalendarCheck}
+                label="Attendance"
+                onClick={() =>
+                  navigate(
+                    `/dashboard/attendance?pupilId=${pupil.id}${
+                      pupil.currentClassId
+                        ? `&classId=${pupil.currentClassId}`
+                        : ''
+                    }`,
+                  )
+                }
+              />
+            </>
+          ) : null}
         </div>
 
-        <div className="space-y-3">
-          <ActionButton
-            icon={BarChart3}
-            label="Performance"
-            active={section === 'performance'}
-            onClick={() => openSection('performance')}
-          />
-          <ActionButton
-            icon={Archive}
-            label="Withdraw"
-            tone="danger"
-            disabled={pupil.status === 'ARCHIVED'}
-            onClick={() => setWithdrawOpen(true)}
-          />
-          <ActionButton
-            icon={ShieldCheck}
-            label="Conduct"
-            onClick={() =>
-              navigate(
-                `/dashboard/conduct?pupilId=${pupil.id}${
-                  pupil.currentClassId ? `&classId=${pupil.currentClassId}` : ''
-                }`,
-              )
-            }
-          />
-        </div>
+        {!isSubjectTeacher ? (
+          <div className="space-y-3">
+            <ActionButton
+              icon={BarChart3}
+              label="Performance"
+              active={section === 'performance'}
+              onClick={() => openSection('performance')}
+            />
+            <ActionButton
+              icon={Archive}
+              label="Withdraw"
+              tone="danger"
+              disabled={pupil.status === 'ARCHIVED'}
+              onClick={() => setWithdrawOpen(true)}
+            />
+            <ActionButton
+              icon={ShieldCheck}
+              label="Conduct"
+              onClick={() =>
+                navigate(
+                  `/dashboard/conduct?pupilId=${pupil.id}${
+                    pupil.currentClassId
+                      ? `&classId=${pupil.currentClassId}`
+                      : ''
+                  }`,
+                )
+              }
+            />
+          </div>
+        ) : null}
       </div>
 
       {/* Status management */}
@@ -743,7 +764,7 @@ export default function PupilSessionPage() {
           open={assessmentOpen}
           schoolId={schoolId}
           pupil={pupil}
-          canEdit={canManage}
+          canEdit={canEnterAssessment}
           onClose={() => setAssessmentOpen(false)}
         />
       ) : null}

@@ -6,6 +6,11 @@ import { MemoryStorageAdapter } from '../src/storage/storage.js'
 import { TEST_ORIGIN, TEST_PASSWORD } from './helpers/auth-fixtures.js'
 import { FakeAuthRepository } from './helpers/fake-auth-repository.js'
 import { FakePlatformRepository } from './helpers/fake-platform-repository.js'
+import {
+  currentMemberships,
+  primaryMembership,
+  type MembershipWithSchool,
+} from '../src/platform/prisma-repository.js'
 
 function cookie(token: string): string {
   return `${SESSION_COOKIE_NAME}=${token}`
@@ -537,5 +542,132 @@ describe('Platform Super Admin account deletion and restoration', () => {
       expect(response.status).toBe(409)
       expect(response.body.error.code).toBe('self_suspension')
     })
+  })
+})
+
+/**
+ * Regression coverage for the account whose platform card showed an older,
+ * suspended school instead of the school the account actually uses.
+ */
+describe('Platform account current-school selection', () => {
+  function membership(
+    input: Partial<MembershipWithSchool> & { id: string },
+  ): MembershipWithSchool {
+    return {
+      id: input.id,
+      schoolId: input.schoolId ?? `school-${input.id}`,
+      role: input.role ?? 'CLASS_TEACHER',
+      status: input.status ?? 'ACTIVE',
+      joinedAt: input.joinedAt ?? new Date('2026-01-01T00:00:00.000Z'),
+      school: input.school ?? {
+        id: input.schoolId ?? `school-${input.id}`,
+        name: 'School',
+        isActive: true,
+      },
+    }
+  }
+
+  it('prefers an active membership over an older suspended one', () => {
+    const brightWorld = membership({
+      id: 'membership-old',
+      schoolId: 'school-bright',
+      role: 'SCHOOL_ADMIN',
+      status: 'SUSPENDED',
+      joinedAt: new Date('2025-01-01T00:00:00.000Z'),
+      school: {
+        id: 'school-bright',
+        name: 'Bright World',
+        isActive: true,
+      },
+    })
+    const primeRoyal = membership({
+      id: 'membership-new',
+      schoolId: 'school-prime',
+      role: 'CLASS_TEACHER',
+      status: 'ACTIVE',
+      joinedAt: new Date('2026-09-01T00:00:00.000Z'),
+      school: {
+        id: 'school-prime',
+        name: 'Prime Royal Preparatory School',
+        isActive: true,
+      },
+    })
+
+    expect(currentMemberships([brightWorld, primeRoyal])).toEqual([primeRoyal])
+    expect(primaryMembership([brightWorld, primeRoyal])?.school.name).toBe(
+      'Prime Royal Preparatory School',
+    )
+  })
+
+  it('ignores an active membership in a suspended school', () => {
+    const suspendedSchool = membership({
+      id: 'membership-suspended-school',
+      schoolId: 'school-closed',
+      joinedAt: new Date('2026-10-01T00:00:00.000Z'),
+      school: {
+        id: 'school-closed',
+        name: 'Closed Academy',
+        isActive: false,
+      },
+    })
+    const usable = membership({
+      id: 'membership-usable',
+      schoolId: 'school-open',
+      joinedAt: new Date('2026-02-01T00:00:00.000Z'),
+      school: { id: 'school-open', name: 'Open Academy', isActive: true },
+    })
+
+    expect(primaryMembership([suspendedSchool, usable])?.school.name).toBe(
+      'Open Academy',
+    )
+  })
+
+  it('uses the newest usable membership and breaks ties deterministically', () => {
+    const older = membership({
+      id: 'a-older',
+      schoolId: 'school-older',
+      role: 'SCHOOL_ADMIN',
+      joinedAt: new Date('2025-06-01T00:00:00.000Z'),
+    })
+    const newer = membership({
+      id: 'b-newer',
+      schoolId: 'school-newer',
+      role: 'CLASS_TEACHER',
+      joinedAt: new Date('2026-06-01T00:00:00.000Z'),
+    })
+
+    expect(primaryMembership([older, newer])?.schoolId).toBe('school-newer')
+
+    const sameTime = new Date('2026-06-01T00:00:00.000Z')
+    const first = membership({
+      id: 'a-first',
+      schoolId: 'school-a',
+      joinedAt: sameTime,
+    })
+    const second = membership({
+      id: 'b-second',
+      schoolId: 'school-b',
+      joinedAt: sameTime,
+    })
+
+    expect(primaryMembership([second, first])?.schoolId).toBe('school-a')
+  })
+
+  it('falls back to the latest historical membership when none is usable', () => {
+    const older = membership({
+      id: 'historical-older',
+      schoolId: 'school-older',
+      status: 'SUSPENDED',
+      joinedAt: new Date('2024-01-01T00:00:00.000Z'),
+    })
+    const newer = membership({
+      id: 'historical-newer',
+      schoolId: 'school-newer',
+      status: 'SUSPENDED',
+      joinedAt: new Date('2025-01-01T00:00:00.000Z'),
+    })
+
+    expect(currentMemberships([older, newer])).toEqual([older, newer])
+    expect(primaryMembership([older, newer])?.schoolId).toBe('school-newer')
   })
 })

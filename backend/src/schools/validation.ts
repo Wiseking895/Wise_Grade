@@ -487,6 +487,10 @@ export const updateTeacherSchema = z
   .object({
     firstName: personName.optional(),
     lastName: personName.optional(),
+    // The administrator edits the existing account's sign-in identity in place.
+    // The shared rule trims and lowercases before validating, exactly as login
+    // and registration do.
+    email: teacherEmail.optional(),
     phone: optionalGhanaMobile,
     classId: uuid.optional(),
   })
@@ -495,6 +499,7 @@ export const updateTeacherSchema = z
     (value) =>
       value.firstName !== undefined ||
       value.lastName !== undefined ||
+      value.email !== undefined ||
       value.phone !== undefined ||
       value.classId !== undefined,
     { message: 'Provide at least one field to update' },

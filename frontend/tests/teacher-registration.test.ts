@@ -124,14 +124,19 @@ describe('administrator teacher edit and removal', () => {
     assert.match(api, /confirmEmail: string/)
   })
 
-  it('does not expose an editable email field to the school administrator', async () => {
+  it('exposes an editable email field that starts verification in place', async () => {
     const page = await source('../src/pages/dashboard/TeachersPage.tsx')
 
-    // The edit modal shows the email read-only and never sends it.
-    assert.doesNotMatch(page, /editForm\.email/)
-    assert.match(page, /value=\{editing\?\.email \?\? ''\}/)
-    assert.match(page, /readOnly/)
-    assert.match(page, /platform administrator/i)
+    // The edit modal now edits the account's sign-in email in place and starts
+    // the established verification flow, without ever exposing a password.
+    assert.match(page, /editForm\.email/)
+    assert.match(page, /value=\{editForm\.email\}/)
+    assert.match(page, /input\.email = nextEmail/)
+    assert.match(page, /emailChanged/)
+    assert.match(page, /emailVerificationEmail/)
+    assert.match(page, /updates the existing[\s\S]{0,20}account in place/i)
+    assert.doesNotMatch(page, /type="password"/)
+    assert.match(page, /administrators cannot set or view passwords/)
   })
 
   it('exposes a controlled restore action for removed teachers', async () => {

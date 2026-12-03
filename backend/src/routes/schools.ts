@@ -57,7 +57,13 @@ import {
 import { sha256, type StorageAdapter } from '../storage/storage.js'
 import { NoopEmailService, type EmailService } from '../email/service.js'
 import { formatEmailDateTime } from '../email/templates.js'
-import { accessCodeUrl, loginUrl } from '../email/links.js'
+import {
+  accessCodeUrl,
+  loginUrl,
+  verificationUrl,
+} from '../email/links.js'
+import { generateOpaqueToken, hashToken } from '../auth/tokens.js'
+import { env } from '../config/env.js'
 
 function requireAccess(req: Request): MembershipRecord {
   if (!req.schoolAccess) {
@@ -259,6 +265,60 @@ export function createSchoolsRouter(
     }
   }
 
+  /**
+   * Starts the established email-change verification flow for a teacher whose
+   * sign-in address an administrator has just changed. The account, password,
+   * memberships and academic records are untouched; only the address must be
+   * confirmed before the teacher workspace unlocks again.
+   */
+  async function sendEmailChangeVerification(input: {
+    schoolId: string
+    teacher: TeacherRecord
+    previousEmail: string
+  }): Promise<'sent' | 'queued' | 'not_sent'> {
+    try {
+      const schoolName = await schoolDisplayName(input.schoolId)
+      const token = generateOpaqueToken()
+      const expiryHours = env.EMAIL_VERIFICATION_EXPIRY_HOURS
+      const expiresAt = new Date(Date.now() + expiryHours * 60 * 60 * 1000)
+
+      await authRepository.createEmailVerificationToken({
+        userId: input.teacher.userId,
+        tokenHash: hashToken(token),
+        expiresAt,
+      })
+
+      const result = await email.send({
+        template: 'email-change-verification',
+        to: input.teacher.email,
+        dedupeKey: `email-change:${input.teacher.membershipId}:${randomUUID()}`,
+        data: {
+          firstName: input.teacher.firstName,
+          schoolName,
+          previousEmail: input.previousEmail,
+          verificationUrl: verificationUrl(token),
+          expiresAt: formatEmailDateTime(expiresAt),
+          expiryHours,
+        },
+      })
+
+      if (result.status === 'sent') {
+        return 'sent'
+      }
+
+      if (result.status === 'queued') {
+        return 'queued'
+      }
+
+      return 'not_sent'
+    } catch {
+      // Never surface a token or SMTP detail to the administrator. The teacher
+      // can request another link from the verification screen after signing in.
+      console.error('[gradely-api] could not email teacher email-change verification')
+      return 'not_sent'
+    }
+  }
+
   async function sendSubjectAccessCode(input: {
     schoolId: string
     invitation: IssuedSubjectTeacherInvitation
@@ -331,9 +391,9 @@ export function createSchoolsRouter(
 
   /**
    * A restricted subject session may only reach the read-only class workspace
-   * endpoints it genuinely needs. This allow-list is enforced before any route
-   * handler, so URL manipulation cannot reach pupils, billing, staff, admin
-   * summaries or any mutation.
+   * and pupil-profile endpoints it genuinely needs. This allow-list is enforced
+   * before any route handler, so URL manipulation cannot reach billing, staff,
+   * admin summaries or any mutation.
    */
   const subjectSessionAllowed = (req: Request): boolean => {
     const parts = req.path.split('/').filter(Boolean)
@@ -377,6 +437,26 @@ export function createSchoolsRouter(
       parts.length === 3 &&
       parts[0] === 'classes' &&
       (parts[2] === 'subjects' || parts[2] === 'subject-teacher-assignments')
+    ) {
+      return true
+    }
+
+    // The individual Pupil Session is the subject teacher's authorized route
+    // to SBA entry. Reads are scoped to the assignment's class by
+    // `accessibleClassIds`; writes stay on the assessment router, which
+    // independently enforces subject ownership.
+    if (parts[0] === 'classes' && parts.length === 1) {
+      return true
+    }
+
+    if (parts[0] === 'pupils' && (parts.length === 1 || parts.length === 2)) {
+      return true
+    }
+
+    if (
+      parts[0] === 'pupils' &&
+      parts.length === 3 &&
+      parts[2] === 'photo'
     ) {
       return true
     }
@@ -453,6 +533,13 @@ export function createSchoolsRouter(
 
     if (access.role === 'SCHOOL_ADMIN') {
       return undefined
+    }
+
+    // A restricted subject session has no membership row. Its assignment is
+    // the only authority it holds, so it can read pupils in exactly the class
+    // that assignment covers and nowhere else.
+    if (req.subjectAuth) {
+      return [req.subjectAuth.classId]
     }
 
     return schoolRepository.listAccessibleClassIds(access.schoolId, access.id)
@@ -1294,6 +1381,10 @@ export function createSchoolsRouter(
 
   router.get(
     '/:schoolId/pupils/:pupilId/performance',
+    // Performance history is a class-teacher / administrator profile section.
+    // A subject teacher's profile access is limited to Assessment entry for
+    // their assigned subjects.
+    requireRole('SCHOOL_ADMIN', 'CLASS_TEACHER'),
     async (req, res, next) => {
       try {
         const access = requireAccess(req)
@@ -1802,9 +1893,9 @@ export function createSchoolsRouter(
    * Edits a teacher's permitted profile fields and, for a class teacher, their
    * class assignment.
    *
-   * The administrator never sets or sees a password, and can never change the
-   * globally shared sign-in email address: that identity may belong to another
-   * school. Only a platform administrator may change an account email.
+   * The administrator never sets or sees a password. An email change updates
+   * the existing account in place and starts the established email-change
+   * verification flow; it never creates a second account.
    */
   router.patch(
     '/:schoolId/teachers/:membershipId',
@@ -1813,29 +1904,6 @@ export function createSchoolsRouter(
       try {
         const access = requireAccess(req)
         const membershipId = routeParam(req, 'membershipId')
-
-        // A school administrator may never edit the globally shared sign-in
-        // identity, even if a client bypasses the form and posts the field
-        // directly. Reject it explicitly before schema validation so the API
-        // returns a stable, documented code.
-        if (
-          req.body &&
-          typeof req.body === 'object' &&
-          Object.prototype.hasOwnProperty.call(req.body, 'email')
-        ) {
-          throw new HttpError(
-            400,
-            'School administrators cannot change a teacher’s email address. Contact the platform administrator.',
-            [
-              {
-                field: 'email',
-                message: 'Email addresses are managed by the platform administrator',
-              },
-            ],
-            'email_change_forbidden',
-          )
-        }
-
         const input = parseBody(updateTeacherSchema, req.body)
 
         const before = (
@@ -1861,7 +1929,21 @@ export function createSchoolsRouter(
           auditContext(req),
         )
 
-        res.status(200).json({ data: { teacher } })
+        // The repository changes the account in place and marks the new
+        // address unverified. Send the established verification link only when
+        // the sign-in identity actually changed.
+        const emailChanged = Boolean(before && before.email !== teacher.email)
+        const emailVerificationEmail = emailChanged
+          ? await sendEmailChangeVerification({
+              schoolId: access.schoolId,
+              teacher,
+              previousEmail: before!.email,
+            })
+          : null
+
+        res.status(200).json({
+          data: { teacher, emailChanged, emailVerificationEmail },
+        })
       } catch (error) {
         next(error)
       }

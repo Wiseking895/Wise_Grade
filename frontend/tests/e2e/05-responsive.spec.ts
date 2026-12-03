@@ -2,11 +2,15 @@ import { expect, test, type Page } from '@playwright/test'
 import { chooseTerm, login, signOut } from './support'
 
 const VIEWPORTS = [
-  { name: '1440x900', width: 1440, height: 900 },
-  { name: '1280x800', width: 1280, height: 800 },
-  { name: '768x1024', width: 768, height: 1024 },
-  { name: '390x844', width: 390, height: 844 },
+  { name: '320x568', width: 320, height: 568 },
   { name: '360x800', width: 360, height: 800 },
+  { name: '375x667', width: 375, height: 667 },
+  { name: '390x844', width: 390, height: 844 },
+  { name: '414x896', width: 414, height: 896 },
+  { name: '768x1024', width: 768, height: 1024 },
+  { name: '1024x768', width: 1024, height: 768 },
+  { name: '1280x800', width: 1280, height: 800 },
+  { name: '1440x900', width: 1440, height: 900 },
 ] as const
 
 const ADMIN_PAGES = [
@@ -51,6 +55,17 @@ async function waitForPage(page: Page): Promise<void> {
   await expect(page.locator('main h1').first()).toBeVisible()
 }
 
+/**
+ * Navigates and waits for the rendered heading. The SPA renders only after the
+ * document is parsed, so waiting for the full `load` event (which also waits on
+ * slow subresources and large platform data fetches) intermittently times out;
+ * rendering is asserted by `waitForPage` instead.
+ */
+async function gotoPage(page: Page, path: string): Promise<void> {
+  await page.goto(path, { waitUntil: 'domcontentloaded' })
+  await waitForPage(page)
+}
+
 for (const viewport of VIEWPORTS) {
   test(`responsive layout at ${viewport.name}`, async ({ page }) => {
     await page.setViewportSize({
@@ -62,8 +77,7 @@ for (const viewport of VIEWPORTS) {
     await login(page, 'admin')
 
     for (const target of ADMIN_PAGES) {
-      await page.goto(target.path)
-      await waitForPage(page)
+      await gotoPage(page, target.path)
       await assertNoHorizontalOverflow(page, `${target.label} @ ${viewport.name}`)
       await page.screenshot({
         path: `.artifacts/phase6c/screenshots/responsive/${viewport.name}-${target.label}.png`,
@@ -85,10 +99,12 @@ for (const viewport of VIEWPORTS) {
         fullPage: false,
       })
       // The backdrop sits behind the panel; click the exposed area on the right
-      // rather than the panel-covered centre.
+      // rather than the panel-covered centre. The offset is relative to the
+      // full-screen backdrop, so it must stay inside the viewport at every
+      // width (the panel occupies the left side).
       await page
         .getByRole('button', { name: 'Close navigation overlay' })
-        .click({ position: { x: 350, y: 12 } })
+        .click({ position: { x: viewport.width - 12, y: 12 } })
       await expect(sidebar).toBeHidden()
     } else {
       await expect(sidebar).toBeVisible()
@@ -100,7 +116,7 @@ for (const viewport of VIEWPORTS) {
     // Released report card at the same viewport. The delivery spec (02/03)
     // creates the released batch earlier in the run; skip only the preview when
     // this spec is executed in isolation against a freshly seeded database.
-    await page.goto('/dashboard/reports')
+    await gotoPage(page, '/dashboard/reports')
     await chooseTerm(page)
     const reportRow = page.getByRole('row').filter({ hasText: 'Mensah' })
 
@@ -125,8 +141,7 @@ for (const viewport of VIEWPORTS) {
     // Class-teacher surfaces.
     await login(page, 'teacher')
     for (const target of TEACHER_PAGES) {
-      await page.goto(target.path)
-      await waitForPage(page)
+      await gotoPage(page, target.path)
       await assertNoHorizontalOverflow(page, `${target.label} @ ${viewport.name}`)
       await page.screenshot({
         path: `.artifacts/phase6c/screenshots/responsive/${viewport.name}-${target.label}.png`,
@@ -138,8 +153,7 @@ for (const viewport of VIEWPORTS) {
     // Platform surfaces.
     await login(page, 'platform')
     for (const target of PLATFORM_PAGES) {
-      await page.goto(target.path)
-      await waitForPage(page)
+      await gotoPage(page, target.path)
       await assertNoHorizontalOverflow(
         page,
         `${target.label} @ ${viewport.name}`,

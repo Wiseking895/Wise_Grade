@@ -101,8 +101,11 @@ type MembershipWithSchool = {
   role: string
   status: string
   joinedAt: Date
-  school: { id: string; name: string }
+  school: { id: string; name: string; isActive: boolean }
 }
+
+/** Exported for regression tests of the current-membership selection rule. */
+export type { MembershipWithSchool }
 
 type UserWithMemberships = {
   id: string
@@ -117,9 +120,27 @@ type UserWithMemberships = {
   memberships: MembershipWithSchool[]
 }
 
+/**
+ * A membership only represents an account's current school while both the
+ * membership and that school are active. Historical memberships are retained
+ * for audit, but they must never win over a usable one when the platform
+ * console shows an account's school or role.
+ */
+export function currentMemberships(
+  memberships: MembershipWithSchool[],
+): MembershipWithSchool[] {
+  const usable = memberships.filter(
+    (membership) => membership.status === 'ACTIVE' && membership.school.isActive,
+  )
+
+  // If no membership currently grants access, fall back to the historical
+  // records so the console still shows the last known association.
+  return usable.length > 0 ? usable : memberships
+}
+
 function resolveAccountRole(
   isPlatformAdmin: boolean,
-  memberships: Array<{ role: string }>,
+  memberships: MembershipWithSchool[],
 ): PlatformManagedAccount['role'] {
   if (isPlatformAdmin) {
     return 'PLATFORM_SUPER_ADMIN'
@@ -128,7 +149,7 @@ function resolveAccountRole(
   let best: PlatformManagedAccount['role'] = 'NO_SCHOOL_MEMBERSHIP'
   let priority = 0
 
-  for (const membership of memberships) {
+  for (const membership of currentMemberships(memberships)) {
     const candidate = ROLE_PRIORITY[membership.role] ?? 0
 
     if (candidate > priority) {
@@ -140,16 +161,19 @@ function resolveAccountRole(
   return best
 }
 
-function primaryMembership(
+export function primaryMembership(
   memberships: MembershipWithSchool[],
 ): MembershipWithSchool | null {
   return (
-    memberships
+    currentMemberships(memberships)
       .slice()
       .sort(
         (a, b) =>
-          (ROLE_PRIORITY[b.role] ?? 0) - (ROLE_PRIORITY[a.role] ?? 0) ||
-          a.joinedAt.getTime() - b.joinedAt.getTime(),
+          // The most recent usable membership is the current association. Role
+          // priority must not pick an older school just because the role there
+          // ranks higher. The id is a deterministic final tie-breaker.
+          b.joinedAt.getTime() - a.joinedAt.getTime() ||
+          a.id.localeCompare(b.id),
       )[0] ?? null
   )
 }
@@ -1388,7 +1412,9 @@ export function createPrismaPlatformRepository(): PlatformRepository {
           where,
           include: {
             memberships: {
-              include: { school: { select: { id: true, name: true } } },
+              include: {
+                school: { select: { id: true, name: true, isActive: true } },
+              },
             },
           },
           orderBy: { createdAt: 'desc' },
@@ -1420,7 +1446,9 @@ export function createPrismaPlatformRepository(): PlatformRepository {
           where: { id: userId },
           include: {
             memberships: {
-              include: { school: { select: { id: true, name: true } } },
+              include: {
+                school: { select: { id: true, name: true, isActive: true } },
+              },
             },
           },
         })
@@ -1510,7 +1538,9 @@ export function createPrismaPlatformRepository(): PlatformRepository {
           where: { id: userId },
           include: {
             memberships: {
-              include: { school: { select: { id: true, name: true } } },
+              include: {
+                school: { select: { id: true, name: true, isActive: true } },
+              },
             },
           },
         })

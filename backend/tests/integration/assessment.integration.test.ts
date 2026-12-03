@@ -58,6 +58,7 @@ interface Fixture {
   subjectTeacherEmail: string
   classTeacherMembershipId: string
   subjectTeacherAccessCode: string
+  replacementSubjectTeacherAccessCode: string
 }
 
 describe.skipIf(!runIntegration)('Phase 4 assessment integration', () => {
@@ -447,6 +448,7 @@ describe.skipIf(!runIntegration)('Phase 4 assessment integration', () => {
       subjectTeacherEmail,
       classTeacherMembershipId: registered.teacher.membershipId,
       subjectTeacherAccessCode: '',
+      replacementSubjectTeacherAccessCode: '',
     }
 
     const ctAgent = await login(classTeacherEmail)
@@ -1195,12 +1197,48 @@ describe.skipIf(!runIntegration)('Phase 4 assessment integration', () => {
     )
     expect(stOtherClass.status).toBe(403)
 
-    // The session cannot reach unrelated school resources.
+    // The restricted session can open the Pupil Session it needs for SBA
+    // entry, but only the pupils in its assigned class.
     const stPupils = await stAgent.get(
       `/api/schools/${fixture.schoolId}/pupils`,
     )
-    expect(stPupils.status).toBe(403)
+    expect(stPupils.status).toBe(200)
+    const stPupilList = data<{
+      pupils: Array<{ id: string }>
+      total: number
+    }>(stPupils)
+    expect(stPupilList.pupils.map((pupil) => pupil.id).sort()).toEqual(
+      [...fixture.pupilIds].sort(),
+    )
+    expect(stPupilList.total).toBe(fixture.pupilIds.length)
 
+    const stPupil = await stAgent.get(
+      `/api/schools/${fixture.schoolId}/pupils/${fixture.pupilIds[0]}`,
+    )
+    expect(stPupil.status).toBe(200)
+    expect(data<{ pupil: { id: string } }>(stPupil).pupil.id).toBe(
+      fixture.pupilIds[0],
+    )
+
+    // A manipulated class filter cannot widen the list to another class.
+    const stOtherPupilClass = await stAgent
+      .get(`/api/schools/${fixture.schoolId}/pupils`)
+      .query({ classId: '00000000-0000-4000-8000-000000000000' })
+    expect(stOtherPupilClass.status).toBe(403)
+
+    // Profile sections outside Assessment stay closed, and the restricted
+    // session can never mutate the pupil record.
+    const stPerformance = await stAgent.get(
+      `/api/schools/${fixture.schoolId}/pupils/${fixture.pupilIds[0]}/performance`,
+    )
+    expect(stPerformance.status).toBe(403)
+    const stPupilWrite = await stAgent
+      .patch(`/api/schools/${fixture.schoolId}/pupils/${fixture.pupilIds[0]}`)
+      .set('Origin', TEST_ORIGIN)
+      .send({ firstName: 'Changed' })
+    expect(stPupilWrite.status).toBe(403)
+
+    // Admin-only settings remain closed.
     const stSettings = await stAgent.get(
       `/api/schools/${fixture.schoolId}/assessments/settings`,
     )
@@ -1241,6 +1279,25 @@ describe.skipIf(!runIntegration)('Phase 4 assessment integration', () => {
         subjectId: fixture.englishId,
       })
     expect(stDenied.status).toBe(403)
+
+    // Direct writes to an unassigned subject are rejected as well, so changing
+    // the payload or URL cannot bypass the assignment boundary.
+    const stDeniedWrite = await stAgent
+      .put(`/api/schools/${fixture.schoolId}/assessments/score-entry`)
+      .set('Origin', TEST_ORIGIN)
+      .send({
+        academicTermId: fixture.termId,
+        classId: fixture.classId,
+        subjectId: fixture.englishId,
+        expectedVersion: 0,
+        pupils: [
+          {
+            pupilId: fixture.pupilIds[0]!,
+            scores: [{ componentId: componentIds['class-test'], score: '20' }],
+          },
+        ],
+      })
+    expect(stDeniedWrite.status).toBe(403)
   }, 30_000)
 
   it('replaces a subject teacher without leaking access or losing historical scores', async () => {
@@ -1323,6 +1380,7 @@ describe.skipIf(!runIntegration)('Phase 4 assessment integration', () => {
     expect(replacedData.assignment.userId).toBeNull()
     expect(replacedData.invitation.code).toBeTruthy()
     expect(replacedData.invitation.status).toBe('PENDING')
+    fixture.replacementSubjectTeacherAccessCode = replacedData.invitation.code
 
     // The old assignment row is closed rather than deleted, and the new one is
     // the only active assignment for the class-subject.
@@ -2159,4 +2217,131 @@ describe.skipIf(!runIntegration)('Phase 4 assessment integration', () => {
       expect(actions.has(action)).toBe(false)
     }
   })
+
+  it('lets the assigned subject teacher autosave every SBA component through the pupil session', async () => {
+    const subjectTeacher = await enterAccessCode(
+      fixture.replacementSubjectTeacherAccessCode,
+    )
+
+    // Use a different term so this focused autosave does not disturb the
+    // incomplete Mathematics draft asserted by the earlier workflow tests.
+    const years = await subjectTeacher.get(
+      `/api/schools/${fixture.schoolId}/academic-years`,
+    )
+    expect(years.status).toBe(200)
+    const year = data<{
+      academicYears: Array<{
+        id: string
+        terms: Array<{ id: string; sequence: number }>
+      }>
+    }>(years).academicYears.find((item) => item.id === fixture.yearId)
+    const term = year?.terms.find((item) => item.sequence === 2)
+    expect(term).toBeDefined()
+
+    // Resolve the components from the active policy for this sheet rather than
+    // from a module-level fixture, which later tests overwrite with their own
+    // policies.
+    const initial = await subjectTeacher
+      .get(`/api/schools/${fixture.schoolId}/assessments/score-entry`)
+      .query({
+        academicTermId: term!.id,
+        classId: fixture.classId,
+        subjectId: fixture.mathId,
+      })
+    expect(initial.status).toBe(200)
+    const policyComponents = data<{
+      scoreEntry: {
+        policy: {
+          components: Array<{
+            id: string
+            key: string
+            category: 'SBA' | 'EXAM'
+            maximumScore: string
+          }>
+        } | null
+      }
+    }>(initial).scoreEntry.policy?.components
+    expect(policyComponents).toBeDefined()
+
+    const sbaComponents = (policyComponents ?? []).filter(
+      (component) => component.category === 'SBA',
+    )
+    const examinationComponent = (policyComponents ?? []).find(
+      (component) => component.category === 'EXAM',
+    )
+    expect(sbaComponents.length).toBeGreaterThan(0)
+    expect(examinationComponent).toBeDefined()
+
+    // Score every SBA component within its own maximum, and give the
+    // examination a mid-range mark. The expected values are tracked so the
+    // reread can assert each component survived the round-trip.
+    const expected = new Map<string, string>()
+    const scores = sbaComponents.map((component, index) => {
+      const value = String(
+        Math.min(index + 1, Math.floor(Number(component.maximumScore))),
+      )
+      expected.set(component.id, Number(value).toFixed(2))
+      return { componentId: component.id, score: value }
+    })
+    const examinationScore = String(
+      Math.min(
+        50,
+        Math.floor(Number(examinationComponent!.maximumScore)),
+      ),
+    )
+    expected.set(examinationComponent!.id, Number(examinationScore).toFixed(2))
+    scores.push({
+      componentId: examinationComponent!.id,
+      score: examinationScore,
+    })
+
+    const saved = await subjectTeacher
+      .put(`/api/schools/${fixture.schoolId}/assessments/score-entry`)
+      .set('Origin', TEST_ORIGIN)
+      .send({
+        academicTermId: term!.id,
+        classId: fixture.classId,
+        subjectId: fixture.mathId,
+        expectedVersion: 0,
+        pupils: [{ pupilId: fixture.pupilIds[0]!, scores }],
+      })
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200)
+
+    const reread = await subjectTeacher
+      .get(`/api/schools/${fixture.schoolId}/assessments/score-entry`)
+      .query({
+        academicTermId: term!.id,
+        classId: fixture.classId,
+        subjectId: fixture.mathId,
+      })
+    expect(reread.status).toBe(200)
+    const entry = data<{
+      scoreEntry: {
+        readOnly: boolean
+        pupils: Array<{ pupilId: string; scores: Record<string, string> }>
+      }
+    }>(reread).scoreEntry
+    expect(entry.readOnly).toBe(false)
+    const row = entry.pupils.find(
+      (pupil) => pupil.pupilId === fixture.pupilIds[0],
+    )
+    for (const [componentId, value] of expected) {
+      expect(row?.scores[componentId]).toBe(value)
+    }
+
+    // The class teacher can review the same sheet but cannot edit it while a
+    // subject teacher owns the class-subject.
+    const classTeacher = await login(fixture.classTeacherEmail)
+    const ctView = await classTeacher
+      .get(`/api/schools/${fixture.schoolId}/assessments/score-entry`)
+      .query({
+        academicTermId: term!.id,
+        classId: fixture.classId,
+        subjectId: fixture.mathId,
+      })
+    expect(ctView.status).toBe(200)
+    expect(
+      data<{ scoreEntry: { readOnly: boolean } }>(ctView).scoreEntry.readOnly,
+    ).toBe(true)
+  }, 30_000)
 })

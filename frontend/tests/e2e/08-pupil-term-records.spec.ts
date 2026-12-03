@@ -74,7 +74,9 @@ test('selecting a pupil opens that pupil directly in all four features', async (
     await expect(page.getByRole('button', { name: 'Next' })).toBeVisible()
 
     const position = page.getByText(/^Pupil \d+ of \d+$/)
-    await expect(position).toHaveText(/Pupil 2 of 2/)
+    // Kojo (Owusu) sorts last among the class roster, so the position counter
+    // reads "Pupil N of N" for the final pupil regardless of the roster size.
+    await expect(position).toHaveText(/^Pupil (\d+) of \1$/)
     // Kojo is the last pupil, so Next is correctly unavailable.
     await expect(page.getByRole('button', { name: 'Next' })).toBeDisabled()
     await expect(

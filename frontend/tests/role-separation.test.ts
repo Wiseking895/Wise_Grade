@@ -438,3 +438,67 @@ describe('enterprise completion and bulk report surfaces', () => {
     assert.match(api, /export function fetchReportCollectionArchive/)
   })
 })
+
+describe('subject-teacher individual assessment entry', () => {
+  it('opens the Pupil Session read-only for subject teachers', async () => {
+    const guards = await source('../src/components/ProtectedRoute.tsx')
+    const layout = await source('../src/components/DashboardLayout.tsx')
+
+    assert.match(
+      guards,
+      /role !== 'CLASS_TEACHER'[\s\S]{0,120}role !== 'SCHOOL_ADMIN'[\s\S]{0,120}role !== 'SUBJECT_TEACHER'/,
+    )
+    assert.match(
+      layout,
+      /PUPIL_MANAGEMENT_ROLES: SchoolRole\[\] = \[[\s\S]{0,120}'SUBJECT_TEACHER'/,
+    )
+    assert.match(layout, /SUBJECT_SESSION_PATHS[\s\S]{0,160}'\/dashboard\/pupils'/)
+  })
+
+  it('keeps the Results Entry register read-only', async () => {
+    const scores = await source('../src/pages/dashboard/ScoreEntryPage.tsx')
+
+    // The register renders scores as printable text only; score editing lives
+    // exclusively in the individual Pupil Session Assessment modal.
+    assert.doesNotMatch(scores, /<input/)
+    assert.doesNotMatch(scores, /<textarea/)
+    assert.doesNotMatch(scores, /saveScoreDraft/)
+    assert.match(scores, /This register is read-only/)
+  })
+
+  it('enables assessment entry for subject teachers only through the modal', async () => {
+    const page = await source('../src/pages/dashboard/PupilSessionPage.tsx')
+    const modal = await source('../src/components/PupilAssessmentModal.tsx')
+    const pupils = await source('../src/pages/dashboard/PupilsPage.tsx')
+
+    assert.match(
+      page,
+      /const isSubjectTeacher = role === 'SUBJECT_TEACHER'/,
+    )
+    assert.match(
+      page,
+      /const canEnterAssessment = canManage \|\| isSubjectTeacher/,
+    )
+    assert.match(page, /canEdit=\{canEnterAssessment\}/)
+    // Subject teachers must not see the management or unrelated sections.
+    assert.match(page, /!isSubjectTeacher \?/)
+    assert.match(modal, /const editsDisabled = !canEdit \|\| locked \|\| readOnly/)
+
+    // A manipulated ?edit/?move URL cannot open a pupil-management form for a
+    // role that does not manage pupil records.
+    assert.match(pupils, /if \(!canManagePupils\) return/)
+  })
+
+  it('scopes the pupil profile and denies unrelated sections in the API', async () => {
+    const routes = await source('../../backend/src/routes/schools.ts')
+
+    assert.match(
+      routes,
+      /if \(req\.subjectAuth\) \{[\s\S]{0,120}return \[req\.subjectAuth\.classId\]/,
+    )
+    assert.match(
+      routes,
+      /parts\[0\] === 'pupils'[\s\S]{0,120}parts\.length === 1 \|\| parts\.length === 2/,
+    )
+  })
+})

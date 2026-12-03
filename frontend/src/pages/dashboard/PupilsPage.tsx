@@ -10,6 +10,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useRef,
   useState,
   type FormEvent,
 } from 'react'
@@ -138,6 +139,11 @@ export default function PupilsPage() {
     role === 'CLASS_TEACHER' || role === 'SCHOOL_ADMIN'
   const [pupils, setPupils] = useState<Pupil[]>([])
   const [total, setTotal] = useState(0)
+  // Every pupil query carries its own sequence. A slow page-one response must
+  // never overwrite the page the user has already advanced to, and switching
+  // school/account must not display another account's list.
+  const pupilRequestSequence = useRef(0)
+  const metaRequestSequence = useRef(0)
   const [classes, setClasses] = useState<SchoolClass[]>([])
   const [years, setYears] = useState<AcademicYear[]>([])
   const [page, setPage] = useState(1)
@@ -147,6 +153,10 @@ export default function PupilsPage() {
   const [yearFilter, setYearFilter] = useState('')
   const [statusFilter, setStatusFilter] = useState<'' | PupilStatus>('')
   const [loading, setLoading] = useState(true)
+  // True once the class and academic-year metadata has loaded. The register
+  // action needs this data to pre-select the enrolment, so the button is
+  // disabled until it is ready instead of racing the network on first paint.
+  const [metaReady, setMetaReady] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState<string | null>(null)
 
@@ -186,11 +196,19 @@ export default function PupilsPage() {
   const loadMeta = useCallback(async () => {
     if (!schoolId) return
 
+    const sequence = metaRequestSequence.current + 1
+    metaRequestSequence.current = sequence
+
     try {
       const [classResponse, yearResponse] = await Promise.all([
         listClasses(schoolId),
         listAcademicYears(schoolId),
       ])
+
+      // A response from a previous school/account must not repopulate the
+      // filters or class list of the school now being viewed.
+      if (metaRequestSequence.current !== sequence) return
+
       setClasses(classResponse.classes)
       setYears(yearResponse.academicYears)
       setClassFilter(
@@ -199,16 +217,25 @@ export default function PupilsPage() {
           (classResponse.classes.length === 1 ? classResponse.classes[0].id : ''),
       )
     } catch (cause) {
+      if (metaRequestSequence.current !== sequence) return
+
       setError(
         cause instanceof Error
           ? cause.message
           : 'Could not load classes and academic years.',
       )
+    } finally {
+      if (metaRequestSequence.current === sequence) {
+        setMetaReady(true)
+      }
     }
   }, [schoolId])
 
   const loadPupils = useCallback(async () => {
     if (!schoolId) return
+
+    const sequence = pupilRequestSequence.current + 1
+    pupilRequestSequence.current = sequence
 
     try {
       const response = await listPupils(schoolId, {
@@ -219,17 +246,48 @@ export default function PupilsPage() {
         page,
         pageSize: PAGE_SIZE,
       })
+
+      // Only the newest query may write the list. Without this guard a slow
+      // page-one response can land after the page-two response and silently
+      // return the user to the first page.
+      if (pupilRequestSequence.current !== sequence) return
+
       setError(null)
       setPupils(response.pupils)
       setTotal(response.total)
     } catch (cause) {
+      if (pupilRequestSequence.current !== sequence) return
+
       setError(
         cause instanceof Error ? cause.message : 'Could not load pupils.',
       )
     } finally {
-      setLoading(false)
+      if (pupilRequestSequence.current === sequence) {
+        setLoading(false)
+      }
     }
   }, [schoolId, search, classFilter, yearFilter, statusFilter, page])
+
+  useEffect(() => {
+    // Switching school or account is a different list. Reset every page,
+    // search and filter value before the next query so the previous tenant's
+    // rows and page position can never be shown or reused.
+    /* eslint-disable react-hooks/set-state-in-effect */
+    pupilRequestSequence.current += 1
+    metaRequestSequence.current += 1
+    setPupils([])
+    setTotal(0)
+    setPage(1)
+    setSearch('')
+    setSearchDraft('')
+    setClassFilter('')
+    setYearFilter('')
+    setStatusFilter('')
+    setLoading(true)
+    setMetaReady(false)
+    setError(null)
+    /* eslint-enable react-hooks/set-state-in-effect */
+  }, [schoolId])
 
   useEffect(() => {
     // Data fetching is the intended external-system synchronisation here.
@@ -535,6 +593,11 @@ export default function PupilsPage() {
 
     if (!editTarget && !moveTarget) return
 
+    // The Pupil Session can pass ?edit/?move through the URL. Only roles that
+    // actually manage pupil records may act on it; a subject teacher's
+    // read-only directory must not surface a management form.
+    if (!canManagePupils) return
+
     const handle = window.setTimeout(() => {
       if (editTarget) openEdit(editTarget)
       if (moveTarget) openMove(moveTarget)
@@ -610,7 +673,7 @@ export default function PupilsPage() {
         }
         actions={
           canManagePupils ? (
-            <Button onClick={openCreate}>
+            <Button onClick={openCreate} disabled={!metaReady}>
               <Plus aria-hidden="true" className="size-4" />
               Register New Pupil
             </Button>
@@ -740,7 +803,7 @@ export default function PupilsPage() {
           }
           action={
             canManagePupils ? (
-              <Button onClick={openCreate}>
+              <Button onClick={openCreate} disabled={!metaReady}>
                 <Plus aria-hidden="true" className="size-4" />
                 Register New Pupil
               </Button>

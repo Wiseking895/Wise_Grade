@@ -3586,7 +3586,13 @@ export function createPrismaSchoolRepository(): SchoolRepository {
         prisma.pupil.findMany({
           where,
           include: { currentClass: { select: { name: true } } },
-          orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }],
+          // A stable final key prevents duplicate or skipped pupils when two
+          // records share a name and the list spans multiple pages.
+          orderBy: [
+            { lastName: 'asc' },
+            { firstName: 'asc' },
+            { id: 'asc' },
+          ],
           skip: (filter.page - 1) * filter.pageSize,
           take: filter.pageSize,
         }),
@@ -4930,22 +4936,35 @@ export function createPrismaSchoolRepository(): SchoolRepository {
             )
           }
 
-          // Defence in depth: the request schema already rejects an `email`
-          // field, but a direct repository caller must not be able to change a
-          // globally shared sign-in identity either. A school administrator
-          // never owns the account of someone who may belong to another school.
-          if ((input as { email?: unknown }).email !== undefined) {
-            throw new HttpError(
-              403,
-              'School administrators cannot change a teacher’s email address. Contact the platform administrator.',
-              [
-                {
-                  field: 'email',
-                  message: 'Email addresses are managed by the platform administrator',
-                },
-              ],
-              'email_change_forbidden',
-            )
+          const previousEmail = membership.user.email
+          const nextEmail =
+            input.email === undefined
+              ? previousEmail
+              : input.email.trim().toLowerCase()
+          const emailChanged = nextEmail !== previousEmail
+
+          if (emailChanged) {
+            const emailOwner = await tx.user.findFirst({
+              where: {
+                email: nextEmail,
+                NOT: { id: membership.userId },
+              },
+              select: { id: true },
+            })
+
+            if (emailOwner) {
+              throw new HttpError(
+                409,
+                'This email address is already registered to another account',
+                [
+                  {
+                    field: 'email',
+                    message: 'This email address is already in use',
+                  },
+                ],
+                'email_in_use',
+              )
+            }
           }
 
           const nextPhone =
@@ -5077,6 +5096,11 @@ export function createPrismaSchoolRepository(): SchoolRepository {
                 input.lastName === undefined
                   ? undefined
                   : normalizeName(input.lastName),
+              email: emailChanged ? nextEmail : undefined,
+              // An administrator-initiated address change must be confirmed by
+              // the account holder through the existing verification flow.
+              emailVerifiedAt: emailChanged ? null : undefined,
+              emailVerificationRequired: emailChanged ? true : undefined,
               phone: input.phone === undefined ? undefined : nextPhone,
             },
           })
@@ -5106,6 +5130,23 @@ export function createPrismaSchoolRepository(): SchoolRepository {
               classId: input.classId ?? null,
             },
           )
+
+          if (emailChanged) {
+            await recordAudit(
+              tx,
+              schoolId,
+              audit,
+              'TEACHER_EMAIL_CHANGED',
+              'User',
+              membership.userId,
+              {
+                membershipId: membership.id,
+                previousEmail,
+                email: nextEmail,
+                verificationRequired: true,
+              },
+            )
+          }
 
           return mapTeacher({ ...membership, user })
         })

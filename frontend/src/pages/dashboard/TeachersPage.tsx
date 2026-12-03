@@ -62,6 +62,7 @@ const EMPTY_REGISTER: RegisterFormState = {
 interface EditFormState {
   firstName: string
   lastName: string
+  email: string
   phone: string
   classId: string
 }
@@ -69,6 +70,7 @@ interface EditFormState {
 const EMPTY_EDIT: EditFormState = {
   firstName: '',
   lastName: '',
+  email: '',
   phone: '',
   classId: '',
 }
@@ -314,6 +316,7 @@ export default function TeachersPage() {
     setEditForm({
       firstName: teacher.firstName,
       lastName: teacher.lastName,
+      email: teacher.email,
       phone: teacher.phone ?? '',
       classId:
         teacher.role === 'CLASS_TEACHER'
@@ -333,6 +336,11 @@ export default function TeachersPage() {
       firstName: editForm.firstName.trim(),
       lastName: editForm.lastName.trim(),
       phone: editForm.phone.trim() || null,
+    }
+    const nextEmail = editForm.email.trim().toLowerCase()
+
+    if (nextEmail !== editing.email.trim().toLowerCase()) {
+      input.email = nextEmail
     }
 
     if (editing.role === 'CLASS_TEACHER' && editForm.classId) {
@@ -355,7 +363,21 @@ export default function TeachersPage() {
       )
       const name = `${result.teacher.firstName} ${result.teacher.lastName}`
 
-      setSuccess(`${name}'s profile was updated.`)
+      if (result.emailChanged) {
+        const delivery =
+          result.emailVerificationEmail === 'sent'
+            ? `A verification link was sent to ${result.teacher.email}.`
+            : result.emailVerificationEmail === 'queued'
+              ? `A verification link to ${result.teacher.email} is queued for delivery.`
+              : `The verification link to ${result.teacher.email} could not be sent; the teacher can request another after signing in.`
+
+        setSuccess(
+          `${name}'s email address was updated in place. ${delivery} They must confirm the new address before the workspace unlocks.`,
+        )
+      } else {
+        setSuccess(`${name}'s profile was updated.`)
+      }
+
       setEditing(null)
       setEditForm(EMPTY_EDIT)
       await load()
@@ -596,13 +618,13 @@ export default function TeachersPage() {
                   Teacher accounts
                 </h2>
                 <p className="mt-1 text-sm text-gradely-muted">
-                  Edit a teacher&apos;s name, phone number or class assignment.
-                  Email addresses are the account&apos;s global sign-in
-                  identity and can only be changed by the platform
-                  administrator. Removing access suspends only this
-                  school&apos;s membership: the account, academic records and
-                  any access to another school are preserved, and access can be
-                  restored here later. Passwords are never shown or set here.
+                  Edit a teacher&apos;s name, email address, phone number or
+                  class assignment. Changing the email updates the existing
+                  account in place and sends a verification link to the new
+                  address. Removing access suspends only this school&apos;s
+                  membership: the account, academic records and any access to
+                  another school are preserved, and access can be restored here
+                  later. Passwords are never shown or set here.
                 </p>
 
                 {teachers.length === 0 ? (
@@ -699,7 +721,7 @@ export default function TeachersPage() {
             ? `Edit ${editing.firstName} ${editing.lastName}`
             : 'Edit teacher'
         }
-        description="Changes apply immediately. The sign-in email address is managed by the platform administrator and cannot be changed here. No password field is shown because administrators cannot set or view passwords."
+        description="Changes apply immediately. Changing the email address updates this existing account in place and starts email verification. No password field is shown because administrators cannot set or view passwords."
         onClose={() => {
           if (!editBusy) setEditing(null)
         }}
@@ -737,10 +759,17 @@ export default function TeachersPage() {
           <FormField
             label="Email address"
             type="email"
-            value={editing?.email ?? ''}
-            readOnly
-            disabled
-            hint="The global sign-in address. Contact the platform administrator to change it."
+            value={editForm.email}
+            onChange={(event) =>
+              setEditForm((current) => ({
+                ...current,
+                email: event.target.value,
+              }))
+            }
+            required
+            autoComplete="email"
+            maxLength={320}
+            hint="The account's sign-in address. A change updates this account in place and requires the teacher to confirm the new address."
           />
           <FormField
             label="Mobile number (optional)"
@@ -815,7 +844,8 @@ export default function TeachersPage() {
               loading={editBusy}
               disabled={
                 editForm.firstName.trim() === '' ||
-                editForm.lastName.trim() === ''
+                editForm.lastName.trim() === '' ||
+                editForm.email.trim() === ''
               }
             >
               <Pencil aria-hidden="true" className="size-4" />

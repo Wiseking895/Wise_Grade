@@ -2551,7 +2551,8 @@ export class FakeSchoolRepository implements SchoolRepository {
       .sort(
         (a, b) =>
           a.lastName.localeCompare(b.lastName) ||
-          a.firstName.localeCompare(b.firstName),
+          a.firstName.localeCompare(b.firstName) ||
+          a.id.localeCompare(b.id),
       )
 
     const start = (filter.page - 1) * filter.pageSize
@@ -3486,18 +3487,28 @@ export class FakeSchoolRepository implements SchoolRepository {
       )
     }
 
-    if ((input as { email?: unknown }).email !== undefined) {
-      throw new HttpError(
-        403,
-        'School administrators cannot change a teacher’s email address. Contact the platform administrator.',
-        [
-          {
-            field: 'email',
-            message: 'Email addresses are managed by the platform administrator',
-          },
-        ],
-        'email_change_forbidden',
-      )
+    const previousEmail = membership.user.email
+    const nextEmail =
+      input.email === undefined
+        ? previousEmail
+        : input.email.trim().toLowerCase()
+
+    if (nextEmail !== previousEmail) {
+      const owner = await this.auth.findUserByEmail(nextEmail)
+
+      if (owner && owner.id !== membership.user.id) {
+        throw new HttpError(
+          409,
+          'This email address is already registered to another account',
+          [
+            {
+              field: 'email',
+              message: 'This email address is already in use',
+            },
+          ],
+          'email_in_use',
+        )
+      }
     }
 
     if (input.phone) {
@@ -3606,6 +3617,7 @@ export class FakeSchoolRepository implements SchoolRepository {
       userId: membership.user.id,
       firstName: input.firstName === undefined ? undefined : clean(input.firstName),
       lastName: input.lastName === undefined ? undefined : clean(input.lastName),
+      email: input.email === undefined ? undefined : nextEmail,
       phone: input.phone,
     })
 
@@ -3633,6 +3645,22 @@ export class FakeSchoolRepository implements SchoolRepository {
         classId: input.classId ?? null,
       },
     )
+
+    if (user.email !== previousEmail) {
+      this.record(
+        schoolId,
+        audit,
+        'TEACHER_EMAIL_CHANGED',
+        'User',
+        membership.user.id,
+        {
+          membershipId,
+          previousEmail,
+          email: user.email,
+          verificationRequired: true,
+        },
+      )
+    }
 
     return this.teacherRecord(schoolId, membershipId)
   }
