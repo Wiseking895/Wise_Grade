@@ -80,6 +80,67 @@ function normalizeName(value: string): string {
   return value.trim().replace(/\s+/g, ' ')
 }
 
+/**
+ * The single message returned whenever a class name would be duplicated.
+ * Kept as a constant so every creation path (direct creation, seeded defaults
+ * and class-teacher registration) reports exactly the same wording.
+ */
+export const CLASS_DUPLICATE_MESSAGE =
+  'This class already exists. You cannot create the same class twice.'
+
+/**
+ * Case- and whitespace-insensitive key for class-name uniqueness. Trimming and
+ * collapsing internal runs of whitespace before lower-casing means `" basic 1 "`,
+ * `"Basic  1"` and `"BASIC 1"` all resolve to the same key. Distinct streams
+ * such as `"Basic 1 A"` and `"Basic 1 B"` keep distinct keys.
+ */
+function classKey(value: string): string {
+  return normalizeName(value).toLowerCase()
+}
+
+/**
+ * Serialises concurrent class creation for one normalized name inside a school.
+ * The lock deliberately ignores the academic year: an active class name may
+ * exist only once per school, so a school-wide class and a year-specific class
+ * cannot both be created with the same name. The lock is released when the
+ * surrounding transaction ends.
+ */
+async function acquireClassLock(
+  tx: Tx,
+  schoolId: string,
+  name: string,
+): Promise<void> {
+  await tx.$executeRawUnsafe(
+    'SELECT pg_advisory_xact_lock(hashtext($1))',
+    `${schoolId}:class:${classKey(name)}`,
+  )
+}
+
+/**
+ * Finds a class whose name matches after trimming, collapsing internal
+ * whitespace and ignoring case. The comparison is performed in JavaScript
+ * because SQL `mode: 'insensitive'` does not normalise legacy names that
+ * contain irregular internal whitespace.
+ */
+async function findClassByNormalizedName(
+  tx: Tx,
+  schoolId: string,
+  name: string,
+  options?: { excludeId?: string; activeOnly?: boolean },
+) {
+  const key = classKey(name)
+  const classes = await tx.schoolClass.findMany({
+    where: {
+      schoolId,
+      ...(options?.activeOnly ? { isArchived: false } : {}),
+      ...(options?.excludeId ? { id: { not: options.excludeId } } : {}),
+    },
+    include: { academicYear: { select: { name: true } } },
+  })
+
+  return classes.find((cls) => classKey(cls.name) === key) ?? null
+}
+
 function normalizeAdmissionNumber(value: string): string {
   return normalizePupilAdmissionNumber(value)
 }
@@ -180,17 +241,20 @@ function mapYear(year: {
   }
 }
 
-function mapClass(cls: {
-  id: string
-  schoolId: string
-  academicYearId: string | null
-  name: string
-  level: string | null
-  sortOrder: number
-  isArchived: boolean
-  createdAt: Date
-  academicYear?: { name: string } | null
-}): ClassRecord {
+function mapClass(
+  cls: {
+    id: string
+    schoolId: string
+    academicYearId: string | null
+    name: string
+    level: string | null
+    sortOrder: number
+    isArchived: boolean
+    createdAt: Date
+    academicYear?: { name: string } | null
+  },
+  pupilCount = 0,
+): ClassRecord {
   return {
     id: cls.id,
     schoolId: cls.schoolId,
@@ -201,6 +265,7 @@ function mapClass(cls: {
     sortOrder: cls.sortOrder,
     isArchived: cls.isArchived,
     createdAt: cls.createdAt,
+    pupilCount,
   }
 }
 
@@ -643,19 +708,22 @@ async function findOrCreateRegistrationClass(
   const template = DEFAULT_CLASSES.find(
     (item) => item.name.toLowerCase() === name.toLowerCase(),
   )
+  const resolvedName = template?.name ?? name
 
-  await tx.$executeRawUnsafe(
-    'SELECT pg_advisory_xact_lock(hashtext($1))',
-    `${schoolId}:class:${name.toLowerCase()}`,
-  )
+  // Serialise concurrent registration for this class name across the whole
+  // school, then reuse any existing class with the same normalized name
+  // regardless of its academic year. This is what prevents a school-wide class
+  // and a year-specific class from being created as duplicates.
+  await acquireClassLock(tx, schoolId, resolvedName)
 
-  const existing = await tx.schoolClass.findFirst({
-    where: {
-      schoolId,
-      academicYearId: null,
-      name: template?.name ?? name,
-    },
-  })
+  const existing = await findClassByNormalizedName(tx, schoolId, resolvedName)
+
+  if (existing?.isArchived) {
+    throw new HttpError(
+      409,
+      'This class is archived and cannot be registered again',
+    )
+  }
 
   if (existing) {
     return existing
@@ -665,7 +733,7 @@ async function findOrCreateRegistrationClass(
     data: {
       schoolId,
       academicYearId: null,
-      name: template?.name ?? name,
+      name: resolvedName,
       level: template?.level ?? null,
       sortOrder: template?.sortOrder ?? 0,
     },
@@ -2540,7 +2608,8 @@ export function createPrismaSchoolRepository(): SchoolRepository {
     },
 
     async listClasses(schoolId, options) {
-      const classes = await getPrismaClient().schoolClass.findMany({
+      const prisma = getPrismaClient()
+      const classes = await prisma.schoolClass.findMany({
         where: {
           schoolId,
           ...(options?.includeArchived ? {} : { isArchived: false }),
@@ -2552,11 +2621,30 @@ export function createPrismaSchoolRepository(): SchoolRepository {
         orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
       })
 
-      return classes.map(mapClass)
+      // "On roll" means an ACTIVE pupil whose current class is this class and
+      // whose active enrollment is also in this class. A newly created class
+      // legitimately reports zero until its first pupil is enrolled.
+      const pupilCounts = await Promise.all(
+        classes.map((cls) =>
+          prisma.pupil.count({
+            where: {
+              schoolId,
+              currentClassId: cls.id,
+              status: 'ACTIVE',
+              enrollments: { some: { classId: cls.id, status: 'ACTIVE' } },
+            },
+          }),
+        ),
+      )
+
+      return classes.map((cls, index) =>
+        mapClass(cls, pupilCounts[index] ?? 0),
+      )
     },
 
     async createClass(schoolId, input, audit) {
       const prisma = getPrismaClient()
+      const name = normalizeName(input.name)
 
       try {
         return await prisma.$transaction(async (tx) => {
@@ -2566,26 +2654,24 @@ export function createPrismaSchoolRepository(): SchoolRepository {
             await findYearOrThrow(tx, schoolId, input.academicYearId)
           }
 
-          const duplicate = await tx.schoolClass.findFirst({
-            where: {
-              schoolId,
-              name: { equals: normalizeName(input.name), mode: 'insensitive' },
-              academicYearId: input.academicYearId ?? null,
-            },
-          })
+          await acquireClassLock(tx, schoolId, name)
+
+          const duplicate = await findClassByNormalizedName(
+            tx,
+            schoolId,
+            name,
+            { activeOnly: true },
+          )
 
           if (duplicate) {
-            throw new HttpError(
-              409,
-              'A class with this name already exists for that academic year',
-            )
+            throw new HttpError(409, CLASS_DUPLICATE_MESSAGE)
           }
 
           const cls = await tx.schoolClass.create({
             data: {
               schoolId,
               academicYearId: input.academicYearId ?? null,
-              name: normalizeName(input.name),
+              name,
               level: input.level ?? null,
               sortOrder: input.sortOrder ?? 0,
             },
@@ -2605,10 +2691,7 @@ export function createPrismaSchoolRepository(): SchoolRepository {
           return mapClass(cls)
         })
       } catch (error) {
-        return conflictFromUnique(
-          error,
-          'A class with this name already exists for that academic year',
-        )
+        return conflictFromUnique(error, CLASS_DUPLICATE_MESSAGE)
       }
     },
 
@@ -2625,26 +2708,22 @@ export function createPrismaSchoolRepository(): SchoolRepository {
 
           const nextName =
             input.name === undefined ? existing.name : normalizeName(input.name)
-          const nextYearId =
-            input.academicYearId === undefined
-              ? existing.academicYearId
-              : input.academicYearId ?? null
+          const nextArchived = input.isArchived ?? existing.isArchived
+          // An archived record may keep a historical name, but an active class
+          // name must stay unique across the school. Lock on the resulting name
+          // so a concurrent create/rename cannot slip a duplicate through.
+          if (!nextArchived) {
+            await acquireClassLock(tx, schoolId, nextName)
 
-          if (input.name !== undefined || input.academicYearId !== undefined) {
-            const duplicate = await tx.schoolClass.findFirst({
-              where: {
-                schoolId,
-                id: { not: classId },
-                name: { equals: nextName, mode: 'insensitive' },
-                academicYearId: nextYearId,
-              },
-            })
+            const duplicate = await findClassByNormalizedName(
+              tx,
+              schoolId,
+              nextName,
+              { excludeId: classId, activeOnly: true },
+            )
 
             if (duplicate) {
-              throw new HttpError(
-                409,
-                'A class with this name already exists for that academic year',
-              )
+              throw new HttpError(409, CLASS_DUPLICATE_MESSAGE)
             }
           }
 
@@ -2686,10 +2765,7 @@ export function createPrismaSchoolRepository(): SchoolRepository {
           return mapClass(cls)
         })
       } catch (error) {
-        return conflictFromUnique(
-          error,
-          'A class with this name already exists for that academic year',
-        )
+        return conflictFromUnique(error, CLASS_DUPLICATE_MESSAGE)
       }
     },
 
@@ -2700,9 +2776,14 @@ export function createPrismaSchoolRepository(): SchoolRepository {
         await findSchoolOrThrow(tx, schoolId)
 
         for (const item of DEFAULT_CLASSES) {
-          const existing = await tx.schoolClass.findFirst({
-            where: { schoolId, name: item.name, academicYearId: null },
-          })
+          await acquireClassLock(tx, schoolId, item.name)
+
+          const existing = await findClassByNormalizedName(
+            tx,
+            schoolId,
+            item.name,
+            { activeOnly: true },
+          )
 
           if (!existing) {
             await tx.schoolClass.create({
@@ -2755,21 +2836,19 @@ export function createPrismaSchoolRepository(): SchoolRepository {
           const template = DEFAULT_CLASSES.find(
             (item) => item.name.toLowerCase() === name.toLowerCase(),
           )
+          const resolvedName = template?.name ?? name
 
-          // Serialise concurrent registration for the same class/year.
-          await tx.$executeRawUnsafe(
-            'SELECT pg_advisory_xact_lock(hashtext($1))',
-            `${schoolId}:class:${name.toLowerCase()}:${input.academicYearId ?? 'none'}`,
+          // Serialise concurrent registration for this class name across the
+          // whole school. Reusing an existing class regardless of its academic
+          // year is what stops a school-wide class and a year-specific class
+          // with the same name from being created as duplicates.
+          await acquireClassLock(tx, schoolId, resolvedName)
+
+          const existing = await findClassByNormalizedName(
+            tx,
+            schoolId,
+            resolvedName,
           )
-
-          const existing = await tx.schoolClass.findFirst({
-            where: {
-              schoolId,
-              academicYearId: input.academicYearId ?? null,
-              name: { equals: template?.name ?? name, mode: 'insensitive' },
-            },
-            include: { academicYear: { select: { name: true } } },
-          })
 
           if (existing?.isArchived) {
             throw new HttpError(
@@ -2797,7 +2876,7 @@ export function createPrismaSchoolRepository(): SchoolRepository {
               data: {
                 schoolId,
                 academicYearId: input.academicYearId ?? null,
-                name: template?.name ?? name,
+                name: resolvedName,
                 level: input.level ?? template?.level ?? null,
                 sortOrder: input.sortOrder ?? template?.sortOrder ?? 0,
               },
@@ -3303,8 +3382,12 @@ export function createPrismaSchoolRepository(): SchoolRepository {
     },
 
     async listClassSubjectCounts(schoolId): Promise<ClassSubjectCountRecord[]> {
-      const classes = await getPrismaClient().schoolClass.findMany({
-        where: { schoolId },
+      const prisma = getPrismaClient()
+      // The administrator summary is the active class list. Archived records
+      // (including corrected duplicate classes) stay out of it; a legitimate
+      // zero-pupil class is still active and therefore still listed.
+      const classes = await prisma.schoolClass.findMany({
+        where: { schoolId, isArchived: false },
         include: {
           classTeacherAssignments: {
             where: { endedAt: null },
@@ -3319,7 +3402,20 @@ export function createPrismaSchoolRepository(): SchoolRepository {
         orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
       })
 
-      return classes.map((cls) => {
+      const pupilCounts = await Promise.all(
+        classes.map((cls) =>
+          prisma.pupil.count({
+            where: {
+              schoolId,
+              currentClassId: cls.id,
+              status: 'ACTIVE',
+              enrollments: { some: { classId: cls.id, status: 'ACTIVE' } },
+            },
+          }),
+        ),
+      )
+
+      return classes.map((cls, index) => {
         const assignment = cls.classTeacherAssignments[0]
 
         return {
@@ -3331,6 +3427,7 @@ export function createPrismaSchoolRepository(): SchoolRepository {
             : null,
           subjectCount: cls.subjects.length,
           isArchived: cls.isArchived,
+          pupilCount: pupilCounts[index] ?? 0,
         }
       })
     },

@@ -843,6 +843,9 @@ function GeneralDashboard() {
                             Class teacher
                           </th>
                           <th scope="col" className="px-4 py-2.5 text-right">
+                            Pupils
+                          </th>
+                          <th scope="col" className="px-4 py-2.5 text-right">
                             Number of subjects
                           </th>
                           <th scope="col" className="px-4 py-2.5">
@@ -858,6 +861,9 @@ function GeneralDashboard() {
                             </td>
                             <td className="px-4 py-3 text-gradely-muted">
                               {item.classTeacherName ?? 'Unassigned'}
+                            </td>
+                            <td className="px-4 py-3 text-right font-semibold tabular-nums text-gradely-text">
+                              {item.pupilCount}
                             </td>
                             <td className="px-4 py-3 text-right font-semibold tabular-nums text-gradely-text">
                               {item.subjectCount}

@@ -115,6 +115,8 @@ export interface ClassRecord {
   sortOrder: number
   isArchived: boolean
   createdAt: Date
+  /** Pupils currently on roll: ACTIVE pupil + ACTIVE enrollment in this class. */
+  pupilCount: number
 }
 
 export interface ClassSubjectRecord {
@@ -140,6 +142,8 @@ export interface ClassSubjectCountRecord {
   classTeacherName: string | null
   subjectCount: number
   isArchived: boolean
+  /** Pupils currently on roll: ACTIVE pupil + ACTIVE enrollment in this class. */
+  pupilCount: number
 }
 
 /** A subject offered by the authenticated class teacher's own class. */

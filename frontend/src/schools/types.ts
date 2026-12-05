@@ -111,6 +111,7 @@ export interface SchoolClass {
   sortOrder: number
   isArchived: boolean
   createdAt: string
+  pupilCount: number
 }
 
 export interface ClassSubject {
@@ -131,6 +132,7 @@ export interface ClassSubjectCount {
   classTeacherName: string | null
   subjectCount: number
   isArchived: boolean
+  pupilCount: number
 }
 
 /** A subject offered by the authenticated class teacher's own class. */

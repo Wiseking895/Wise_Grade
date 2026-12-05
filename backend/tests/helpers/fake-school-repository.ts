@@ -112,6 +112,11 @@ function clean(value: string): string {
   return value.trim().replace(/\s+/g, ' ')
 }
 
+/** Mirrors the Prisma repository's case- and whitespace-insensitive class key. */
+function classKey(value: string): string {
+  return clean(value).toLowerCase()
+}
+
 /**
  * In-memory SchoolRepository for Phase 3 HTTP tests.
  *
@@ -229,6 +234,7 @@ export class FakeSchoolRepository implements SchoolRepository {
         sortOrder: item.sortOrder,
         isArchived: false,
         createdAt: new Date(),
+        pupilCount: 0,
       })
     }
 
@@ -354,6 +360,13 @@ export class FakeSchoolRepository implements SchoolRepository {
     const existing = this.peekRegistrationClass(schoolId, input)
 
     if (existing) {
+      if (existing.isArchived) {
+        throw new HttpError(
+          409,
+          'This class is archived and cannot be registered again',
+        )
+      }
+
       return existing
     }
 
@@ -373,6 +386,7 @@ export class FakeSchoolRepository implements SchoolRepository {
       sortOrder: template?.sortOrder ?? 0,
       isArchived: false,
       createdAt: new Date(),
+      pupilCount: 0,
     }
 
     this.classes.set(cls.id, cls)
@@ -409,8 +423,7 @@ export class FakeSchoolRepository implements SchoolRepository {
       [...this.classes.values()].find(
         (cls) =>
           cls.schoolId === schoolId &&
-          cls.academicYearId === null &&
-          cls.name === resolvedName,
+          classKey(cls.name) === classKey(resolvedName),
       ) ?? null
     )
   }
@@ -1330,6 +1343,21 @@ export class FakeSchoolRepository implements SchoolRepository {
   // Classes
   // -----------------------------------------------------------------------
 
+  private pupilsOnRoll(schoolId: string, classId: string): number {
+    return [...this.pupils.values()].filter(
+      (pupil) =>
+        pupil.schoolId === schoolId &&
+        pupil.currentClassId === classId &&
+        pupil.status === 'ACTIVE' &&
+        [...this.enrollments.values()].some(
+          (enrollment) =>
+            enrollment.pupilId === pupil.id &&
+            enrollment.classId === classId &&
+            enrollment.status === 'ACTIVE',
+        ),
+    ).length
+  }
+
   async listClasses(
     schoolId: string,
     options?: { includeArchived?: boolean; accessibleClassIds?: string[] },
@@ -1343,7 +1371,7 @@ export class FakeSchoolRepository implements SchoolRepository {
           options.accessibleClassIds.includes(cls.id),
       )
       .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name))
-      .map((cls) => ({ ...cls }))
+      .map((cls) => ({ ...cls, pupilCount: this.pupilsOnRoll(schoolId, cls.id) }))
   }
 
   async createClass(
@@ -1360,14 +1388,14 @@ export class FakeSchoolRepository implements SchoolRepository {
     const duplicate = [...this.classes.values()].some(
       (cls) =>
         cls.schoolId === schoolId &&
-        cls.name.toLowerCase() === name.toLowerCase() &&
-        cls.academicYearId === academicYearId,
+        !cls.isArchived &&
+        classKey(cls.name) === classKey(name),
     )
 
     if (duplicate) {
       throw new HttpError(
         409,
-        'A class with this name already exists for that academic year',
+        'This class already exists. You cannot create the same class twice.',
       )
     }
 
@@ -1381,6 +1409,7 @@ export class FakeSchoolRepository implements SchoolRepository {
       sortOrder: input.sortOrder ?? 0,
       isArchived: false,
       createdAt: new Date(),
+      pupilCount: 0,
     }
 
     this.classes.set(cls.id, cls)
@@ -1405,11 +1434,11 @@ export class FakeSchoolRepository implements SchoolRepository {
     const template = DEFAULT_CLASSES.find(
       (item) => item.name.toLowerCase() === name.toLowerCase(),
     )
+    const resolvedName = template?.name ?? name
     const existing = [...this.classes.values()].find(
       (cls) =>
         cls.schoolId === schoolId &&
-        cls.academicYearId === academicYearId &&
-        cls.name.toLowerCase() === (template?.name ?? name).toLowerCase(),
+        classKey(cls.name) === classKey(resolvedName),
     )
 
     if (existing?.isArchived) {
@@ -1442,11 +1471,12 @@ export class FakeSchoolRepository implements SchoolRepository {
         schoolId,
         academicYearId,
         academicYearName: year?.name ?? null,
-        name: template?.name ?? name,
+        name: resolvedName,
         level: input.level ?? template?.level ?? null,
         sortOrder: input.sortOrder ?? template?.sortOrder ?? 0,
         isArchived: false,
         createdAt: new Date(),
+        pupilCount: 0,
       }
 
     if (!existing) {
@@ -1621,19 +1651,21 @@ export class FakeSchoolRepository implements SchoolRepository {
       ? this.requireYear(schoolId, academicYearId)
       : null
 
-    if (input.name !== undefined || input.academicYearId !== undefined) {
+    const nextArchived = input.isArchived ?? cls.isArchived
+
+    if (!nextArchived) {
       const duplicate = [...this.classes.values()].some(
         (item) =>
           item.id !== classId &&
           item.schoolId === schoolId &&
-          item.name.toLowerCase() === name.toLowerCase() &&
-          item.academicYearId === academicYearId,
+          !item.isArchived &&
+          classKey(item.name) === classKey(name),
       )
 
       if (duplicate) {
         throw new HttpError(
           409,
-          'A class with this name already exists for that academic year',
+          'This class already exists. You cannot create the same class twice.',
         )
       }
     }
@@ -1667,8 +1699,8 @@ export class FakeSchoolRepository implements SchoolRepository {
       const exists = [...this.classes.values()].some(
         (cls) =>
           cls.schoolId === schoolId &&
-          cls.academicYearId === null &&
-          cls.name === item.name,
+          !cls.isArchived &&
+          classKey(cls.name) === classKey(item.name),
       )
 
       if (!exists) {
@@ -1683,6 +1715,7 @@ export class FakeSchoolRepository implements SchoolRepository {
           sortOrder: item.sortOrder,
           isArchived: false,
           createdAt: new Date(),
+          pupilCount: 0,
         })
       }
     }
@@ -1902,7 +1935,7 @@ export class FakeSchoolRepository implements SchoolRepository {
     schoolId: string,
   ): Promise<ClassSubjectCountRecord[]> {
     return [...this.classes.values()]
-      .filter((cls) => cls.schoolId === schoolId)
+      .filter((cls) => cls.schoolId === schoolId && !cls.isArchived)
       .sort(
         (a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name),
       )
@@ -1931,6 +1964,7 @@ export class FakeSchoolRepository implements SchoolRepository {
             : null,
           subjectCount,
           isArchived: cls.isArchived,
+          pupilCount: this.pupilsOnRoll(schoolId, cls.id),
         }
       })
   }

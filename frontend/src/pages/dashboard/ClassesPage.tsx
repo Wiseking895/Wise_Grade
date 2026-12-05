@@ -506,6 +506,9 @@ export default function ClassesPage() {
                   <th scope="col" className="px-4 py-3">
                     Academic year
                   </th>
+                  <th scope="col" className="px-4 py-3 text-right">
+                    Pupils
+                  </th>
                   <th scope="col" className="px-4 py-3">
                     Order
                   </th>
@@ -528,6 +531,9 @@ export default function ClassesPage() {
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap text-gradely-muted">
                       {cls.academicYearName ?? 'School-wide'}
+                    </td>
+                    <td className="px-4 py-3 text-right font-semibold tabular-nums text-gradely-text">
+                      {cls.pupilCount}
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap text-gradely-muted">
                       {cls.sortOrder}
