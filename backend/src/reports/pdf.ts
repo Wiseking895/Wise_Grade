@@ -34,6 +34,13 @@ const TOP = 28
 const BOTTOM = PAGE.height - 34
 const CONTENT_WIDTH = RIGHT - LEFT
 const REMARK_GAP = 8
+// Compact remark panel metrics. The label sits at the top, the value wraps
+// below it, and the panel height is the value's natural height plus these
+// fixed offsets, with `remarksMin` setting the floor for short content.
+const REMARK_LABEL_TOP = 2
+const REMARK_LABEL_HEIGHT = 8
+const REMARK_VALUE_TOP = 12
+const REMARK_VALUE_BOTTOM = 2
 
 const COLORS = {
   ink: '#111827',
@@ -93,28 +100,28 @@ const STANDARD_STYLE: ReportStyle = {
   pupilValueSize: 9,
   pupilLabelSize: 9,
   sectionHeadingSize: 10,
-  tableSize: 8.8,
-  tableHeaderSize: 8,
+  tableSize: 12.32,
+  tableHeaderSize: 11.2,
   remarkSize: 8.6,
   remarkLabelSize: 7.4,
-  gradingSize: 8.6,
+  gradingSize: 11.18,
   footerSize: 7.2,
   metaSize: 8,
-  rowPadding: 3.5,
-  sectionGap: 8,
-  headerGap: 10,
+  rowPadding: 2.5,
+  sectionGap: 6,
+  headerGap: 6,
   logoWidth: 132,
   logoHeight: 76,
   photoWidth: 96.72,
   photoHeight: 118.56,
   pupilInfoMin: 80,
-  academicTitleHeight: 18,
-  columnHeaderHeight: 30,
-  summaryHeight: 38,
-  remarksMin: 84.3,
-  signatureHeight: 64,
-  gradingHeader: 20,
-  gradingRow: 13,
+  academicTitleHeight: 16,
+  columnHeaderHeight: 38,
+  summaryHeight: 32,
+  remarksMin: 34,
+  signatureHeight: 52,
+  gradingHeader: 22,
+  gradingRow: 16,
 }
 
 const COMPACT_STYLE: ReportStyle = {
@@ -142,7 +149,7 @@ const COMPACT_STYLE: ReportStyle = {
   academicTitleHeight: 16,
   columnHeaderHeight: 26,
   summaryHeight: 34,
-  remarksMin: 66,
+  remarksMin: 26,
   signatureHeight: 52,
   gradingHeader: 17,
   gradingRow: 11.5,
@@ -172,7 +179,7 @@ const DENSE_STYLE: ReportStyle = {
   academicTitleHeight: 14,
   columnHeaderHeight: 23,
   summaryHeight: 30,
-  remarksMin: 56,
+  remarksMin: 22,
   signatureHeight: 48,
   gradingHeader: 15,
   gradingRow: 10.5,
@@ -204,9 +211,9 @@ const EXTREME_STYLE: ReportStyle = {
   columnHeaderHeight: 20,
   summaryHeight: 27,
   // The extreme profile now renders four remark panels (teacher, attitude,
-  // interest, conduct) in a 2x2 grid, so its minimum panel height is slightly
-  // lower to keep the largest realistic subject list on one A4 page.
-  remarksMin: 42,
+  // interest, conduct) in a 2x2 grid. The compact remark floor keeps the
+  // largest realistic subject list on one A4 page.
+  remarksMin: 18,
   signatureHeight: 42,
   gradingHeader: 13,
   gradingRow: 9.5,
@@ -619,11 +626,11 @@ function measurePupilInformation(
         ['ACADEMIC YEAR', display(snapshot.academicYear.name)],
         ['TERM', display(snapshot.academicTerm.name)],
         ['CLASS POSITION', display(snapshot.document.classPositionDisplay)],
-        ['NUMBER ON ROLL', display(snapshot.document.numberOnRoll)],
       ],
     },
     {
       rows: [
+        ['NUMBER ON ROLL', display(snapshot.document.numberOnRoll)],
         ['CLOSING DATE', formatDate(snapshot.document.closingDate)],
         ['REOPENING DATE', formatDate(snapshot.document.reopeningDate)],
       ],
@@ -742,8 +749,8 @@ function measureRemarksHeight(
   )
 
   return (
-    Math.max(style.remarksMin, rowOne + 17) +
-    Math.max(style.remarksMin, rowTwo + 17) +
+    Math.max(style.remarksMin, rowOne + REMARK_VALUE_TOP + REMARK_VALUE_BOTTOM) +
+    Math.max(style.remarksMin, rowTwo + REMARK_VALUE_TOP + REMARK_VALUE_BOTTOM) +
     4
   )
 }
@@ -896,7 +903,7 @@ function planLayout(state: RenderState): LayoutPlan {
     const plan = measureLayout(state, style)
 
     if (plan.totalHeight <= plan.availableHeight) {
-      return plan
+      return expandToFill(state, plan)
     }
 
     smallest = plan
@@ -907,6 +914,39 @@ function planLayout(state: RenderState): LayoutPlan {
     requiredHeight: smallest?.totalHeight ?? 0,
     availableHeight: smallest?.availableHeight ?? 0,
   })
+}
+
+/**
+ * Spreads unused vertical space so a report with few subjects still occupies
+ * most of the page instead of leaving a large blank strip above the footer.
+ *
+ * The absorbed space is divided between the inter-section gaps and the subject
+ * row padding, so the report stays balanced and typography is never shrunk.
+ * The per-slot growth is capped so an unusually short report does not gain
+ * awkward oversized gaps.
+ */
+function expandToFill(state: RenderState, base: LayoutPlan): LayoutPlan {
+  const slack = base.availableHeight - base.totalHeight
+  const gutter = base.availableHeight * 0.03
+  const absorb = Math.max(0, slack - gutter)
+
+  if (absorb < 4) {
+    return base
+  }
+
+  const gapCount = 6
+  const rowCount = Math.max(1, state.snapshot.academic.subjects.length)
+  const perSlot = Math.min(absorb / (gapCount + rowCount), 5)
+
+  const expanded: ReportStyle = {
+    ...base.style,
+    sectionGap: base.style.sectionGap + perSlot,
+    rowPadding: base.style.rowPadding + perSlot / 2,
+  }
+
+  const plan = measureLayout(state, expanded)
+
+  return plan.totalHeight <= plan.availableHeight ? plan : base
 }
 
 function drawSchoolHeader(state: RenderState, style: ReportStyle): number {
@@ -1505,7 +1545,9 @@ function drawRemarks(
         width - 8,
         1,
       ),
-    ) + 17,
+    ) +
+      REMARK_VALUE_TOP +
+      REMARK_VALUE_BOTTOM,
   )
   const rowTwoHeight = Math.max(
     style.remarksMin,
@@ -1526,7 +1568,9 @@ function drawRemarks(
         width - 8,
         1,
       ),
-    ) + 17,
+    ) +
+      REMARK_VALUE_TOP +
+      REMARK_VALUE_BOTTOM,
   )
 
   const boxes: Array<{ label: string; value: string }> = [
@@ -1551,18 +1595,18 @@ function drawRemarks(
       .font(state.fontBold)
       .fontSize(style.remarkLabelSize)
       .fillColor(COLORS.ink)
-      .text(box.label, x + 4, y + 3, {
+      .text(box.label, x + 4, y + REMARK_LABEL_TOP, {
         width: width - 8,
-        height: 9,
+        height: REMARK_LABEL_HEIGHT,
         ellipsis: true,
       })
     doc
       .font(state.fontRegular)
       .fontSize(style.remarkSize)
       .fillColor(COLORS.ink)
-      .text(box.value, x + 4, y + 14, {
+      .text(box.value, x + 4, y + REMARK_VALUE_TOP, {
         width: width - 8,
-        height: height - 17,
+        height: height - REMARK_VALUE_TOP - REMARK_VALUE_BOTTOM,
         lineGap: 1,
       })
   })

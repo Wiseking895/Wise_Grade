@@ -14,21 +14,21 @@ export const REPORT_SECTIONS = [
 export type ReportSection = (typeof REPORT_SECTIONS)[number]
 
 export const ACADEMIC_COLUMNS = [
-  { key: 'subject', label: 'SUBJECT', widthRatio: 0.22 },
-  { key: 'classScore', label: 'CLASS SCORE', widthRatio: 0.145 },
-  { key: 'examScore', label: 'EXAMS SCORE', widthRatio: 0.17 },
-  { key: 'totalScore', label: 'TOTAL SCORE', widthRatio: 0.135 },
-  { key: 'subjectPosition', label: 'POSITION', widthRatio: 0.105 },
+  { key: 'subject', label: 'SUBJECT', widthRatio: 0.19 },
+  { key: 'classScore', label: 'CLASS SCORE', widthRatio: 0.148 },
+  { key: 'examScore', label: 'EXAMS SCORE', widthRatio: 0.16 },
+  { key: 'totalScore', label: 'TOTAL SCORE', widthRatio: 0.15 },
+  { key: 'subjectPosition', label: 'POSITION', widthRatio: 0.115 },
   { key: 'grade', label: 'GRADE', widthRatio: 0.085 },
-  { key: 'remark', label: 'REMARK', widthRatio: 0.14 },
+  { key: 'remark', label: 'REMARK', widthRatio: 0.152 },
 ] as const
 
 export type AcademicColumnKey = (typeof ACADEMIC_COLUMNS)[number]['key']
 
 export const PUPIL_INFO_BLOCKS = [
   ['PUPIL NAME', 'INDEX / ADMISSION NUMBER', 'CLASS'],
-  ['ACADEMIC YEAR', 'TERM', 'CLASS POSITION', 'NUMBER ON ROLL'],
-  ['CLOSING DATE', 'REOPENING DATE'],
+  ['ACADEMIC YEAR', 'TERM', 'CLASS POSITION'],
+  ['NUMBER ON ROLL', 'CLOSING DATE', 'REOPENING DATE'],
 ] as const
 
 export const SUMMARY_CELLS = [

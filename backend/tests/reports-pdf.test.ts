@@ -674,6 +674,8 @@ describe('report PDF rendering', () => {
     expect(summaryHeading.y).toBeLessThan(academicHeading.y)
 
     // Every academic column heading is a single horizontal line at one size.
+    // PDF.js can merge adjacent runs on that line into one item, so assert on
+    // the concatenated header text rather than individual items.
     const headings = [
       'SUBJECT',
       'CLASS SCORE',
@@ -683,32 +685,35 @@ describe('report PDF rendering', () => {
       'GRADE',
       'REMARK',
     ]
-    const headingItems = headings.map((heading) => {
-      const item = items.find(
-        (entry) =>
-          entry.text.trim() === heading && entry.y < academicHeading.y,
-      )
-      expect(item, heading).toBeDefined()
-      expect(item!.fontSize).toBeCloseTo(8, 1)
-      expect(item!.fontName).toBe(boldFont)
-      return item!
-    })
-    expect(new Set(headingItems.map((item) => item.y.toFixed(2))).size).toBe(1)
+    const subjectHeading = items.find(
+      (entry) => entry.text.trim() === 'SUBJECT',
+    )!
+    expect(subjectHeading).toBeDefined()
+    const headingBaseline = subjectHeading.y
+    const headingLine = items.filter(
+      (entry) =>
+        Math.abs(entry.y - headingBaseline) < 0.5 && entry.fontSize > 10.9,
+    )
+    const headingText = headingLine.map((entry) => entry.text.trim()).join(' ')
+
+    for (const heading of headings) {
+      expect(headingText, heading).toContain(heading)
+    }
+    for (const entry of headingLine) {
+      if (entry.text.trim() === '') continue
+      expect(entry.fontSize).toBeCloseTo(11.2, 1)
+      expect(entry.fontName).toBe(boldFont)
+    }
 
     // The weighting labels stay on the line below their score headings.
-    const percentageItems = ['(60.00%)', '(40.00%)', '(100%)'].map(
-      (label) => {
-        const item = items.find(
-          (entry) => entry.text.trim() === label && entry.y < academicHeading.y,
-        )
-        expect(item, label).toBeDefined()
-        expect(item!.fontSize).toBeCloseTo(8, 1)
-        return item!
-      },
-    )
-    for (const [index, percentage] of percentageItems.entries()) {
-      expect(percentage.y).toBeLessThan(headingItems[index + 1]!.y)
-      expect(percentage.y).toBeGreaterThan(headingItems[index + 1]!.y - 20)
+    for (const label of ['(60.00%)', '(40.00%)', '(100%)']) {
+      const item = items.find(
+        (entry) => entry.text.trim() === label && entry.y < headingBaseline,
+      )
+      expect(item, label).toBeDefined()
+      expect(item!.fontSize).toBeCloseTo(11.2, 1)
+      expect(item!.y).toBeLessThan(headingBaseline)
+      expect(item!.y).toBeGreaterThan(headingBaseline - 26)
     }
 
     // Body cells remain at the academic table size.
@@ -721,8 +726,8 @@ describe('report PDF rendering', () => {
     expect(academicCells.length).toBeGreaterThan(10)
     for (const item of academicCells) {
       if (item.text.trim() === '') continue
-      // Subject table body text stays inside the required 8–9pt semibold range.
-      expect(item.fontSize).toBeCloseTo(8.8, 1)
+      // Subject table body text stays at the enlarged academic table size.
+      expect(item.fontSize).toBeCloseTo(12.32, 1)
       expect(item.fontName).toBe(boldFont)
     }
 
@@ -731,9 +736,9 @@ describe('report PDF rendering', () => {
     const bandRemark = items.find(
       (item) => item.text.trim() === 'Excellent' && item.y < grading.y,
     )!
-    expect(grading.fontSize).toBeCloseTo(8.6, 1)
-    expect(band.fontSize).toBeCloseTo(8.6, 1)
-    expect(bandRemark.fontSize).toBeCloseTo(8.6, 1)
+    expect(grading.fontSize).toBeCloseTo(11.18, 1)
+    expect(band.fontSize).toBeCloseTo(11.18, 1)
+    expect(bandRemark.fontSize).toBeCloseTo(11.18, 1)
     expect(band.fontName).toBe(boldFont)
     expect(bandRemark.fontName).toBe(boldFont)
 
@@ -785,11 +790,12 @@ describe('report PDF rendering', () => {
     expect(shortPanels.length).toBeGreaterThanOrEqual(2)
     const shortHeight = shortPanels[0]!.height
     expect(Math.abs(shortPanels[1]!.height - shortHeight)).toBeLessThan(0.5)
-    // The previous design rendered roughly 281pt; the new panels are about 30%
-    // of that, i.e. a reduction of roughly 70%.
-    expect(shortHeight).toBeGreaterThan(75)
-    expect(shortHeight).toBeLessThanOrEqual(95)
-    expect(shortHeight / 281).toBeLessThanOrEqual(0.34)
+    // The previous compact panels used a ~84pt floor for a single line of text;
+    // the requirement reduces that by roughly 60%, so a short panel now sits
+    // near 34pt (about 40% of the old height).
+    expect(shortHeight).toBeGreaterThan(28)
+    expect(shortHeight).toBeLessThanOrEqual(40)
+    expect(shortHeight / 84.3).toBeLessThanOrEqual(0.5)
 
     const longRemark = [
       'This pupil has worked with steady concentration throughout the term.',
@@ -840,8 +846,8 @@ describe('report PDF rendering', () => {
       (box) =>
         box.width > 255 &&
         box.width < 268 &&
-        box.height > 75 &&
-        box.height <= 95,
+        box.height > 25 &&
+        box.height <= 45,
     )
     const panel = panels[panels.length - 1]!
     const printedName = items.find(
@@ -896,5 +902,152 @@ describe('report PDF rendering', () => {
         expect(text).toContain(row.remark)
       }
     }
+  })
+
+  it('places NUMBER ON ROLL above the closing and reopening dates in the same column', async () => {
+    const result = await renderReportPdf(snapshotFor(), {}, { released: true })
+    const items = (await extractPdfTextItems(result.data))[0]!
+
+    const numberOnRoll = items.find((item) => item.text.trim() === 'NUMBER ON ROLL')!
+    const closingDate = items.find((item) => item.text.trim() === 'CLOSING DATE')!
+    const reopeningDate = items.find((item) => item.text.trim() === 'REOPENING DATE')!
+
+    expect(numberOnRoll).toBeDefined()
+    expect(closingDate).toBeDefined()
+    expect(reopeningDate).toBeDefined()
+
+    // All three labels share the same right-hand column.
+    expect(numberOnRoll.x).toBeCloseTo(closingDate.x, 0)
+    expect(numberOnRoll.x).toBeCloseTo(reopeningDate.x, 0)
+
+    // NUMBER ON ROLL sits above CLOSING DATE, which sits above REOPENING DATE.
+    expect(numberOnRoll.y).toBeGreaterThan(closingDate.y)
+    expect(closingDate.y).toBeGreaterThan(reopeningDate.y)
+  })
+
+  it('enlarges the subject results table by ~40% for a five-subject class', async () => {
+    const subjects = Array.from({ length: 5 }, (_, index) => ({
+      id: `five-${index}`,
+      name: ['Mathematics', 'English Language', 'Integrated Science', 'Social Studies', 'Computing'][index]!,
+      sortOrder: index,
+    }))
+    const scores = Object.fromEntries(
+      subjects.map((subject, index) => [subject.id, `${70 + (index % 25)}.00`]),
+    )
+    const data = makeReportData({
+      subjects,
+      pupils: [{ ...DEFAULT_PUPILS[0]!, scores }],
+    })
+    const result = await renderReportPdf(snapshotFor(data), {}, { released: true })
+    const items = (await extractPdfTextItems(result.data))[0]!
+
+    // A five-subject report still uses the enlarged standard table size.
+    const mathematics = items.find((item) => item.text.trim() === 'Mathematics')!
+    const subjectHeading = items.find((item) => item.text.trim() === 'SUBJECT')!
+    expect(mathematics.fontSize).toBeCloseTo(12.32, 1)
+    expect(subjectHeading.fontSize).toBeCloseTo(11.2, 1)
+
+    const grading = items.find((item) => item.text.includes('GRADING SCALE'))!
+    expect(grading.fontSize).toBeCloseTo(11.18, 1)
+
+    expect(result.pageCount).toBe(1)
+  })
+
+  it('fits a nine-subject class on one page while retaining the enlarged table', async () => {
+    const subjects = Array.from({ length: 9 }, (_, index) => ({
+      id: `nine-${index}`,
+      name: `Subject ${index + 1}`,
+      sortOrder: index,
+    }))
+    const scores = Object.fromEntries(
+      subjects.map((subject, index) => [subject.id, `${70 + (index % 25)}.00`]),
+    )
+    const data = makeReportData({
+      subjects,
+      pupils: [{ ...DEFAULT_PUPILS[0]!, scores }],
+    })
+    const result = await renderReportPdf(snapshotFor(data), {}, { released: true })
+    const items = (await extractPdfTextItems(result.data))[0]!
+
+    // Nine subjects must still fit on one page without falling back to a
+    // shrunken table.
+    expect(result.pageCount).toBe(1)
+    const cell = items.find((item) => item.text.trim() === 'Subject 1')!
+    expect(cell.fontSize).toBeCloseTo(12.32, 1)
+  })
+
+  it('fits a larger subject list on one page without clipping or spilling', async () => {
+    // A larger-than-nine class scales down only as much as needed to stay on a
+    // single sheet; nothing may be cut off or pushed past the page edge.
+    const subjects = Array.from({ length: 15 }, (_, index) => ({
+      id: `fifteen-${index}`,
+      name: ['Mathematics', 'English Language', 'Integrated Science', 'Social Studies', 'Religious and Moral Education', 'Ghanaian Language', 'Creative Arts', 'Computing', 'French', 'Physical Education', 'Career Technology', 'Music and Dance', 'History', 'Geography', 'Basic Design and Technology'][index]!,
+      sortOrder: index,
+    }))
+    const scores = Object.fromEntries(
+      subjects.map((subject, index) => [subject.id, `${60 + (index % 35)}.00`]),
+    )
+    const data = makeReportData({
+      subjects,
+      pupils: [{ ...DEFAULT_PUPILS[0]!, scores }],
+    })
+    const result = await renderReportPdf(snapshotFor(data), {}, { released: true })
+    const loaded = await PDFDocument.load(result.data)
+    const items = (await extractPdfTextItems(result.data))[0]!
+    const boxes = (await extractPdfBoxes(result.data))[0]!
+
+    expect(result.pageCount).toBe(1)
+    expect(loaded.getPageCount()).toBe(1)
+
+    // The final subject and every section remain inside the A4 canvas.
+    const text = await extractPdfText(result.data)
+    expect(text).toContain('Basic Design and Technology')
+    expect(text).toContain('GRADING SCALE')
+
+    for (const item of items) {
+      expect(item.x).toBeGreaterThanOrEqual(0)
+      expect(item.x).toBeLessThanOrEqual(595.28)
+      expect(item.y).toBeGreaterThanOrEqual(0)
+      expect(item.y).toBeLessThanOrEqual(841.89)
+    }
+    for (const box of boxes) {
+      if (box.height > 700) continue // full-page outer border
+      expect(box.x + box.width).toBeLessThanOrEqual(595.29)
+      expect(box.y + box.height).toBeLessThanOrEqual(841.9)
+    }
+  })
+
+  it('grows long subject names and remarks without truncation on one page', async () => {
+    const subjects = Array.from({ length: 9 }, (_, index) => ({
+      id: `long-nine-${index}`,
+      name:
+        index % 2 === 0
+          ? `Subject ${index + 1}`
+          : `Subject Number ${index + 1} with a descriptive name`,
+      sortOrder: index,
+    }))
+    const scores = Object.fromEntries(
+      subjects.map((subject, index) => [subject.id, `${70 + (index % 25)}.00`]),
+    )
+    const data = makeReportData({
+      subjects,
+      pupils: [
+        {
+          ...DEFAULT_PUPILS[0]!,
+          scores,
+          teacherRemarks:
+            'A thoughtful and persistent learner who contributes mature ideas to class discussion and whose written accuracy has improved across the term.',
+          attitude: 'Respectful, cooperative and consistently well prepared for lessons.',
+          conduct: 'Well behaved and courteous towards peers and staff.',
+          interest: 'Shows keen interest in practical and creative activities.',
+        },
+      ],
+    })
+    const result = await renderReportPdf(snapshotFor(data), {}, { released: true })
+    const text = (await extractPdfText(result.data)).replace(/\s+/g, ' ')
+
+    expect(result.pageCount).toBe(1)
+    expect(text).toContain('contributes mature ideas')
+    expect(text).toContain('Shows keen interest')
   })
 })

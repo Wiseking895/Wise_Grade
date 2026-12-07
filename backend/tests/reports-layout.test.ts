@@ -45,13 +45,16 @@ describe('report layout contract', () => {
       'INDEX / ADMISSION NUMBER',
       'CLASS',
     ])
+    // NUMBER ON ROLL now sits above the closing and reopening dates, so the
+    // middle block holds the year, term and class position while the date block
+    // gains the roll count as its leading field.
     expect(PUPIL_INFO_BLOCKS[1]).toEqual([
       'ACADEMIC YEAR',
       'TERM',
       'CLASS POSITION',
-      'NUMBER ON ROLL',
     ])
     expect(PUPIL_INFO_BLOCKS[2]).toEqual([
+      'NUMBER ON ROLL',
       'CLOSING DATE',
       'REOPENING DATE',
     ])
