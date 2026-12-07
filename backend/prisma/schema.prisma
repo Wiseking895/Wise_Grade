@@ -121,6 +121,9 @@ model School {
   // Class-teacher managed subject-teacher activation invitations.
   subjectTeacherInvitations SubjectTeacherInvitation[]
 
+  // External Printer Access grants issued by a school administrator.
+  printerAccessGrants PrinterAccessGrant[]
+
   // Phase 6A: billing and payments.
   invoices             SchoolInvoice[]
   invoicePupils        InvoicePupil[]
@@ -219,6 +222,10 @@ model User {
   notificationsRead  PlatformNotification[] @relation("PlatformNotificationReadBy")
   paymentsReconciled Payment[]              @relation("PaymentReconciledBy")
 
+  // External Printer Access grants created and revoked by this user.
+  printerAccessGrantsCreated PrinterAccessGrant[] @relation("PrinterGrantCreator")
+  printerAccessGrantsRevoked PrinterAccessGrant[] @relation("PrinterGrantRevoker")
+
   @@index([isActive])
   @@index([isPlatformAdmin])
   @@index([lockedUntil])
@@ -313,6 +320,9 @@ model AcademicYear {
   // Phase 6A links.
   invoices SchoolInvoice[]
 
+  // External Printer Access grants for this academic year.
+  printerAccessGrants PrinterAccessGrant[]
+
   @@unique([schoolId, name])
   @@index([schoolId, isCurrent])
   @@index([schoolId, isArchived])
@@ -380,6 +390,9 @@ model AcademicTerm {
 
   // Phase 6A links.
   invoices SchoolInvoice[]
+
+  // External Printer Access grants for this term.
+  printerAccessGrants PrinterAccessGrant[]
 
   @@unique([academicYearId, name])
   @@unique([academicYearId, sequence])
@@ -2073,5 +2086,69 @@ model PlatformReauthGrant {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, purpose, expiresAt])
+  @@index([expiresAt])
+}
+
+/// External Printer Access. A grant authorizes a named external printer to view,
+/// print and download only the released report cards of one school term.
+///
+/// Only the SHA-256 hash of the access code is stored. The raw code is returned
+/// exactly once at creation (or reissue) and can never be recovered afterwards,
+/// so a lost code is rotated rather than persisted in plaintext.
+model PrinterAccessGrant {
+  id String @id @default(uuid()) @db.Uuid
+
+  schoolId        String @db.Uuid
+  academicYearId  String @db.Uuid
+  academicTermId  String @db.Uuid
+  createdByUserId String @db.Uuid
+
+  /// Optional shop/printer label shown to the administrator and the printer.
+  printerName String? @db.VarChar(120)
+
+  /// SHA-256 of the normalized access code. Unique so one code maps to one grant.
+  accessCodeHash String @unique @db.VarChar(64)
+
+  expiresAt       DateTime
+  revokedAt       DateTime?
+  revokedByUserId String?   @db.Uuid
+  lastAccessedAt  DateTime?
+  accessCount     Int       @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  school       School       @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  academicYear AcademicYear @relation(fields: [academicYearId], references: [id], onDelete: Cascade)
+  academicTerm AcademicTerm @relation(fields: [academicTermId], references: [id], onDelete: Cascade)
+  createdBy    User         @relation("PrinterGrantCreator", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  revokedBy    User?        @relation("PrinterGrantRevoker", fields: [revokedByUserId], references: [id], onDelete: SetNull)
+
+  sessions PrinterAccessSession[]
+
+  @@index([schoolId, academicTermId, revokedAt])
+  @@index([schoolId, expiresAt])
+  @@index([academicTermId])
+}
+
+/// Restricted printer session. Revocable so revoking a grant (or rotating its
+/// code) invalidates every existing printer session immediately. Only the
+/// SHA-256 hash of the opaque cookie token is stored.
+model PrinterAccessSession {
+  id String @id @default(uuid()) @db.Uuid
+
+  grantId String @db.Uuid
+
+  tokenHash  String    @unique @db.VarChar(64)
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  lastUsedAt DateTime  @default(now())
+  ipAddress  String?   @db.VarChar(45)
+  userAgent  String?   @db.VarChar(512)
+  createdAt  DateTime  @default(now())
+
+  grant PrinterAccessGrant @relation(fields: [grantId], references: [id], onDelete: Cascade)
+
+  @@index([grantId, revokedAt])
   @@index([expiresAt])
 }

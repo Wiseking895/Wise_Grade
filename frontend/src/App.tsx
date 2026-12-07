@@ -57,6 +57,7 @@ import PlatformSecurityPage from './pages/platform/PlatformSecurityPage'
 import PlatformSettingsPage from './pages/platform/PlatformSettingsPage'
 import RegisterSchoolPage from './pages/RegisterSchoolPage'
 import AccessCodePage from './pages/AccessCodePage'
+import PrinterAccessPage from './pages/PrinterAccessPage'
 import ChangePasswordPage from './pages/ChangePasswordPage'
 import VerifyEmailPage from './pages/VerifyEmailPage'
 import ForgotPasswordPage from './pages/ForgotPasswordPage'
@@ -91,6 +92,7 @@ function AppContent() {
           <Route path="/" element={<PlaceholderPage />} />
           <Route path="/login" element={<LoginPage />} />
           <Route path="/access-code" element={<AccessCodePage />} />
+          <Route path="/printer-access" element={<PrinterAccessPage />} />
           <Route path="/verify-email" element={<VerifyEmailPage />} />
           <Route path="/change-password" element={<ChangePasswordPage />} />
           <Route path="/forgot-password" element={<ForgotPasswordPage />} />

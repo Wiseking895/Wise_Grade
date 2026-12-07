@@ -39,6 +39,14 @@ import {
 } from './routes/assessments.js'
 import { createReportsRouter } from './routes/reports.js'
 import {
+  createPrinterRouter,
+  type PrinterRouterOptions,
+} from './routes/printer.js'
+import { createPrinterGrantsRouter } from './routes/printer-grants.js'
+import type { PrinterAccessRepository } from './printer/repository.js'
+import { createPrismaPrinterAccessRepository } from './printer/prisma-repository.js'
+import { PrinterAccessService } from './printer/service.js'
+import {
   createPlatformReportsRouter,
   type PlatformReportsRouterOptions,
 } from './routes/report-release.js'
@@ -118,6 +126,10 @@ export interface AppOptions {
   reportReleaseService?: ReportReleaseService
   reportWorkflowService?: ReportWorkflowService
   platformReportRateLimits?: PlatformReportsRouterOptions
+  /** Injectable External Printer Access persistence/service for HTTP tests. */
+  printerAccessRepository?: PrinterAccessRepository
+  printerAccessService?: PrinterAccessService
+  printerAccessRateLimit?: PrinterRouterOptions['accessRateLimit']
   /** Injectable Phase 6A persistence, private storage and payment provider. */
   billingRepository?: BillingRepository
   billingStorage?: StorageAdapter
@@ -190,6 +202,15 @@ export function createApp(options: AppOptions = {}): Express {
   const reportService =
     options.reportService ??
     new ReportService({ repository: reportRepository, storage: reportStorage })
+  const printerAccessRepository =
+    options.printerAccessRepository ?? createPrismaPrinterAccessRepository()
+  const printerAccessService =
+    options.printerAccessService ??
+    new PrinterAccessService(
+      printerAccessRepository,
+      reportService,
+      reportStorage,
+    )
   const reportReleaseRepository =
     options.reportReleaseRepository ?? createPrismaReportReleaseRepository()
   const reportReleaseService =
@@ -390,6 +411,23 @@ export function createApp(options: AppOptions = {}): Express {
     createSchoolCalendarRouter(
       authRepository,
       calendarService,
+      allowedOrigins,
+    ),
+  )
+  app.use(
+    '/api/printer',
+    createPrinterRouter(
+      printerAccessService,
+      printerAccessRepository,
+      allowedOrigins,
+      { accessRateLimit: options.printerAccessRateLimit },
+    ),
+  )
+  app.use(
+    '/api/schools',
+    createPrinterGrantsRouter(
+      authRepository,
+      printerAccessService,
       allowedOrigins,
     ),
   )

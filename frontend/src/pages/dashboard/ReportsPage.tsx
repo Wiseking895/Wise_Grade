@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
+import ExternalPrinterPanel from '../../components/ExternalPrinterPanel'
 import {
   Badge,
   Button,
@@ -24,6 +25,11 @@ import {
   Panel,
   SelectField,
 } from '../../components/ui'
+import {
+  downloadBlob,
+  openBlobForPrint,
+  openPrintWindow,
+} from '../../lib/download'
 import { formatDateTime } from '../../lib/format'
 import { useSchool } from '../../schools/use-school'
 import {
@@ -92,53 +98,8 @@ function activeRequest(
   )
 }
 
-function downloadBlob(blob: Blob, fileName: string) {
-  const url = URL.createObjectURL(blob)
-  const anchor = document.createElement('a')
-  anchor.href = url
-  anchor.download = fileName
-  document.body.appendChild(anchor)
-  anchor.click()
-  anchor.remove()
-  URL.revokeObjectURL(url)
-}
-
-function openPrintWindow(): Window | null {
-  const opened = window.open('', '_blank')
-  if (opened) {
-    try {
-      opened.opener = null
-    } catch {
-      // Cross-origin windows may reject the assignment; the tab still opened.
-    }
-  }
-  return opened
-}
-
-function openBlobForPrint(blob: Blob, target?: Window | null) {
-  const url = URL.createObjectURL(blob)
-  // A tab opened synchronously by the click keeps the browser's popup
-  // allowance. When there is no pre-opened target, fall back to opening here
-  // and detect a blocked popup without using `noopener` (which makes
-  // window.open return null even on success).
-  const opened = target ?? window.open(url, '_blank')
-  if (opened !== null && target) {
-    opened.location.href = url
-  }
-  if (opened) {
-    try {
-      opened.opener = null
-    } catch {
-      // Cross-origin windows may reject the assignment; the tab still opened.
-    }
-  }
-  // Revoke after the new tab has had a chance to load the document.
-  window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
-  return opened !== null
-}
-
 export default function ReportsPage() {
-  const { schoolId } = useSchool()
+  const { schoolId, school } = useSchool()
   const {
     options,
     selected,
@@ -171,6 +132,9 @@ export default function ReportsPage() {
   const [bulkNotice, setBulkNotice] = useState<string | null>(null)
   const [exclusionsOpen, setExclusionsOpen] = useState(false)
   const [confirmArchiveOpen, setConfirmArchiveOpen] = useState(false)
+  const [printLocation, setPrintLocation] = useState<'school' | 'external'>(
+    'school',
+  )
 
   useEffect(() => {
     if (!schoolId || !selected) {
@@ -762,6 +726,87 @@ export default function ReportsPage() {
         />
       )}
 
+      <Panel>
+        <fieldset>
+          <legend className="text-base font-bold text-gradely-text">
+            Where will these reports be printed?
+          </legend>
+          <p className="mt-1 max-w-2xl text-xs leading-relaxed text-gradely-muted">
+            Choose how the released reports for{' '}
+            {selected?.label ?? 'this term'} should be handled. Printing at
+            school keeps the existing print and download actions. Using an
+            external printer creates a temporary, revocable access code for a
+            trusted print shop.
+          </p>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2">
+            <label
+              className={`flex cursor-pointer items-start gap-3 rounded-2xl border p-4 transition-colors ${
+                printLocation === 'school'
+                  ? 'border-gradely-navy/40 bg-gradely-blue/5'
+                  : 'border-slate-200 bg-white hover:border-slate-300'
+              }`}
+            >
+              <input
+                type="radio"
+                name="print-location"
+                value="school"
+                checked={printLocation === 'school'}
+                onChange={() => setPrintLocation('school')}
+                className="mt-1 size-4 accent-gradely-navy"
+              />
+              <span>
+                <span className="flex items-center gap-2 text-sm font-bold text-gradely-text">
+                  <Printer aria-hidden="true" className="size-4" />
+                  Print at School
+                </span>
+                <span className="mt-0.5 block text-xs leading-relaxed text-gradely-muted">
+                  Print or download the reports here, signed in as a school
+                  administrator.
+                </span>
+              </span>
+            </label>
+            <label
+              className={`flex cursor-pointer items-start gap-3 rounded-2xl border p-4 transition-colors ${
+                printLocation === 'external'
+                  ? 'border-gradely-navy/40 bg-gradely-blue/5'
+                  : 'border-slate-200 bg-white hover:border-slate-300'
+              }`}
+            >
+              <input
+                type="radio"
+                name="print-location"
+                value="external"
+                checked={printLocation === 'external'}
+                onChange={() => setPrintLocation('external')}
+                className="mt-1 size-4 accent-gradely-navy"
+              />
+              <span>
+                <span className="flex items-center gap-2 text-sm font-bold text-gradely-text">
+                  <FileText aria-hidden="true" className="size-4" />
+                  Use an External Printer
+                </span>
+                <span className="mt-0.5 block text-xs leading-relaxed text-gradely-muted">
+                  Share a one-time access code with a print shop. It can be
+                  revoked at any time and expires automatically.
+                </span>
+              </span>
+            </label>
+          </div>
+        </fieldset>
+      </Panel>
+
+      {printLocation === 'external' && schoolId && selected ? (
+        <ExternalPrinterPanel
+          schoolId={schoolId}
+          schoolName={school?.name ?? 'your school'}
+          academicYearId={selected.yearId}
+          academicTermId={selected.termId}
+          termLabel={selected.label}
+          readyCount={plan?.included.length ?? 0}
+          excludedCount={plan?.excluded.length ?? 0}
+        />
+      ) : null}
+
       <Panel className="overflow-hidden p-0 sm:p-0">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <div>
@@ -791,8 +836,9 @@ export default function ReportsPage() {
           </div>
         </div>
 
-        <div className="border-b border-slate-200 bg-gradely-blue/5 px-4 py-4 sm:px-5">
-          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+        {printLocation === 'school' ? (
+          <div className="border-b border-slate-200 bg-gradely-blue/5 px-4 py-4 sm:px-5">
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
             <div className="min-w-0">
               <p className="text-sm font-bold text-gradely-text">
                 Bulk report actions
@@ -875,7 +921,8 @@ export default function ReportsPage() {
               {bulkNotice}
             </p>
           ) : null}
-        </div>
+          </div>
+        ) : null}
 
         {loading || termsLoading ? (
           <div className="p-5">

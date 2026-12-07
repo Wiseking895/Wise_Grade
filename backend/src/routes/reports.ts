@@ -2,7 +2,6 @@ import {
   Router,
   type Request,
   type RequestHandler,
-  type Response,
 } from 'express'
 import type { z } from 'zod'
 import { parseBody } from '../auth/validation.js'
@@ -20,6 +19,11 @@ import {
   type ReportAuditContext,
 } from '../reports/repository.js'
 import type { ReportReleaseActor } from '../reports/release-repository.js'
+import {
+  sendPdf,
+  sendZip,
+  setReportBundleHeaders,
+} from '../reports/http.js'
 import type { ReportService } from '../reports/service.js'
 import type { ReportWorkflowService } from '../reports/workflow-service.js'
 import {
@@ -123,60 +127,6 @@ function parseVersion(value: string | undefined): number | undefined {
   }
 
   return parsed
-}
-
-function sendPdf(res: Response, data: Buffer, fileName: string): void {
-  res.setHeader('Content-Type', 'application/pdf')
-  res.setHeader(
-    'Content-Disposition',
-    `inline; filename="${fileName.replace(/["\\]/g, '')}"`,
-  )
-  res.setHeader('Cache-Control', 'private, no-store')
-  res.setHeader('X-Content-Type-Options', 'nosniff')
-  res.status(200).send(data)
-}
-
-function sendZip(res: Response, data: Buffer, fileName: string): void {
-  res.setHeader('Content-Type', 'application/zip')
-  res.setHeader(
-    'Content-Disposition',
-    `attachment; filename="${fileName.replace(/["\\]/g, '')}"`,
-  )
-  res.setHeader('Cache-Control', 'private, no-store')
-  res.setHeader('X-Content-Type-Options', 'nosniff')
-  res.status(200).send(data)
-}
-
-/**
- * Exposes partial-batch metadata for the bulk report actions. The values are
- * URL-encoded so non-ASCII pupil names remain valid HTTP header content.
- */
-function setReportBundleHeaders(
-  res: Response,
-  options: {
-    included: number
-    excluded: Array<{
-      pupilName: string
-      admissionNumber: string
-      reason: string
-    }>
-    fileName: string
-  },
-): void {
-  res.setHeader('X-Report-File-Name', encodeURIComponent(options.fileName))
-  res.setHeader('X-Report-Included-Count', String(options.included))
-  res.setHeader('X-Report-Excluded-Count', String(options.excluded.length))
-  res.setHeader(
-    'X-Report-Excluded',
-    encodeURIComponent(
-      JSON.stringify(
-        options.excluded.map(
-          (item) =>
-            `${item.pupilName} (${item.admissionNumber}): ${item.reason}`,
-        ),
-      ),
-    ),
-  )
 }
 
 /**

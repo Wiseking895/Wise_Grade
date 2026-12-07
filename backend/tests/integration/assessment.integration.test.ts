@@ -2344,4 +2344,151 @@ describe.skipIf(!runIntegration)('Phase 4 assessment integration', () => {
       data<{ scoreEntry: { readOnly: boolean } }>(ctView).scoreEntry.readOnly,
     ).toBe(true)
   }, 30_000)
+
+  it('enforces the Origin allow-list on subject score entry, autosave and logout', async () => {
+    const subjectTeacher = await enterAccessCode(
+      fixture.replacementSubjectTeacherAccessCode,
+    )
+
+    // Use the second term so this focused CSRF test does not disturb the
+    // Mathematics draft asserted by the earlier workflow tests.
+    const years = await subjectTeacher.get(
+      `/api/schools/${fixture.schoolId}/academic-years`,
+    )
+    expect(years.status).toBe(200)
+    const year = data<{
+      academicYears: Array<{
+        id: string
+        terms: Array<{ id: string; sequence: number }>
+      }>
+    }>(years).academicYears.find((item) => item.id === fixture.yearId)
+    const term = year?.terms.find((item) => item.sequence === 2)
+    expect(term).toBeDefined()
+
+    const url = `/api/schools/${fixture.schoolId}/assessments/score-entry`
+    const query = {
+      academicTermId: term!.id,
+      classId: fixture.classId,
+      subjectId: fixture.mathId,
+    }
+
+    // Read-only requests stay usable without an Origin header.
+    const initial = await subjectTeacher.get(url).query(query)
+    expect(initial.status).toBe(200)
+    const entry = data<{
+      scoreEntry: {
+        submission: { version: number } | null
+        policy: {
+          components: Array<{
+            id: string
+            category: 'SBA' | 'EXAM'
+            maximumScore: string
+          }>
+        } | null
+      }
+    }>(initial).scoreEntry
+    const currentVersion = entry.submission?.version ?? 0
+    const component = entry.policy?.components.find(
+      (item) => item.category === 'SBA',
+    )
+    expect(component).toBeDefined()
+
+    const body = {
+      academicTermId: term!.id,
+      classId: fixture.classId,
+      subjectId: fixture.mathId,
+      expectedVersion: currentVersion,
+      pupils: [
+        {
+          pupilId: fixture.pupilIds[0]!,
+          scores: [{ componentId: component!.id, score: '1' }],
+        },
+      ],
+    }
+
+    // A forged cross-site write carries the subject cookie but no Origin.
+    const missing = await subjectTeacher.put(url).send(body)
+    expect(missing.status).toBe(403)
+    expect(missing.body.error.code).toBe('csrf_origin_missing')
+
+    const foreign = await subjectTeacher
+      .put(url)
+      .set('Origin', 'http://evil.example')
+      .send(body)
+    expect(foreign.status).toBe(403)
+    expect(foreign.body.error.message).toContain('Origin is not allowed')
+
+    // Legitimate same-origin autosave succeeds, and a second autosave with the
+    // returned version also succeeds.
+    const saved = await subjectTeacher
+      .put(url)
+      .set('Origin', TEST_ORIGIN)
+      .send(body)
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200)
+    const nextVersion =
+      data<{ scoreEntry: { submission: { version: number } | null } }>(saved)
+        .scoreEntry.submission?.version ?? currentVersion + 1
+
+    const savedAgain = await subjectTeacher
+      .put(url)
+      .set('Origin', TEST_ORIGIN)
+      .send({
+        ...body,
+        expectedVersion: nextVersion,
+        pupils: [
+          {
+            pupilId: fixture.pupilIds[0]!,
+            scores: [{ componentId: component!.id, score: '2' }],
+          },
+        ],
+      })
+    expect(savedAgain.status, JSON.stringify(savedAgain.body)).toBe(200)
+
+    const reread = await subjectTeacher.get(url).query(query)
+    expect(reread.status).toBe(200)
+    const savedRow = data<{
+      scoreEntry: {
+        pupils: Array<{ pupilId: string; scores: Record<string, string> }>
+      }
+    }>(reread).scoreEntry.pupils.find(
+      (pupil) => pupil.pupilId === fixture.pupilIds[0],
+    )
+    expect(savedRow?.scores[component!.id]).toBe('2.00')
+
+    // The assignment boundary is still enforced after the CSRF check.
+    const unassigned = await subjectTeacher
+      .put(url)
+      .set('Origin', TEST_ORIGIN)
+      .send({ ...body, subjectId: fixture.englishId })
+    expect(unassigned.status).toBe(403)
+
+    const otherSchool = await subjectTeacher
+      .put(
+        '/api/schools/00000000-0000-4000-8000-000000000000/assessments/score-entry',
+      )
+      .set('Origin', TEST_ORIGIN)
+      .send(body)
+    expect(otherSchool.status).toBe(403)
+
+    // Logout is also a cookie-authenticated write and needs a trusted Origin.
+    const logoutMissing = await subjectTeacher.post(
+      '/api/auth/subject-teacher/logout',
+    )
+    expect(logoutMissing.status).toBe(403)
+    expect(logoutMissing.body.error.code).toBe('csrf_origin_missing')
+
+    const logoutForeign = await subjectTeacher
+      .post('/api/auth/subject-teacher/logout')
+      .set('Origin', 'http://evil.example')
+    expect(logoutForeign.status).toBe(403)
+    expect(logoutForeign.body.error.message).toContain('Origin is not allowed')
+
+    const logout = await subjectTeacher
+      .post('/api/auth/subject-teacher/logout')
+      .set('Origin', TEST_ORIGIN)
+    expect(logout.status).toBe(200)
+    expect(
+      (await subjectTeacher.get('/api/auth/subject-teacher/me')).status,
+    ).toBe(401)
+  }, 30_000)
 })

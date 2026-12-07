@@ -168,6 +168,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return subscribeApiFailures((failure) => {
       if (failure.kind !== 'auth') return
       if (failure.path.startsWith('/api/auth/')) return
+      // A printer session is a separate cookie. Its 401s (for example an
+      // expired printer code) must never sign out an administrator or teacher.
+      if (failure.path.startsWith('/api/printer/')) return
       if (stateRef.current.status !== 'authenticated') return
 
       setSessionNotice('Your session has ended. Please sign in again to continue.')

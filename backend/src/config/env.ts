@@ -147,6 +147,25 @@ const envSchema = z
       .max(86400)
       .default(60),
     /**
+     * External printer sessions are intentionally short-lived and separate from
+     * normal account sessions. The effective expiry is the earlier of this TTL
+     * and the grant's own expiry. The idle timeout is deliberately longer than
+     * the account idle timeout so a printer can review the portal before using
+     * it, while still being revoked automatically when unattended.
+     */
+    PRINTER_SESSION_TTL_MINUTES: z.coerce
+      .number()
+      .int()
+      .min(5)
+      .max(1440)
+      .default(120),
+    PRINTER_IDLE_TIMEOUT_SECONDS: z.coerce
+      .number()
+      .int()
+      .min(30)
+      .max(86400)
+      .default(1800),
+    /**
      * Overrides the session cookie SameSite policy. Production defaults to
      * `none` while the web app and API are on different sites. Once the
      * same-origin `/api` arrangement is verified, set `lax` to stop relying on

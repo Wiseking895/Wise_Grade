@@ -417,4 +417,64 @@ describe('subject teacher access codes', () => {
     // The notice never repeats the code itself.
     expect(JSON.stringify(notice?.data)).not.toContain(invitation.code)
   })
+
+  it('requires a trusted Origin for subject-cookie score-entry writes', async () => {
+    const invitation = await assignSubject(classTeacher)
+    const subjectAgent = request.agent(app)
+    expect((await enterCode(subjectAgent, invitation.code)).status).toBe(200)
+
+    const url = `/api/schools/${schoolId}/assessments/score-entry`
+    const body = {
+      academicTermId: '00000000-0000-4000-8000-000000000001',
+      classId,
+      subjectId: invitation.subjectId,
+      expectedVersion: 0,
+      pupils: [],
+    }
+
+    // A forged cross-site form post carries the subject cookie but no Origin.
+    const missing = await subjectAgent.put(url).send(body)
+    expect(missing.status).toBe(403)
+    expect(missing.body.error.code).toBe('csrf_origin_missing')
+
+    const foreign = await subjectAgent
+      .put(url)
+      .set('Origin', 'http://evil.example')
+      .send(body)
+    expect(foreign.status).toBe(403)
+    expect(foreign.body.error.message).toContain('Origin is not allowed')
+  })
+
+  it('requires a trusted Origin for subject logout and keeps read-only access', async () => {
+    const invitation = await assignSubject(classTeacher)
+    const subjectAgent = request.agent(app)
+    expect((await enterCode(subjectAgent, invitation.code)).status).toBe(200)
+
+    // Read-only subject requests still work without an Origin header.
+    const me = await subjectAgent.get('/api/auth/subject-teacher/me')
+    expect(me.status).toBe(200)
+
+    const missing = await subjectAgent.post('/api/auth/subject-teacher/logout')
+    expect(missing.status).toBe(403)
+    expect(missing.body.error.code).toBe('csrf_origin_missing')
+
+    const foreign = await subjectAgent
+      .post('/api/auth/subject-teacher/logout')
+      .set('Origin', 'http://evil.example')
+    expect(foreign.status).toBe(403)
+    expect(foreign.body.error.message).toContain('Origin is not allowed')
+
+    // The forged attempts must not have revoked the session.
+    expect((await subjectAgent.get('/api/auth/subject-teacher/me')).status).toBe(
+      200,
+    )
+
+    const logout = await subjectAgent
+      .post('/api/auth/subject-teacher/logout')
+      .set('Origin', TEST_ORIGIN)
+    expect(logout.status).toBe(200)
+    expect(
+      (await subjectAgent.get('/api/auth/subject-teacher/me')).status,
+    ).toBe(401)
+  })
 })

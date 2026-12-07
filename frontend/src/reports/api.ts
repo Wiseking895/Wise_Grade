@@ -106,7 +106,12 @@ function decodeHeader(value: string | null): string | null {
   }
 }
 
-async function fetchReportBundle(
+/**
+ * Shared streaming download for report PDF/ZIP collections. Exported so the
+ * restricted printer portal reuses the exact header parsing and error handling
+ * instead of duplicating it.
+ */
+export async function fetchReportBundle(
   path: string,
   accept: string,
 ): Promise<ReportBundle> {

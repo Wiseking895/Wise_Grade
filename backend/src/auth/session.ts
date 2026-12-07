@@ -1,6 +1,10 @@
 import type { CookieOptions } from 'express'
 import { env } from '../config/env.js'
-import { SESSION_COOKIE_NAME, SUBJECT_SESSION_COOKIE_NAME } from '../lib/cookies.js'
+import {
+  PRINTER_SESSION_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
+  SUBJECT_SESSION_COOKIE_NAME,
+} from '../lib/cookies.js'
 
 export function sessionCookieOptions(
   expiresAt: Date,
@@ -10,6 +14,18 @@ export function sessionCookieOptions(
 }
 
 export function subjectSessionCookieOptions(
+  expiresAt: Date,
+  nodeEnv: string = env.NODE_ENV,
+): CookieOptions {
+  return cookieOptions(expiresAt, nodeEnv)
+}
+
+/**
+ * The restricted printer session is deliberately separate from both the normal
+ * account session and the subject-teacher session. It never inherits teacher or
+ * administrator privileges.
+ */
+export function printerSessionCookieOptions(
   expiresAt: Date,
   nodeEnv: string = env.NODE_ENV,
 ): CookieOptions {
@@ -59,4 +75,4 @@ export function clearSessionCookieOptions(
   }
 }
 
-export { SESSION_COOKIE_NAME, SUBJECT_SESSION_COOKIE_NAME }
+export { SESSION_COOKIE_NAME, SUBJECT_SESSION_COOKIE_NAME, PRINTER_SESSION_COOKIE_NAME }

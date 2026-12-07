@@ -1,5 +1,6 @@
 export const SESSION_COOKIE_NAME = 'gradely_session'
 export const SUBJECT_SESSION_COOKIE_NAME = 'gradely_subject_session'
+export const PRINTER_SESSION_COOKIE_NAME = 'gradely_printer_session'
 
 /**
  * Minimal cookie-header parser. `cookie-parser` is unnecessary here: the API
