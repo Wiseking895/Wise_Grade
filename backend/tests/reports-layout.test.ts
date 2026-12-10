@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   ACADEMIC_COLUMNS,
   A4_PORTRAIT,
+  CHRISTMAS_ACADEMIC_COLUMNS,
   PUPIL_INFO_BLOCKS,
   REPORT_SECTIONS,
   SUMMARY_CELLS,
@@ -36,6 +37,28 @@ describe('report layout contract', () => {
     expect(
       ACADEMIC_COLUMNS.reduce((sum, column) => sum + column.widthRatio, 0),
     ).toBeCloseTo(1, 5)
+  })
+
+  it('keeps the ordinary academic column ratios unchanged', () => {
+    expect(ACADEMIC_COLUMNS.map((column) => column.widthRatio)).toEqual([
+      0.19, 0.148, 0.16, 0.15, 0.115, 0.085, 0.152,
+    ])
+  })
+
+  it('defines a wider subject column for the Christmas template only', () => {
+    expect(CHRISTMAS_ACADEMIC_COLUMNS.map((column) => column.label)).toEqual(
+      ACADEMIC_COLUMNS.map((column) => column.label),
+    )
+    expect(
+      CHRISTMAS_ACADEMIC_COLUMNS.reduce(
+        (sum, column) => sum + column.widthRatio,
+        0,
+      ),
+    ).toBeCloseTo(1, 5)
+    expect(CHRISTMAS_ACADEMIC_COLUMNS[0]!.widthRatio).toBeGreaterThan(
+      ACADEMIC_COLUMNS[0]!.widthRatio,
+    )
+    expect(ACADEMIC_COLUMNS[0]!.widthRatio).toBe(0.19)
   })
 
   it('defines three pupil information blocks with the required fields', () => {

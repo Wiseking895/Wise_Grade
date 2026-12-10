@@ -2,6 +2,7 @@ import {
   Router,
   type Request,
   type RequestHandler,
+  type Response,
 } from 'express'
 import type { z } from 'zod'
 import { parseBody } from '../auth/validation.js'
@@ -25,6 +26,8 @@ import {
   setReportBundleHeaders,
 } from '../reports/http.js'
 import type { ReportService } from '../reports/service.js'
+import type { ReportPreviewAssetKind } from '../reports/service.js'
+import type { ReportTemplate } from '../reports/pdf.js'
 import type { ReportWorkflowService } from '../reports/workflow-service.js'
 import {
   reportAssetSchema,
@@ -127,6 +130,46 @@ function parseVersion(value: string | undefined): number | undefined {
   }
 
   return parsed
+}
+
+function parseTemplate(value: unknown): ReportTemplate | undefined {
+  if (value === undefined) {
+    return undefined
+  }
+
+  if (value === 'standard' || value === 'christmas') {
+    return value
+  }
+
+  throw new HttpError(400, 'Report template must be "standard" or "christmas"')
+}
+
+function parsePreviewAssetKind(value: string): ReportPreviewAssetKind {
+  if (value === 'logo' || value === 'photo' || value === 'signature') {
+    return value
+  }
+
+  throw new HttpError(400, 'Preview asset must be logo, photo or signature')
+}
+
+function sendPreviewAsset(
+  req: Request,
+  res: Response,
+  asset: { data: Buffer; contentType: string; etag: string },
+): void {
+  res.setHeader('Content-Type', asset.contentType)
+  res.setHeader('Cache-Control', 'private, max-age=300')
+  res.setHeader('ETag', `"${asset.etag}"`)
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+
+  if (req.get('if-none-match') === `"${asset.etag}"`) {
+    res.status(304).end()
+    return
+  }
+
+  res.status(200)
+  res.setHeader('Content-Length', String(asset.data.length))
+  res.end(asset.data)
 }
 
 /**
@@ -544,6 +587,72 @@ export function createReportsRouter(
   )
 
   router.get(
+    '/:schoolId/reports/cards/:reportCardId/preview-data',
+    admin,
+    async (req, res, next) => {
+      try {
+        const version = parseVersion(
+          typeof req.query.version === 'string' ? req.query.version : undefined,
+        )
+        const template = parseTemplate(req.query.template)
+        const result = await service.getCardPreviewData(
+          actorFromRequest(req),
+          routeParam(req, 'reportCardId'),
+          version,
+          template ?? service.deploymentTemplate,
+          auditFromRequest(req),
+        )
+        res.setHeader('Cache-Control', 'private, no-store')
+        res.status(200).json({
+          data: {
+            preview: result.preview,
+            selectedVersion: result.selectedVersion,
+            template: template ?? service.deploymentTemplate,
+          },
+        })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  router.get(
+    '/:schoolId/reports/cards/:reportCardId/preview/assets/:kind',
+    admin,
+    async (req, res, next) => {
+      try {
+        const version = parseVersion(
+          typeof req.query.version === 'string' ? req.query.version : undefined,
+        )
+        const asset = await service.getCardPreviewAsset(
+          actorFromRequest(req),
+          routeParam(req, 'reportCardId'),
+          version,
+          parsePreviewAssetKind(routeParam(req, 'kind')),
+        )
+        sendPreviewAsset(req, res, asset)
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  router.get(
+    '/:schoolId/reports/christmas-assets/:name',
+    admin,
+    async (req, res, next) => {
+      try {
+        const asset = await service.getChristmasTemplateAsset(
+          routeParam(req, 'name'),
+        )
+        sendPreviewAsset(req, res, asset)
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  router.get(
     '/:schoolId/reports/cards/:reportCardId/preview',
     admin,
     async (req, res, next) => {
@@ -556,6 +665,7 @@ export function createReportsRouter(
           routeParam(req, 'reportCardId'),
           version,
           auditFromRequest(req),
+          parseTemplate(req.query.template),
         )
         sendPdf(res, preview.data, preview.fileName)
       } catch (error) {
@@ -580,6 +690,7 @@ export function createReportsRouter(
           routeParam(req, 'reportCardId'),
           version,
           auditFromRequest(req),
+          parseTemplate(req.query.template),
         )
         sendPdf(res, pdf.data, pdf.fileName)
       } catch (error) {

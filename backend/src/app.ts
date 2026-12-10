@@ -201,7 +201,11 @@ export function createApp(options: AppOptions = {}): Express {
   const reportStorage = options.reportStorage ?? createStorageAdapter()
   const reportService =
     options.reportService ??
-    new ReportService({ repository: reportRepository, storage: reportStorage })
+    new ReportService({
+      repository: reportRepository,
+      storage: reportStorage,
+      template: env.REPORT_TEMPLATE,
+    })
   const printerAccessRepository =
     options.printerAccessRepository ?? createPrismaPrinterAccessRepository()
   const printerAccessService =

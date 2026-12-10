@@ -80,8 +80,8 @@ secrets in a frontend environment file.
 | `/dashboard/teachers` | Teachers and class/subject assignment | `SCHOOL_ADMIN` |
 | `/dashboard/assessments/scores` | Score entry | `CLASS_TEACHER` or `SUBJECT_TEACHER` |
 | `/dashboard/assessments/submissions` | Submission tracking | `CLASS_TEACHER` or `SUBJECT_TEACHER` |
-| `/dashboard/reports` | Released report cards | Any ACTIVE school member |
-| `/dashboard/reports/cards/:cardId` | Private released PDF preview | Any ACTIVE school member |
+| `/dashboard/reports` | Report cards and release status | `SCHOOL_ADMIN` |
+| `/dashboard/reports/cards/:cardId` | Live A4 report preview, print and PDF download | `SCHOOL_ADMIN` |
 | `/platform` | Redirects to platform reports | Platform administrator |
 | `/platform/assessments` | Assessment review and setup | Platform administrator |
 | `/platform/billing` | Platform pricing, invoices and payment review | Platform administrator |
@@ -162,12 +162,25 @@ The report screens are deliberately internal working tools:
   failure reasons are shown explicitly.
 - `ReportBatchesPage` lists generation history and per-pupil failures, and can
   retry failed pupils.
-- `ReportCardPage` renders a protected, watermarked `INTERNAL DRAFT — NOT
-  RELEASED` PDF preview and lists immutable versions. Stored PDF downloads are
-  fetched through the authenticated backend and checksum-verified there.
+- `ReportCardPage` shows a live A4 report preview built from the released
+  immutable snapshot and the same layout metrics as the backend PDF. It can
+  switch between the deployment default, standard and Christmas templates, and
+  lists immutable versions. The deployment default is currently Christmas for
+  the season; choose Standard to compare or restore the ordinary design. Private
+  logo, photo and signature images are fetched through authenticated endpoints;
+  the preview never renders storage keys or data URLs. Print opens an exact A4
+  portrait page, and Download fetches the checksum-verified PDF through the
+  authenticated backend. The Christmas template reuses the ten prepared PNG
+  decorations from the backend.
+- The browser preview mirrors the PDF's composition, typography sizes, colours,
+  spacing, images and section order. It uses CSS flow layout rather than the
+  PDF's absolute text measurement, so sub-point vertical positions can differ;
+  the generated PDF remains the print authority, and both are rendered from the
+  same snapshot and layout-planner metrics.
 
 Generation is not release. No public pupil or parent report route exists in this
-phase.
+phase. Print and download are restricted to `SCHOOL_ADMIN`; class and subject
+teachers cannot print or download generated reports.
 
 ## Phase 6A billing and payments
 
@@ -237,6 +250,7 @@ frontend/
 │   ├── images/         Temporary brand asset and favicon source
 │   ├── lib/            API client and formatting helpers
 │   ├── pages/          Public pages, dashboard pages and platform pages
+│   ├── reports/        Report API client, types and the live A4 preview
 │   ├── schools/        Active-school context and school API/types
 │   ├── App.tsx         Router and application shell
 │   ├── index.css       Tailwind import and brand theme tokens

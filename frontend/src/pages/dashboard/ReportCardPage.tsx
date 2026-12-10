@@ -3,6 +3,7 @@ import {
   Download,
   Eye,
   FileText,
+  LayoutTemplate,
   Printer,
   RefreshCw,
   ShieldCheck,
@@ -10,7 +11,7 @@ import {
 import {
   useCallback,
   useEffect,
-  useRef,
+  useMemo,
   useState,
 } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
@@ -23,20 +24,68 @@ import {
   Panel,
 } from '../../components/ui'
 import {
-  fetchReportPreview,
+  fetchChristmasTemplateAsset,
+  fetchReportPreviewAsset,
   fetchStoredReportPdf,
   getReportCard,
+  getReportPreviewData,
 } from '../../reports/api'
+import ReportPreview from '../../reports/ReportPreview'
 import { ReleaseStatusNotice } from '../../reports/components'
 import { formatBytes } from '../../reports/files'
 import {
   RELEASE_STATUS_SHORT_LABELS,
   releaseTone,
 } from '../../reports/labels'
+import {
+  type PreviewAssetKind,
+  type PreviewTemplateChoice,
+} from '../../reports/preview-logic'
+import {
+  CHRISTMAS_FIGURE_KEYS,
+  type ChristmasFigureKey,
+  type ReportPreviewAssetUrls,
+  type ReportPreviewResponse,
+} from '../../reports/preview-types'
 import { releaseAllowsPreview } from '../../reports/release-logic'
 import type { ReportCardDetail } from '../../reports/types'
 import { formatDate, formatDateTime } from '../../lib/format'
 import { useSchool } from '../../schools/use-school'
+
+const TEMPLATE_CHOICES: Array<{
+  value: PreviewTemplateChoice
+  label: string
+  description: string
+}> = [
+  {
+    value: 'deployment',
+    label: 'Deployment default',
+    description:
+      'Uses the server’s REPORT_TEMPLATE setting, so preview and PDF match production.',
+  },
+  {
+    value: 'standard',
+    label: 'Standard',
+    description: 'The ordinary non-seasonal report card.',
+  },
+  {
+    value: 'christmas',
+    label: 'Christmas',
+    description:
+      'The seasonal framed report card with the accepted Christmas artwork.',
+  },
+]
+
+// Prepared decoration figures are immutable for the running deployment, so a
+// single object URL per figure is shared by every pupil preview.
+const figureUrlCache = new Map<string, string>()
+
+const EMPTY_ASSETS: ReportPreviewAssetUrls = {
+  logo: null,
+  photo: null,
+  signature: null,
+  hat: null,
+}
 
 export default function ReportCardPage() {
   const { schoolId } = useSchool()
@@ -47,12 +96,28 @@ export default function ReportCardPage() {
   const [detail, setDetail] = useState<ReportCardDetail | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null)
-  const previewUrlRef = useRef<string | null>(null)
-  const [previewLoading, setPreviewLoading] = useState(false)
-  const [previewError, setPreviewError] = useState<string | null>(null)
+  const [templateChoice, setTemplateChoice] =
+    useState<PreviewTemplateChoice>('deployment')
+  const [refreshTick, setRefreshTick] = useState(0)
+  // The preview response is stored together with the key it was requested for.
+  // Only a response built for the current pupil, version and template is ever
+  // shown, so switching a pupil can never briefly display the previous card.
+  const [previewData, setPreviewData] = useState<{
+    key: string
+    response: ReportPreviewResponse
+  } | null>(null)
+  const [loadError, setLoadError] = useState<{
+    key: string
+    message: string
+  } | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [assetUrls, setAssetUrls] =
+    useState<ReportPreviewAssetUrls>(EMPTY_ASSETS)
+  const [figures, setFigures] = useState<
+    Partial<Record<ChristmasFigureKey, string>>
+  >({})
   const [downloading, setDownloading] = useState<number | null>(null)
-  const [printing, setPrinting] = useState<number | null>(null)
+  const [printing, setPrinting] = useState(false)
 
   const selectedVersion =
     Number.isInteger(requestedVersion) && requestedVersion > 0
@@ -64,6 +129,35 @@ export default function ReportCardPage() {
     ) ?? null
   const selectedReleased = releaseAllowsPreview(selectedRecord?.releaseStatus)
 
+  const previewKey =
+    !schoolId ||
+    !cardId ||
+    detail?.card.id !== cardId ||
+    selectedVersion === null ||
+    !selectedReleased
+      ? null
+      : `${schoolId}|${cardId}|${selectedVersion}|${templateChoice}|${refreshTick}`
+
+  const activePreview =
+    previewData && previewData.key === previewKey ? previewData.response : null
+  const activeLoadError =
+    loadError && loadError.key === previewKey ? loadError.message : null
+  const previewLoading =
+    previewKey !== null && activePreview === null && activeLoadError === null
+  const previewError = actionError ?? activeLoadError
+
+  // The server resolves the deployment default; never guess it in the client.
+  // Until the preview arrives, no template is claimed in the UI.
+  const resolvedTemplate = activePreview?.preview.template ?? null
+
+  const previewAssets = useMemo<ReportPreviewAssetUrls>(
+    () => ({
+      ...assetUrls,
+      hat: figures.santaHat ?? null,
+    }),
+    [assetUrls, figures.santaHat],
+  )
+
   const loadCard = useCallback(async () => {
     if (!schoolId || !cardId) {
       setLoading(false)
@@ -72,6 +166,11 @@ export default function ReportCardPage() {
 
     try {
       setLoading(true)
+      // Drop a previously viewed pupil immediately so navigating between cards
+      // never shows the old pupil's header while the new card loads.
+      setDetail((current) =>
+        current && current.card.id === cardId ? current : null,
+      )
       const response = await getReportCard(schoolId, cardId)
       setDetail(response)
       setError(null)
@@ -87,73 +186,185 @@ export default function ReportCardPage() {
     }
   }, [cardId, schoolId])
 
-  const loadPreview = useCallback(async () => {
-    if (
-      !schoolId ||
-      !cardId ||
-      selectedVersion === null ||
-      !releaseAllowsPreview(selectedRecord?.releaseStatus)
-    ) {
-      if (previewUrlRef.current) {
-        URL.revokeObjectURL(previewUrlRef.current)
-        previewUrlRef.current = null
-      }
-      setPreviewUrl(null)
-      setPreviewError(null)
-      return
-    }
-
-    try {
-      setPreviewLoading(true)
-      setPreviewError(null)
-      const blob = await fetchReportPreview(
-        schoolId,
-        cardId,
-        selectedVersion,
-      )
-      const url = URL.createObjectURL(blob)
-
-      if (previewUrlRef.current) {
-        URL.revokeObjectURL(previewUrlRef.current)
-      }
-
-      previewUrlRef.current = url
-      setPreviewUrl(url)
-    } catch (cause) {
-      if (previewUrlRef.current) {
-        URL.revokeObjectURL(previewUrlRef.current)
-        previewUrlRef.current = null
-      }
-      setPreviewUrl(null)
-      setPreviewError(
-        cause instanceof Error
-          ? cause.message
-          : 'Could not render the report preview.',
-      )
-    } finally {
-      setPreviewLoading(false)
-    }
-  }, [cardId, schoolId, selectedRecord, selectedVersion])
-
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void loadCard()
-  }, [loadCard])
+  }, [loadCard, refreshTick])
 
+  // Fetching the preview runs against the same keyed request. The previous
+  // response is retained in state but not rendered, so a slow response for an
+  // older key can never overwrite the card currently on screen.
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    void loadPreview()
-  }, [loadPreview])
+    if (
+      !previewKey ||
+      !schoolId ||
+      !cardId ||
+      selectedVersion === null
+    ) {
+      return
+    }
 
-  useEffect(
-    () => () => {
-      if (previewUrlRef.current) {
-        URL.revokeObjectURL(previewUrlRef.current)
-        previewUrlRef.current = null
+    let cancelled = false
+
+    const run = async () => {
+      try {
+        const response = await getReportPreviewData(
+          schoolId,
+          cardId,
+          selectedVersion,
+          templateChoice,
+        )
+
+        if (!cancelled) {
+          setPreviewData({ key: previewKey, response })
+          setLoadError(null)
+        }
+      } catch (cause) {
+        if (!cancelled) {
+          setPreviewData(null)
+          setLoadError({
+            key: previewKey,
+            message:
+              cause instanceof Error
+                ? cause.message
+                : 'Could not build the live report preview.',
+          })
+        }
       }
-    },
-    [],
-  )
+    }
+
+    void run()
+
+    return () => {
+      cancelled = true
+    }
+  }, [
+    previewKey,
+    schoolId,
+    cardId,
+    selectedVersion,
+    templateChoice,
+  ])
+
+  // Private snapshot images are fetched as blobs and exposed through object
+  // URLs. The URLs are revoked when the pupil/version changes or the page
+  // unmounts, so the browser never retains another pupil's photograph.
+  useEffect(() => {
+    if (!activePreview || !schoolId || !cardId) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setAssetUrls(EMPTY_ASSETS)
+      return
+    }
+
+    const preview = activePreview.preview
+    const requested: PreviewAssetKind[] = []
+
+    if (preview.assets.schoolLogo) requested.push('logo')
+    if (preview.assets.pupilPhoto) requested.push('photo')
+    if (preview.assets.signature) requested.push('signature')
+
+    let cancelled = false
+    const created: string[] = []
+    const next: ReportPreviewAssetUrls = { ...EMPTY_ASSETS }
+
+    setAssetUrls(EMPTY_ASSETS)
+
+    const load = async () => {
+      await Promise.all(
+        requested.map(async (kind) => {
+          try {
+            const blob = await fetchReportPreviewAsset(
+              schoolId,
+              cardId,
+              kind,
+              activePreview.selectedVersion,
+            )
+            const url = URL.createObjectURL(blob)
+
+            if (cancelled) {
+              URL.revokeObjectURL(url)
+              return
+            }
+
+            created.push(url)
+            next[kind] = url
+          } catch {
+            // A missing photograph, logo or signature falls back to the
+            // neutral placeholder drawn by the preview.
+          }
+        }),
+      )
+
+      if (!cancelled) {
+        setAssetUrls(next)
+      }
+    }
+
+    void load()
+
+    return () => {
+      cancelled = true
+      for (const url of created) {
+        URL.revokeObjectURL(url)
+      }
+    }
+  }, [activePreview, schoolId, cardId])
+
+  // Christmas decoration figures come from the backend's prepared asset cache,
+  // not from copies bundled in the web client.
+  useEffect(() => {
+    if (
+      !activePreview ||
+      !schoolId ||
+      activePreview.preview.template !== 'christmas'
+    ) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setFigures({})
+      return
+    }
+
+    let cancelled = false
+
+    const load = async () => {
+      const entries = await Promise.all(
+        CHRISTMAS_FIGURE_KEYS.filter(
+          (key) => activePreview.preview.figureAvailability[key],
+        ).map(async (key) => {
+          const cached = figureUrlCache.get(key)
+
+          if (cached) {
+            return [key, cached] as const
+          }
+
+          try {
+            const blob = await fetchChristmasTemplateAsset(schoolId, key)
+            const url = URL.createObjectURL(blob)
+            figureUrlCache.set(key, url)
+            return [key, url] as const
+          } catch {
+            return null
+          }
+        }),
+      )
+
+      if (!cancelled) {
+        setFigures(
+          Object.fromEntries(
+            entries.filter(
+              (entry): entry is readonly [ChristmasFigureKey, string] =>
+                entry !== null,
+            ),
+          ),
+        )
+      }
+    }
+
+    void load()
+
+    return () => {
+      cancelled = true
+    }
+  }, [activePreview, schoolId])
 
   async function downloadVersion(version: number) {
     if (!schoolId || !cardId) return
@@ -161,7 +372,7 @@ export default function ReportCardPage() {
     const record = detail?.versions.find((item) => item.version === version)
 
     if (!releaseAllowsPreview(record?.releaseStatus)) {
-      setPreviewError(
+      setActionError(
         'This report has not been released by the platform administrator.',
       )
       return
@@ -169,18 +380,27 @@ export default function ReportCardPage() {
 
     try {
       setDownloading(version)
-      setPreviewError(null)
-      const blob = await fetchStoredReportPdf(schoolId, cardId, version)
+      setActionError(null)
+      const blob = await fetchStoredReportPdf(
+        schoolId,
+        cardId,
+        version,
+        templateChoice === 'deployment' ? undefined : templateChoice,
+      )
       const url = URL.createObjectURL(blob)
       const anchor = document.createElement('a')
+      const downloadTemplate =
+        templateChoice === 'deployment' ? resolvedTemplate : templateChoice
       anchor.href = url
-      anchor.download = `${detail?.card.admissionNumber ?? 'report'}-v${version}.pdf`
+      anchor.download = `${detail?.card.admissionNumber ?? 'report'}-v${version}${
+        downloadTemplate ? `-${downloadTemplate}` : ''
+      }.pdf`
       document.body.appendChild(anchor)
       anchor.click()
       anchor.remove()
       URL.revokeObjectURL(url)
     } catch (cause) {
-      setPreviewError(
+      setActionError(
         cause instanceof Error
           ? cause.message
           : 'Could not download the stored report PDF.',
@@ -190,41 +410,38 @@ export default function ReportCardPage() {
     }
   }
 
-  async function printVersion(version: number) {
-    if (!schoolId || !cardId) return
-
-    const record = detail?.versions.find((item) => item.version === version)
-
-    if (!releaseAllowsPreview(record?.releaseStatus)) {
-      setPreviewError(
-        'This report has not been released by the platform administrator.',
-      )
+  async function printPreview() {
+    if (!activePreview) {
       return
     }
 
     try {
-      setPrinting(version)
-      setPreviewError(null)
-      const blob = await fetchStoredReportPdf(schoolId, cardId, version)
-      const url = URL.createObjectURL(blob)
-      const opened = window.open(url, '_blank', 'noopener,noreferrer')
-      window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+      setPrinting(true)
+      setActionError(null)
 
-      if (!opened) {
-        setPreviewError('Allow pop-ups to open the report for printing.')
+      // The print portal already contains the same A4 page. Waiting for the
+      // report fonts avoids a fallback-face first print on a cold cache.
+      if (typeof document !== 'undefined' && document.fonts) {
+        await document.fonts.ready
       }
-    } catch (cause) {
-      setPreviewError(
-        cause instanceof Error
-          ? cause.message
-          : 'Could not open the stored report PDF for printing.',
-      )
+
+      window.print()
     } finally {
-      setPrinting(null)
+      setPrinting(false)
     }
   }
 
-  if (loading) {
+  function refreshAll() {
+    setActionError(null)
+    setRefreshTick((value) => value + 1)
+  }
+
+  function selectVersion(version: number) {
+    setActionError(null)
+    setSearchParams({ version: String(version) })
+  }
+
+  if (loading && !detail) {
     return <LoadingPanel label="Loading report card…" />
   }
 
@@ -234,7 +451,7 @@ export default function ReportCardPage() {
         <PageHeader title="Report card preview" />
         <ErrorNotice
           message={error ?? 'Report card not found.'}
-          onRetry={() => void loadCard()}
+          onRetry={() => refreshAll()}
         />
         <Link
           to="/dashboard/reports"
@@ -251,7 +468,7 @@ export default function ReportCardPage() {
     <div className="space-y-6">
       <PageHeader
         title="Report card preview"
-        description="A private, server-authorized preview. The backend only streams PDF bytes after a platform super administrator releases the batch; no public pupil, parent or permanent storage URL exists."
+        description="A live, A4 report card built from the same released snapshot, layout planner and template artwork as the PDF. Preview, print and download stay private and server-authorized."
         actions={
           <>
             <Link
@@ -264,7 +481,8 @@ export default function ReportCardPage() {
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => void loadCard()}
+              onClick={refreshAll}
+              loading={loading || previewLoading}
             >
               <RefreshCw aria-hidden="true" className="size-4" />
               Refresh
@@ -272,13 +490,9 @@ export default function ReportCardPage() {
             <Button
               variant="secondary"
               size="sm"
-              loading={printing === selectedVersion}
-              disabled={selectedVersion === null || !selectedReleased}
-              onClick={() =>
-                selectedVersion !== null
-                  ? void printVersion(selectedVersion)
-                  : undefined
-              }
+              loading={printing}
+              disabled={!selectedReleased || !activePreview}
+              onClick={() => void printPreview()}
             >
               <Printer aria-hidden="true" className="size-4" />
               Print
@@ -294,7 +508,7 @@ export default function ReportCardPage() {
               }
             >
               <Download aria-hidden="true" className="size-4" />
-              Download released PDF
+              Download PDF
             </Button>
           </>
         }
@@ -348,8 +562,84 @@ export default function ReportCardPage() {
         </div>
       </Panel>
 
+      <Panel>
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="max-w-2xl">
+            <h2 className="flex items-center gap-2 text-base font-bold text-gradely-text">
+              <LayoutTemplate
+                aria-hidden="true"
+                className="size-4 text-gradely-muted"
+              />
+              Preview layout
+            </h2>
+            <p className="mt-1 text-xs leading-relaxed text-gradely-muted">
+              The selected template is used for the live preview, the browser
+              print and the downloaded PDF. The deployment default follows the
+              server’s REPORT_TEMPLATE setting, which is currently Christmas
+              for the season; choose Standard to compare or restore the
+              ordinary design.
+            </p>
+          </div>
+          <div
+            className="inline-flex flex-wrap gap-1 rounded-xl border border-slate-200 bg-slate-50 p-1"
+            role="group"
+            aria-label="Report template"
+          >
+            {TEMPLATE_CHOICES.map((choice) => {
+              const active = templateChoice === choice.value
+
+              return (
+                <button
+                  key={choice.value}
+                  type="button"
+                  aria-pressed={active}
+                  title={choice.description}
+                  onClick={() => {
+                    setActionError(null)
+                    setTemplateChoice(choice.value)
+                  }}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    active
+                      ? 'bg-gradely-navy text-white shadow-sm'
+                      : 'text-gradely-text hover:bg-white'
+                  }`}
+                >
+                  {choice.label}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <Badge tone="info">Live A4 preview</Badge>
+          <Badge tone={resolvedTemplate === 'christmas' ? 'success' : 'neutral'}>
+            {resolvedTemplate === 'christmas'
+              ? 'Christmas template'
+              : resolvedTemplate === 'standard'
+                ? 'Standard template'
+                : 'Deployment template'}
+          </Badge>
+          {activePreview ? (
+            <Badge tone="neutral">
+              Layout: {activePreview.preview.metrics.id}
+            </Badge>
+          ) : null}
+          {activePreview?.preview.academic.mixedSubjectWeights ? (
+            <Badge tone="warning">Per-subject weights</Badge>
+          ) : null}
+          {previewLoading ? (
+            <span
+              className="text-xs font-semibold text-gradely-muted"
+              aria-live="polite"
+            >
+              Updating preview…
+            </span>
+          ) : null}
+        </div>
+      </Panel>
+
       <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
-        <Panel className="p-0 sm:p-0">
+        <Panel className="overflow-hidden p-0 sm:p-0">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3">
             <div className="flex items-center gap-2">
               <FileText
@@ -369,17 +659,15 @@ export default function ReportCardPage() {
                 </span>
               ) : null}
             </div>
-            {previewLoading ? (
-              <span className="text-xs font-semibold text-gradely-muted">
-                Rendering preview…
-              </span>
-            ) : null}
+            <span className="text-xs font-semibold text-gradely-muted">
+              A4 portrait · print-ready
+            </span>
           </div>
 
           {!selectedRecord ? (
             <div className="p-5">
               <p className="text-sm text-gradely-muted">
-                No PDF preview is available for this version.
+                No report preview is available for this version.
               </p>
             </div>
           ) : !selectedReleased ? (
@@ -390,9 +678,9 @@ export default function ReportCardPage() {
                 </p>
                 <p className="mt-1 text-sm leading-relaxed text-[#7a5400]">
                   This version is still private. The backend will not return
-                  PDF bytes until a platform super administrator explicitly
-                  releases the batch. Paid billing and approval alone do not
-                  unlock it.
+                  report data or PDF bytes until a platform super administrator
+                  explicitly releases the batch. Paid billing and approval alone
+                  do not unlock it.
                 </p>
               </div>
             </div>
@@ -400,26 +688,19 @@ export default function ReportCardPage() {
             <div className="p-5">
               <ErrorNotice
                 message={previewError}
-                onRetry={() => void loadPreview()}
+                onRetry={() => refreshAll()}
               />
             </div>
-          ) : previewLoading && !previewUrl ? (
+          ) : !activePreview ? (
             <div className="p-5">
-              <LoadingPanel label="Rendering private PDF preview…" />
+              <LoadingPanel label="Building live A4 preview…" />
             </div>
-          ) : previewUrl ? (
-            <iframe
-              key={previewUrl}
-              title={`Report card preview for ${detail.card.pupilName}`}
-              src={previewUrl}
-              className="h-[78vh] min-h-[620px] w-full rounded-b-2xl border-0 bg-slate-100"
-            />
           ) : (
-            <div className="p-5">
-              <p className="text-sm text-gradely-muted">
-                No PDF preview is available for this version.
-              </p>
-            </div>
+            <ReportPreview
+              data={activePreview.preview}
+              assets={previewAssets}
+              figures={figures}
+            />
           )}
         </Panel>
 
@@ -429,9 +710,9 @@ export default function ReportCardPage() {
           </h2>
           <p className="mt-1 text-xs leading-relaxed text-gradely-muted">
             Each generation creates an immutable version with a stored
-            checksum. A version can only be previewed or downloaded after its
-            batch is explicitly released; the backend then verifies the stored
-            checksum before streaming private bytes.
+            checksum. A version can only be previewed, printed or downloaded
+            after its batch is explicitly released; the backend then verifies
+            the stored checksum before streaming private bytes.
           </p>
 
           <div className="mt-4 space-y-2">
@@ -481,9 +762,7 @@ export default function ReportCardPage() {
                     <button
                       type="button"
                       disabled={!versionReleased}
-                      onClick={() =>
-                        setSearchParams({ version: String(version.version) })
-                      }
+                      onClick={() => selectVersion(version.version)}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-semibold text-gradely-text hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
                     >
                       <Eye aria-hidden="true" className="size-3.5" />
@@ -498,7 +777,7 @@ export default function ReportCardPage() {
                       className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-semibold text-gradely-text hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
                     >
                       <Download aria-hidden="true" className="size-3.5" />
-                      Released PDF
+                      PDF
                     </button>
                   </div>
                 </div>

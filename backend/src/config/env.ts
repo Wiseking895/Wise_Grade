@@ -112,6 +112,14 @@ const envSchema = z
     PORT: z.coerce.number().int().min(1).max(65535).default(4000),
     CORS_ORIGINS: z.string().trim().min(1).optional(),
     FRONTEND_URL: z.url().default('http://localhost:5173'),
+    /**
+     * Deployment-wide report presentation. `christmas` is the active seasonal
+     * default: every report rendered without an explicit per-request template
+     * uses the Christmas decoration layer. `standard` restores the original
+     * report card and remains fully supported. Set REPORT_TEMPLATE=standard to
+     * opt a deployment out of the seasonal design.
+     */
+    REPORT_TEMPLATE: z.enum(['standard', 'christmas']).default('christmas'),
     DATABASE_URL: z.string().trim().min(1).optional(),
     /**
      * Optional direct (non-pooled) Neon connection used only by Prisma

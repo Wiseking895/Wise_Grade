@@ -1,0 +1,748 @@
+@font-face {
+  font-family: 'Report Noto Sans';
+  src: url('../assets/fonts/NotoSans-Regular.ttf') format('truetype');
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Report Noto Sans';
+  src: url('../assets/fonts/NotoSans-Bold.ttf') format('truetype');
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+}
+
+/*
+ * Live report-card preview.
+ *
+ * The page is authored in the same point units as the PDF (A4 is 595.28 x
+ * 841.89pt). The screen scale wrapper shrinks it proportionally on narrow
+ * screens; printing resets it to the exact A4 page. Colours and sizes come from
+ * the backend preview model, so the browser and the PDF share one design source.
+ */
+
+.rc-stage {
+  position: relative;
+  width: 100%;
+  padding: 16px;
+  background:
+    radial-gradient(circle at 50% 0%, #f8fafc 0%, #eef2f6 45%, #e6ebf1 100%);
+  border-radius: 0 0 1rem 1rem;
+  overflow: hidden;
+}
+
+.rc-scale-box {
+  position: relative;
+  width: 100%;
+}
+
+.rc-scale {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform-origin: top center;
+}
+
+.rc-page {
+  position: relative;
+  overflow: hidden;
+  background: #ffffff;
+  color: var(--rc-ink);
+  font-family: 'Report Noto Sans', 'Noto Sans', 'Segoe UI', sans-serif;
+  font-weight: 400;
+  line-height: 1.2;
+  box-shadow:
+    0 18px 45px rgba(15, 23, 42, 0.18),
+    0 2px 8px rgba(15, 23, 42, 0.08);
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+.rc-scale .rc-page + .rc-page {
+  margin-top: 24pt;
+}
+
+/* Mobile: default fits the page to the screen; the toggle opens a readable
+ * full-size view that scrolls horizontally inside the stage instead of
+ * shrinking the report to an unreadable miniature. */
+.rc-stage--readable {
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.rc-stage-tools {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 8px;
+}
+
+.rc-zoom-toggle {
+  border: 1px solid #cbd5e1;
+  border-radius: 999px;
+  background: #ffffff;
+  padding: 5px 14px;
+  color: #1e293b;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+}
+
+.rc-zoom-toggle:focus-visible {
+  outline: 2px solid #2d6a4f;
+  outline-offset: 2px;
+}
+
+.rc-continuation {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  height: auto;
+  min-height: 58pt;
+  text-align: center;
+}
+
+.rc-continuation-tag {
+  color: var(--rc-green);
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  line-height: 1.2;
+}
+
+.rc-continuation-rule {
+  width: calc(100% - 80pt);
+  margin-top: auto;
+  border-top: 1pt solid var(--rc-gold);
+}
+
+.rc-frame,
+.rc-decor {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.rc-frame-line {
+  position: absolute;
+  border-style: solid;
+  border-radius: 1px;
+}
+
+.rc-decor-image {
+  position: absolute;
+  max-width: none;
+  object-fit: contain;
+}
+
+.rc-content {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  z-index: 3;
+  min-height: 0;
+}
+
+.rc-bottom-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--rc-section-gap);
+  margin-top: auto;
+}
+
+.rc-header {
+  display: grid;
+  align-items: start;
+  width: 100%;
+}
+
+.rc-header--christmas {
+  grid-template-columns: var(--rc-logo-w) minmax(0, 1fr) var(--rc-photo-w);
+  column-gap: var(--rc-column-gap);
+}
+
+.rc-header--standard {
+  grid-template-columns: minmax(0, 1fr) var(--rc-photo-w);
+  column-gap: 12pt;
+}
+
+.rc-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+  text-align: center;
+}
+
+.rc-logo-slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.rc-logo-image {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.rc-logo-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  text-align: center;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: 0.04em;
+  border: 1.6pt solid var(--rc-gold);
+  box-shadow: inset 0 0 0 0.7pt var(--rc-navy);
+}
+
+.rc-center {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.rc-greeting {
+  text-align: right;
+  line-height: 1.15;
+}
+
+.rc-greeting-main {
+  color: var(--rc-red);
+  font-weight: 700;
+}
+
+.rc-greeting-sub {
+  color: var(--rc-green);
+}
+
+.rc-school-name {
+  color: var(--rc-navy);
+  font-weight: 700;
+  text-align: center;
+  line-height: 1.1;
+  overflow-wrap: anywhere;
+}
+
+.rc-school-meta {
+  color: var(--rc-navy);
+  text-align: center;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.rc-plaque {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  font-weight: 700;
+  border-radius: 12pt;
+  border: 1pt solid var(--rc-gold);
+  text-align: center;
+  letter-spacing: 0.08em;
+  box-shadow:
+    inset 0 1.5pt 0 rgba(255, 255, 255, 0.22),
+    0 1pt 0 rgba(0, 0, 0, 0.22);
+}
+
+.rc-plaque--flourish::before,
+.rc-plaque--flourish::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  width: 13pt;
+  height: 2.1pt;
+  border-radius: 1pt;
+  background: var(--rc-gold);
+  transform: translateY(-50%);
+}
+
+.rc-plaque--flourish::before {
+  right: calc(100% + 1pt);
+}
+
+.rc-plaque--flourish::after {
+  left: calc(100% + 1pt);
+}
+
+.rc-plaque--red {
+  background: linear-gradient(180deg, #ef4b57 0%, #c1121f 46%, #780000 100%);
+}
+
+.rc-plaque--green {
+  background: linear-gradient(180deg, #4c9d6c 0%, #2d6a4f 46%, #143d2c 100%);
+}
+
+.rc-subtitle {
+  color: var(--rc-navy);
+  text-align: center;
+  line-height: 1.25;
+}
+
+.rc-photo-frame {
+  position: relative;
+  flex: none;
+  border-radius: 3pt;
+  background: var(--rc-photo-fill);
+}
+
+.rc-photo-frame--christmas {
+  border: 1.2pt solid var(--rc-navy);
+  outline: 3.2pt solid var(--rc-gold);
+  outline-offset: 0.4pt;
+  box-shadow: 0 1.2pt 2.4pt rgba(0, 0, 0, 0.14);
+}
+
+.rc-photo-frame--standard {
+  border: 0.8pt solid var(--rc-border);
+}
+
+.rc-photo-image {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  border-radius: 2pt;
+}
+
+.rc-photo-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--rc-photo-line);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-align: center;
+  padding: 4pt;
+}
+
+.rc-photo-placeholder--christmas {
+  padding-bottom: 14pt;
+}
+
+.rc-photo-silhouette {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2pt;
+  color: var(--rc-photo-line);
+}
+
+.rc-photo-silhouette-head {
+  width: 26%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: var(--rc-photo-line);
+}
+
+.rc-photo-silhouette-body {
+  width: 58%;
+  height: 34%;
+  border-radius: 50% 50% 6pt 6pt;
+  background: var(--rc-photo-line);
+}
+
+.rc-photo-hint {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 4pt;
+  text-align: center;
+  color: #3f5f86;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.rc-photo-hat {
+  position: absolute;
+  z-index: 5;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+.rc-photo-sprig {
+  position: absolute;
+  left: 2pt;
+  bottom: 0;
+  width: 22pt;
+  height: 13pt;
+  z-index: 4;
+  background:
+    radial-gradient(circle at 30% 78%, #e5383b 0 1.6pt, transparent 1.8pt),
+    radial-gradient(circle at 72% 58%, #e5383b 0 1.6pt, transparent 1.8pt),
+    linear-gradient(135deg, transparent 46%, #1e5631 47% 62%, transparent 63%);
+  clip-path: polygon(0 100%, 32% 0, 45% 76%, 72% 26%, 100% 100%);
+}
+
+.rc-info {
+  display: grid;
+  grid-template-columns: 37% 34% 29%;
+  position: relative;
+  background: var(--rc-cream);
+  box-shadow: inset 0 0 0 0.5pt var(--rc-dark-green);
+}
+
+.rc-info-block {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-around;
+  min-width: 0;
+  padding: 1pt 4pt;
+}
+
+.rc-info-block + .rc-info-block {
+  border-left: 0.7pt solid var(--rc-dark-green);
+}
+
+.rc-info-row {
+  padding: 1pt 0;
+}
+
+.rc-info-row--emphasis {
+  margin: 0 -2pt;
+  padding: 1pt 2pt;
+  background: #fbf1cf;
+}
+
+.rc-info-row--emphasis.rc-info-row--standard {
+  background: #f8fafc;
+}
+
+.rc-info-label {
+  color: var(--rc-dark-green);
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: 0.02em;
+}
+
+.rc-info-value {
+  color: var(--rc-ink);
+  font-weight: 700;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.rc-section-title {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0.8pt solid var(--rc-border);
+  color: var(--rc-ink);
+  font-weight: 700;
+  text-align: center;
+  letter-spacing: 0.06em;
+}
+
+.rc-academic-head {
+  display: grid;
+  background: var(--rc-pale-green);
+  border: 0.9pt solid var(--rc-dark-green);
+  border-bottom: 1.2pt solid var(--rc-gold);
+}
+
+.rc-academic-cell {
+  min-width: 0;
+  padding: 3.5pt 2pt;
+  color: var(--rc-ink);
+  font-weight: 700;
+  line-height: 1.12;
+  overflow: hidden;
+}
+
+.rc-academic-cell + .rc-academic-cell {
+  border-left: 0.5pt solid var(--rc-dark-green);
+}
+
+.rc-academic-sublabel {
+  color: var(--rc-dark-green);
+}
+
+.rc-academic-note {
+  color: var(--rc-muted);
+  font-weight: 700;
+  padding: 1pt 3pt 0;
+}
+
+.rc-academic-row {
+  display: grid;
+  background: #ffffff;
+  border: 0.55pt solid var(--rc-dark-green);
+  border-top: 0;
+  color: var(--rc-ink);
+  font-weight: 700;
+  line-height: 1.16;
+}
+
+.rc-academic-row:nth-child(odd) {
+  background: #f4fbf5;
+}
+
+.rc-academic-row-cell {
+  min-width: 0;
+  padding: 2.5pt 2.5pt;
+  overflow-wrap: anywhere;
+}
+
+.rc-academic-row-cell + .rc-academic-row-cell {
+  border-left: 0.55pt solid var(--rc-dark-green);
+}
+
+.rc-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6pt;
+}
+
+.rc-summary-cell {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: 100%;
+  border: 1pt solid var(--rc-gold);
+  box-shadow: inset 0 0 0 0.4pt var(--rc-dark-green);
+}
+
+.rc-summary-label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 12pt;
+  margin: 1.2pt 1.2pt 0;
+  border: 0.7pt solid var(--rc-gold);
+  color: #ffffff;
+  font-weight: 700;
+  font-size: 6.8pt;
+  letter-spacing: 0.02em;
+  line-height: 1.1;
+}
+
+.rc-summary-value {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--rc-ink);
+  font-weight: 700;
+  font-size: 11.5pt;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+}
+
+.rc-remarks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8pt 8pt;
+}
+
+.rc-remark {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  background: var(--rc-cream);
+  border: 1pt solid var(--rc-gold);
+  box-shadow: inset 0 0 0 0.4pt var(--rc-dark-green);
+  /* Matches the PDF: the navy label bar is 14.5pt tall and the value starts
+   * 16pt from the top of the box, so enlarged remark text never touches it. */
+  padding: 16pt 4pt 2pt;
+  min-width: 0;
+}
+
+.rc-remark-label {
+  position: absolute;
+  top: 1pt;
+  left: 4pt;
+  right: 4pt;
+  height: 14.5pt;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3pt;
+  border: 0.7pt solid var(--rc-gold);
+  background: var(--rc-navy);
+  color: #ffffff;
+  font-weight: 700;
+  text-align: center;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rc-remark-value {
+  color: var(--rc-ink);
+  line-height: 1.3;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.rc-signature {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex: none;
+  min-width: 0;
+}
+
+.rc-signature-image {
+  position: absolute;
+  top: 3pt;
+  left: 50%;
+  transform: translateX(-50%);
+  object-fit: contain;
+  max-width: 210pt;
+}
+
+.rc-signature-line {
+  border-top: 0.9pt solid #1f2937;
+  margin-top: 0;
+}
+
+.rc-signature-name {
+  color: var(--rc-ink);
+  font-weight: 700;
+  text-align: center;
+  line-height: 1.15;
+  margin-top: 5pt;
+}
+
+.rc-signature-caption {
+  color: var(--rc-muted);
+  text-align: center;
+  line-height: 1.15;
+  margin-top: 1pt;
+}
+
+.rc-grading {
+  position: relative;
+  flex: none;
+  background: var(--rc-pale-green);
+  border: 1pt solid var(--rc-dark-green);
+  border-radius: 5pt;
+  box-shadow: inset 0 0 0 0.4pt var(--rc-gold);
+  padding: 2pt 4pt 2pt;
+  min-width: 0;
+}
+
+.rc-grading-plaque {
+  height: 12pt;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6pt;
+  border: 0.8pt solid var(--rc-gold);
+  background: linear-gradient(180deg, #4c9d6c 0%, #2d6a4f 46%, #143d2c 100%);
+  color: #ffffff;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.rc-grading-row {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  column-gap: 10pt;
+}
+
+.rc-grading-band {
+  display: flex;
+  align-items: baseline;
+  gap: 2pt;
+  min-width: 0;
+  padding: 0 0.5pt;
+  white-space: nowrap;
+}
+
+.rc-grading-label {
+  color: var(--rc-ink);
+  font-weight: 700;
+  line-height: 1.15;
+}
+
+.rc-grading-remark {
+  color: var(--rc-muted);
+  font-weight: 700;
+  line-height: 1.15;
+}
+
+.rc-footer {
+  position: absolute;
+  z-index: 4;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6.5pt;
+  border: 0.4pt solid #e5e7eb;
+  background: rgba(255, 255, 255, 0.92);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rc-footer--christmas {
+  border-radius: 9.5pt;
+  border: 1.1pt solid var(--rc-gold);
+  box-shadow: inset 0 0 0 0.4pt #52b788;
+  font-weight: 700;
+}
+
+/* Hidden on screen, exact A4 when printing. */
+.report-print-root {
+  display: none;
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 0;
+  }
+
+  html,
+  body {
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+
+  body > :not(.report-print-root) {
+    display: none !important;
+  }
+
+  .report-print-root {
+    display: block !important;
+    position: static !important;
+    background: #ffffff !important;
+  }
+
+  .report-print-root .rc-page {
+    width: 595.28pt !important;
+    height: 841.89pt !important;
+    margin: 0 !important;
+    box-shadow: none !important;
+    page-break-after: always;
+    break-after: page;
+    break-inside: avoid;
+  }
+
+  .report-print-root .rc-page:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+}

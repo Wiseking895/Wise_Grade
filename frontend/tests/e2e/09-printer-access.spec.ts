@@ -114,7 +114,9 @@ test.describe.serial('Phase 6C · external printer access', () => {
     expect(printResponse.headers()['content-type']).toContain('application/pdf')
     const printPdf = Buffer.from(await printResponse.body())
     expect(printPdf.subarray(0, 5).toString('latin1')).toBe('%PDF-')
-    expect(countPdfPages(printPdf)).toBe(2)
+    // Enlarged report typography paginates; the collection contains at least
+    // one A4 page per pupil plus any continuation pages.
+    expect(countPdfPages(printPdf)).toBeGreaterThanOrEqual(2)
 
     await expect(
       printer

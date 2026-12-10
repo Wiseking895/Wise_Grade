@@ -22,5 +22,14 @@ export default defineConfig({
     // Report PDF rendering is CPU-heavy. The default 5s timeout is too tight
     // when Vitest runs the full suite across many parallel workers.
     testTimeout: 15_000,
+    // Setup hooks register schools and hash credentials; on slower Windows CI
+    // machines that can exceed Vitest's 10s default even though the tests pass.
+    hookTimeout: 30_000,
+    // Every worker loads native Sharp/@resvg libraries, and the PostgreSQL
+    // integration suites share one test database. Running multiple files at
+    // once exhausts memory on an 8 GB Windows machine (workers abort with
+    // breakpoint/stack-overrun exits) or makes the integration files time out
+    // on database contention. One file at a time is slower but deterministic.
+    maxWorkers: 1,
   },
 })

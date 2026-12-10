@@ -30,7 +30,16 @@ import type {
   ReportRequestResult,
   ReportSettings,
   ReportSettingsInput,
+  ReportTemplate,
 } from './types'
+import {
+  christmasTemplateAssetPath,
+  reportPreviewAssetPath,
+  reportPreviewDataPath,
+  type PreviewAssetKind,
+  type PreviewTemplateChoice,
+} from './preview-logic'
+import type { ReportPreviewResponse } from './preview-types'
 
 function reportPath(schoolId: string, suffix = ''): string {
   return `/api/schools/${schoolId}/reports${suffix}`
@@ -333,12 +342,14 @@ export function fetchReportPreview(
   schoolId: string,
   reportCardId: string,
   version?: number,
+  template?: ReportTemplate,
 ) {
   return fetchPrivateBlob(
     reportPath(
       schoolId,
       `/cards/${reportCardId}/preview${queryString({
         version: version === undefined ? undefined : String(version),
+        template,
       })}`,
     ),
     'application/pdf',
@@ -349,10 +360,46 @@ export function fetchStoredReportPdf(
   schoolId: string,
   reportCardId: string,
   version: number,
+  template?: ReportTemplate,
 ) {
   return fetchPrivateBlob(
-    reportPath(schoolId, `/cards/${reportCardId}/versions/${version}/pdf`),
+    reportPath(
+      schoolId,
+      `/cards/${reportCardId}/versions/${version}/pdf${queryString({
+        template,
+      })}`,
+    ),
     'application/pdf',
+  )
+}
+
+export function getReportPreviewData(
+  schoolId: string,
+  reportCardId: string,
+  version: number | undefined,
+  choice: PreviewTemplateChoice,
+) {
+  return apiRequest<ReportPreviewResponse>(
+    reportPreviewDataPath(schoolId, reportCardId, version, choice),
+  )
+}
+
+export function fetchReportPreviewAsset(
+  schoolId: string,
+  reportCardId: string,
+  kind: PreviewAssetKind,
+  version: number | undefined,
+) {
+  return fetchPrivateBlob(
+    reportPreviewAssetPath(schoolId, reportCardId, kind, version),
+    'image/*',
+  )
+}
+
+export function fetchChristmasTemplateAsset(schoolId: string, key: string) {
+  return fetchPrivateBlob(
+    christmasTemplateAssetPath(schoolId, key),
+    'image/png',
   )
 }
 

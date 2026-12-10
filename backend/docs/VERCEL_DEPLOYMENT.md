@@ -48,8 +48,8 @@ Confirm these settings before the first deploy:
 - Build Command: `npm run build` (already in `vercel.json`)
 - Install Command: `npm ci` (already in `vercel.json`)
 - Output Directory: `dist` (also set explicitly in `vercel.json`; see below)
-- Node.js version: **24.x** (the existing project setting, which satisfies
-  `engines.node >= 20.19`) or 22.x
+- Node.js version: **24.x** (verified with Node 24.18.0, which satisfies
+  `engines.node >= 20.19`). Node 22.x is the oldest realistic alternative.
 
 State observed on 2026-11-17: Root Directory `backend` and Node 24.x were already
 correct; the Framework Preset was still **Express**, Build/Install Command were
@@ -80,6 +80,88 @@ served; they exist only to satisfy the platform's build output check.
 `prisma generate` runs automatically through the `prebuild` script. Do not
 override the build command with a plain `tsc` call, or the Prisma Client will
 not exist.
+
+### Report fonts and Christmas assets
+
+`postbuild` runs `scripts/copy-report-assets.mjs`, which copies:
+
+- `src/reports/fonts/` to `dist/reports/fonts/`
+- `src/reports/assets/` to `dist/reports/assets/`
+
+The ten Christmas PNGs therefore ship in
+`dist/reports/assets/christmas/`, and the two embedded fonts ship in
+`dist/reports/fonts/`. `api/index.js` uses `includeFiles: "dist/**"` in
+`vercel.json`, so the serverless function can read these files at runtime.
+`docs/references/` is outside `src/` and is never copied into `dist`.
+
+`sharp` and `@resvg/resvg-js` are Linux N-API dependencies. They are declared
+as production dependencies and their Linux x64 optional packages are present in
+`package-lock.json`; `npm ci` on Vercel installs the Linux binaries. Report
+generation processes assets in memory and writes no files to the function
+filesystem. Processed decoration buffers are cached once per warm instance.
+
+### npm 12 install-script approvals
+
+npm 12 blocks dependency lifecycle scripts by default. The backend therefore
+commits a pinned `allowScripts` object map in `package.json`:
+
+```json
+"allowScripts": {
+  "@prisma/engines@7.10.1": true,
+  "esbuild@0.28.2": true,
+  "prisma@7.10.1": true
+}
+```
+
+These three packages must run their install scripts: `@prisma/engines` and
+`prisma` fetch the Prisma engines, and `esbuild` verifies/downloads its binary
+(used by `tsx` and Vitest). `prisma` and `@prisma/engines` are present even in a
+production-only install because `@prisma/client` 7 depends on the Prisma CLI;
+`esbuild` only appears in development installs. Approvals are pinned to exact
+versions on purpose: a dependency bump requires a new explicit approval instead
+of silently granting script execution to arbitrary future releases.
+
+The object form is mandatory. npm 12 ignores an `allowScripts` array, and
+`--allow-scripts=<pkg>` is rejected for project-scoped installs with
+`npm error code EALLOWSCRIPTS`. The committed `package.json` field also
+overrides any user-level `~/.npmrc allow-scripts` list, so a developer machine
+cannot accidentally widen or narrow the project's approvals. The harmless
+warning `npm warn install-scripts .npmrc allow-scripts setting is being ignored
+because package.json declares its own allowScripts field` confirms that the
+project file is in control.
+
+When `package-lock.json` legitimately changes a dependency version, run:
+
+```bash
+npm install-scripts ls          # lists pending approvals
+npm install-scripts approve <pkg> [<pkg> ...]
+npm install-scripts ls          # must print an empty allowScripts list
+```
+
+`npm install-scripts approve` writes pinned `pkg@version` entries into the
+object. Commit the updated `package.json`. Do not use `approve --all` and do not
+add `ignore-scripts=true`; both weaken the default protection.
+
+### PDF and ZIP response streaming
+
+Report downloads are streamed from the shared helpers in
+`src/reports/http.ts`. `sendPdf` and `sendZip` write the generated buffer in
+256 KB chunks with backpressure (`res.write` + `drain`), set
+`Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`, and
+end the response themselves. No `Content-Length` is sent, so Vercel uses a
+chunked response rather than its 4.5 MB buffered-body limit. A Christmas report
+is roughly 3.7 MB; merged PDFs and ZIP archives can exceed 4.5 MB, which is why
+the buffered `res.send()` path is not used. The bytes are unchanged: the same
+buffer is sliced, not re-encoded. An ordinary (non-Christmas) report and a
+Christmas report use the same transport, and the same helper serves the school
+administrator and restricted printer routes.
+
+`api/index.js` passes Vercel's native `IncomingMessage`/`ServerResponse` objects
+directly to Express. There is no buffering adapter, so `res.write` reaches the
+platform as a real stream. This was verified locally through the compiled
+serverless entry point: chunked transfer, no `Content-Length`, and byte/hash
+equality with the source buffer.
+
 
 ## 3. Environment variable names
 
@@ -134,6 +216,7 @@ placeholders; never commit real values.
 | `REVERSE_GEOCODING_URL` | Defaults to public OSM Nominatim. |
 | `REVERSE_GEOCODING_API_KEY` | Only if the geocoder needs a key. |
 | `REVERSE_GEOCODING_USER_AGENT` | Identifying User-Agent; set in production. |
+| `REPORT_TEMPLATE` | `christmas` (active seasonal default) or `standard`. Applies to every report rendered by this deployment, including previews and PDFs re-rendered from stored snapshots. Set `standard` to restore the ordinary report after the season. |
 
 Never create a `VITE_` variable containing any of the above. `TEST_DATABASE_URL`
 must never be configured on Vercel.
@@ -417,8 +500,69 @@ The production frontend is `https://wisegrade.app` and is built with
 6. If the frontend preview URL differs, add that exact origin to the backend
    preview `CORS_ORIGINS`; wildcards are rejected.
 
-## 9. Known platform limits and risks
+## 9. Local production verification
 
+Run these from `backend/` on Linux x64 with Node 24 (WSL 2 is acceptable; the
+native `sharp` and `@resvg/resvg-js` binaries must be the Linux variants):
+
+```bash
+npm ci --no-audit --no-fund
+npm run prisma:validate
+npm run typecheck
+npm run lint
+npm test
+npm run build
+npx tsx scripts/verify-serverless-e2e.mts
+```
+
+`scripts/verify-serverless-e2e.mts` uses the compiled output, not the TypeScript
+sources:
+
+- imports `api/index.js` (the real Vercel entry) and serves `/api/health` on a
+  real `node:http` server;
+- imports `dist/reports/christmas.js` and asserts all ten figures load from
+  `dist/reports/assets/christmas/`;
+- renders an ordinary and a Christmas PDF with `dist/reports/pdf.js`;
+- streams a Christmas PDF and a ZIP larger than 4.5 MB through the production
+  `createServerlessHandler` adapter and the shared `sendPdf`/`sendZip` helpers,
+  asserting chunked transfer, no `Content-Length`, byte-for-byte SHA-256
+  equality, and recovery after a mid-stream client disconnect.
+
+To prove the function bundle is complete without development dependencies,
+copy `package.json`, `package-lock.json`, `api/` and `dist/` into a clean
+directory and run a production-only install:
+
+```bash
+npm ci --omit=dev --no-audit --no-fund
+node -e "import('./api/index.js').then(() => console.log('entry loaded'))"
+```
+
+Then import `dist/reports/pdf.js` and render one Christmas report. The current
+build passes this check: 10 figures load, the ordinary PDF is one page, and the
+Christmas PDF is one page.
+
+The actual `vercel build` command cannot run in this repository until the
+checkout is linked to the existing `gradely-backend` project (or a new project
+is created). Both operations require Vercel account authorization and were
+deliberately not performed. The checks above emulate the function bundle using
+the same compiled entry, the same `dist` payload referenced by
+`functions.api/index.js.includeFiles`, and a production-only dependency tree.
+They do not replace a real platform build; run `vercel build` (or a Git deploy)
+once the project is authorized.
+
+## 10. Known platform limits and risks
+
+- **Response size and streaming:** Vercel limits non-streamed function
+  responses to about 4.5 MB. A Christmas report is roughly 3.7 MB, but a batch
+  ZIP can exceed 7 MB. Report downloads must keep using `sendPdf`/`sendZip` from
+  `src/reports/http.ts`; replacing them with `res.send()` would reintroduce the
+  platform limit. Streaming was verified end-to-end locally; the platform-side
+  limit is not re-tested until a real deployment.
+- **Report rendering cost:** a Christmas report is CPU-heavy (ten PNGs decoded
+  and Sharp-processed once per warm instance, then cached). The first render in
+  a cold instance is noticeably slower than later renders. `maxDuration` is 60
+  seconds, which is sufficient for the verified sample set; monitor duration if
+  very large classes are rendered in one request.
 - **Request body size:** Vercel caps serverless request bodies at approximately
   4.5 MB. The API still accepts `8mb` JSON locally, but a pupil photo whose
   base64 payload exceeds the Vercel limit will be rejected with 413 before

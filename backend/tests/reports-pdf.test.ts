@@ -6,6 +6,7 @@ import {
   ReportLayoutOverflowError,
 } from '../src/reports/pdf.js'
 import { buildReportSet } from '../src/reports/snapshot.js'
+import { FOOTER_TEXT } from '../src/reports/display.js'
 import {
   DEFAULT_PUPILS,
   DEFAULT_SUBJECTS,
@@ -440,7 +441,7 @@ describe('report PDF rendering', () => {
       'TEACHER',
       'ATTITUDE',
       'GRADING SCALE',
-      'Page 1 of 1',
+      FOOTER_TEXT,
     ]) {
       expect(text).toContain(heading)
     }
@@ -472,9 +473,10 @@ describe('report PDF rendering', () => {
       expect(box.y + box.height).toBeLessThanOrEqual(841.9)
     }
 
-    const footer = items.find((item) => item.text.includes('Page 1 of 1'))!
+    const footer = items.find((item) => item.text.includes(FOOTER_TEXT))!
     expect(footer.y).toBeGreaterThan(10)
     expect(footer.y).toBeLessThan(40)
+    expect(text).not.toContain('Page 1 of 1')
   })
 
   it('prints a long grading scale without overflowing the page', async () => {

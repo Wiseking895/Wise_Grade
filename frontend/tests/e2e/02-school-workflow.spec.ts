@@ -564,15 +564,24 @@ test.describe.serial('Phase 6C · school workflow', () => {
     await expect(
       page.getByRole('heading', { name: 'Report card preview' }),
     ).toBeVisible()
-    await expect(
-      // Report snapshots use first name, last name, other names.
-      page.getByTitle('Report card preview for Ama Mensah Akua'),
-    ).toBeVisible()
+    const previewArticle = page
+      .getByRole('article', {
+        name: 'Phase 6C Demo Academy report card',
+      })
+      .first()
+    await expect(previewArticle).toBeVisible()
+
+    // The Christmas frame and figure layers must actually occupy the page.
+    // A zero-width absolute layer silently hides garlands/gifts/artwork.
+    await expect(previewArticle.locator('.rc-frame-line').first()).toBeVisible()
+    const firstFigure = previewArticle.locator('.rc-decor-image').first()
+    await expect(firstFigure).toBeVisible()
+    const figureBox = await firstFigure.boundingBox()
+    expect(figureBox?.width ?? 0).toBeGreaterThan(0)
+    expect(figureBox?.height ?? 0).toBeGreaterThan(0)
 
     const downloadPromise = page.waitForEvent('download')
-    await page
-      .getByRole('button', { name: 'Download released PDF' })
-      .click()
+    await page.getByRole('button', { name: 'Download PDF' }).click()
     const download = await downloadPromise
     expect(download.suggestedFilename()).toMatch(/\.pdf$/i)
     await download.saveAs('./.artifacts/phase6c/ama-mensah-report-card.pdf')
@@ -598,8 +607,9 @@ test.describe.serial('Phase 6C · school workflow', () => {
     expect(printed.headers()['content-type']).toContain('application/pdf')
     const printPdf = Buffer.from(await printed.body())
     expect(printPdf.subarray(0, 5).toString('latin1')).toBe('%PDF-')
-    // One page per pupil in the combined print document.
-    expect(countPdfPages(printPdf)).toBe(2)
+    // Larger report typography paginates, so the combined print contains at
+    // least one page per pupil (and may contain continuation pages).
+    expect(countPdfPages(printPdf)).toBeGreaterThanOrEqual(2)
     await expect(
       page
         .getByRole('status')

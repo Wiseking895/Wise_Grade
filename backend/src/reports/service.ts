@@ -11,6 +11,7 @@ import {
   type ReportPdfAssets,
   type ReportPdfOptions,
   type ReportPdfResult,
+  type ReportTemplate,
 } from './pdf.js'
 import type {
   ReportActor,
@@ -37,6 +38,13 @@ import {
   type ReportSnapshot,
 } from './snapshot.js'
 import { buildZipArchive, safeZipName } from './zip.js'
+import {
+  CHRISTMAS_FIGURE_KEYS,
+  buildReportPreview,
+  type ChristmasFigureKey,
+  type ReportPreviewData,
+} from './preview-model.js'
+import { loadChristmasFigures } from './christmas.js'
 
 export interface UploadReportAssetInput {
   kind: 'EMBLEM' | 'CREST' | 'SIGNATURE'
@@ -116,6 +124,19 @@ export interface ReportPreviewResult {
   checksum: string
 }
 
+export type ReportPreviewAssetKind = 'logo' | 'photo' | 'signature'
+
+export interface ReportPreviewAsset {
+  data: Buffer
+  contentType: string
+  etag: string
+}
+
+export interface ReportPreviewDataResult {
+  preview: ReportPreviewData
+  selectedVersion: number
+}
+
 export interface ReportCollectionItem {
   reportCardId: string
   pupilName: string
@@ -153,6 +174,8 @@ export interface ReportArchiveResult {
 export interface ReportServiceOptions {
   repository: ReportRepository
   storage: StorageAdapter
+  /** Deployment-wide report presentation template. Defaults to standard. */
+  template?: ReportTemplate
   renderPdf?: (
     snapshot: ReportSnapshot,
     assets?: ReportPdfAssets,
@@ -216,11 +239,33 @@ export class ReportService {
   private readonly repository: ReportRepository
   private readonly storage: StorageAdapter
   private readonly renderPdf: NonNullable<ReportServiceOptions['renderPdf']>
+  private readonly template: ReportTemplate
 
   constructor(options: ReportServiceOptions) {
     this.repository = options.repository
     this.storage = options.storage
     this.renderPdf = options.renderPdf ?? renderReportPdf
+    this.template = options.template ?? 'standard'
+  }
+
+  /** Deployment-wide template used when a request omits `template`. */
+  get deploymentTemplate(): ReportTemplate {
+    return this.template
+  }
+
+  /**
+   * Renders a report with the deployment-selected presentation template so
+   * every generated, previewed, downloaded and merged PDF stays consistent.
+   */
+  private render(
+    snapshot: ReportSnapshot,
+    assets?: ReportPdfAssets,
+    options: ReportPdfOptions = {},
+  ): Promise<ReportPdfResult> {
+    return this.renderPdf(snapshot, assets, {
+      ...options,
+      template: options.template ?? this.template,
+    })
   }
 
   async getSettings(
@@ -648,7 +693,7 @@ export class ReportService {
 
         const versionId = randomUUID()
         const assets = await this.loadAssets(build.snapshot)
-        const pdf = await this.renderPdf(build.snapshot, assets)
+        const pdf = await this.render(build.snapshot, assets)
         const storageKey = `schools/${actor.schoolId}/reports/${input.academicTermId}/${build.pupil.id}/${versionId}.pdf`
 
         await this.storage.putObject(storageKey, pdf.data, 'application/pdf')
@@ -1450,7 +1495,7 @@ export class ReportService {
 
         const versionId = randomUUID()
         const assets = await this.loadAssets(build.snapshot)
-        const pdf = await this.renderPdf(build.snapshot, assets)
+        const pdf = await this.render(build.snapshot, assets)
         const storageKey = `schools/${actor.schoolId}/reports/${batch.academicTermId}/${build.pupil.id}/${versionId}.pdf`
 
         await this.storage.putObject(storageKey, pdf.data, 'application/pdf')
@@ -1658,6 +1703,7 @@ export class ReportService {
     reportCardId: string,
     version?: number,
     audit?: ReportAuditContext,
+    template?: ReportTemplate,
   ): Promise<ReportPreviewResult> {
     const detail = await this.repository.getCard(actor, reportCardId)
 
@@ -1688,8 +1734,9 @@ export class ReportService {
     }
 
     const assets = await this.loadAssets(selected.snapshot)
-    const pdf = await this.renderPdf(selected.snapshot, assets, {
+    const pdf = await this.render(selected.snapshot, assets, {
       released: true,
+      template,
     })
 
     if (audit) {
@@ -1712,11 +1759,182 @@ export class ReportService {
     }
   }
 
+  /**
+   * Resolves the requested immutable version and enforces the same release and
+   * class-access rules as the PDF preview. Every preview route shares this so a
+   * new representation can never bypass the release gate.
+   */
+  private async selectReleasedVersion(
+    actor: ReportActor,
+    reportCardId: string,
+    version?: number,
+  ): Promise<{
+    snapshot: ReportSnapshot
+    version: number
+    cardId: string
+  }> {
+    const detail = await this.repository.getCard(actor, reportCardId)
+
+    if (!detail) {
+      throw new HttpError(404, 'Report card not found')
+    }
+
+    await this.assertClassReadable(actor, detail.card.classId)
+
+    const selected =
+      version === undefined
+        ? detail.versions[0]
+        : detail.versions.find((item) => item.version === version)
+
+    if (!selected) {
+      throw new HttpError(404, 'Report version not found')
+    }
+
+    if (selected.releaseStatus !== 'RELEASED') {
+      throw new HttpError(
+        403,
+        'This report has not been released by the platform administrator.',
+      )
+    }
+
+    if (!isSnapshot(selected.snapshot)) {
+      throw new HttpError(500, 'The stored report snapshot is invalid')
+    }
+
+    return {
+      snapshot: selected.snapshot,
+      version: selected.version,
+      cardId: detail.card.id,
+    }
+  }
+
+  /**
+   * Builds the semantic data model for the live browser preview. The model is
+   * derived from the same immutable snapshot and the same layout planner as the
+   * PDF, so the on-screen card and the printed card always agree.
+   */
+  async getCardPreviewData(
+    actor: ReportActor,
+    reportCardId: string,
+    version: number | undefined,
+    template: ReportTemplate,
+    audit?: ReportAuditContext,
+  ): Promise<ReportPreviewDataResult> {
+    const selected = await this.selectReleasedVersion(
+      actor,
+      reportCardId,
+      version,
+    )
+    const assets = await this.loadAssets(selected.snapshot)
+
+    let figureAvailability:
+      | Partial<Record<ChristmasFigureKey, boolean>>
+      | undefined
+
+    if (template === 'christmas') {
+      const figures = await loadChristmasFigures()
+      figureAvailability = {}
+
+      for (const key of CHRISTMAS_FIGURE_KEYS) {
+        figureAvailability[key] = Boolean(figures[key]?.length)
+      }
+    }
+
+    const preview = buildReportPreview({
+      snapshot: selected.snapshot,
+      template,
+      figureAvailability,
+      assetAvailability: {
+        schoolLogo: Boolean(
+          assets.schoolLogo ?? assets.emblem ?? assets.crest,
+        ),
+        pupilPhoto: Boolean(assets.pupilPhoto),
+        signature: Boolean(assets.signature),
+      },
+      fileNameHint: reportFileName(
+        selected.snapshot.pupil.admissionNumber,
+        selected.version,
+      ).replace(/\.pdf$/, ''),
+    })
+
+    if (audit) {
+      await this.repository.recordReportAccess(
+        actor,
+        selected.cardId,
+        'REPORT_ACCESSED',
+        audit,
+      )
+    }
+
+    return { preview, selectedVersion: selected.version }
+  }
+
+  /**
+   * Serves one private image used by the browser preview. The bytes come from
+   * the snapshot's storage keys, never from a client-supplied path, so a caller
+   * cannot read another school's object or probe the storage layout.
+   */
+  async getCardPreviewAsset(
+    actor: ReportActor,
+    reportCardId: string,
+    version: number | undefined,
+    kind: ReportPreviewAssetKind,
+  ): Promise<ReportPreviewAsset> {
+    const selected = await this.selectReleasedVersion(
+      actor,
+      reportCardId,
+      version,
+    )
+    const snapshot = selected.snapshot
+
+    const key =
+      kind === 'logo'
+        ? (snapshot.school.logoObjectKey ??
+          snapshot.school.emblemObjectKey ??
+          snapshot.school.crestObjectKey)
+        : kind === 'photo'
+          ? snapshot.pupil.photoObjectKey
+          : snapshot.document.signatureObjectKey
+
+    const data = await this.readOptional(key ?? null)
+
+    if (!data || data.length === 0) {
+      throw new HttpError(404, 'Preview asset not available')
+    }
+
+    return {
+      data,
+      contentType: imageContentType(data),
+      etag: sha256(data),
+    }
+  }
+
+  /** Serves one prepared Christmas decoration figure to an authorized admin. */
+  async getChristmasTemplateAsset(name: string): Promise<ReportPreviewAsset> {
+    if (!CHRISTMAS_FIGURE_KEYS.includes(name as ChristmasFigureKey)) {
+      throw new HttpError(404, 'Template asset not found')
+    }
+
+    const figures = await loadChristmasFigures()
+    const data = figures[name as ChristmasFigureKey]
+
+    if (!data || data.length === 0) {
+      throw new HttpError(404, 'Template asset not found')
+    }
+
+    return {
+      data,
+      contentType: 'image/png',
+      etag: sha256(data),
+    }
+  }
+
   async getStoredPdf(
     actor: ReportActor,
     reportCardId: string,
     version: number,
     audit?: ReportAuditContext,
+    template?: ReportTemplate,
   ): Promise<ReportPreviewResult> {
     const found = await this.repository.getVersion(
       actor,
@@ -1756,8 +1974,9 @@ export class ReportService {
     }
 
     const assets = await this.loadAssets(found.version.snapshot)
-    const pdf = await this.renderPdf(found.version.snapshot, assets, {
+    const pdf = await this.render(found.version.snapshot, assets, {
       released: true,
+      template,
     })
 
     if (audit) {
@@ -1815,7 +2034,7 @@ export class ReportService {
       }
 
       const assets = await this.loadAssets(selected.snapshot)
-      const rendered = await this.renderPdf(selected.snapshot, assets, {
+      const rendered = await this.render(selected.snapshot, assets, {
         released: true,
       })
       const source = await PDFDocument.load(rendered.data)
@@ -2006,7 +2225,7 @@ export class ReportService {
         }
 
         const assets = await this.loadAssets(selected.snapshot)
-        const rendered = await this.renderPdf(selected.snapshot, assets, {
+        const rendered = await this.render(selected.snapshot, assets, {
           released: true,
         })
         const source = await PDFDocument.load(rendered.data)
@@ -2095,7 +2314,7 @@ export class ReportService {
         }
 
         const assets = await this.loadAssets(selected.snapshot)
-        const rendered = await this.renderPdf(selected.snapshot, assets, {
+        const rendered = await this.render(selected.snapshot, assets, {
           released: true,
         })
 
@@ -2435,4 +2654,12 @@ export class ReportService {
 function reportFileName(admissionNumber: string, version: number): string {
   const safeAdmission = admissionNumber.replace(/[^A-Za-z0-9_-]+/g, '-')
   return `report-${safeAdmission}-v${version}.pdf`
+}
+
+function imageContentType(data: Buffer): string {
+  if (data.length >= 2 && data[0] === 0xff && data[1] === 0xd8) {
+    return 'image/jpeg'
+  }
+
+  return 'image/png'
 }

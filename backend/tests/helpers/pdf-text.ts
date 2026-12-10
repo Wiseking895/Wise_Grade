@@ -1,6 +1,24 @@
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs'
 
 /**
+ * Opens a PDF once and returns its page count. The document is destroyed after
+ * reading so pdf.js does not keep worker state alive between tests.
+ */
+export async function countPdfPages(data: Buffer): Promise<number> {
+  const loadingTask = getDocument({
+    data: new Uint8Array(data),
+    useSystemFonts: true,
+  })
+  const document = await loadingTask.promise
+
+  try {
+    return document.numPages
+  } finally {
+    await loadingTask.destroy()
+  }
+}
+
+/**
  * PDF text is stored in compressed UTF-16 streams, so a naive latin1 scan of
  * the raw bytes cannot see rendered labels. Extract the visible text instead.
  */

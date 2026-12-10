@@ -1,4 +1,4 @@
-import { Router, type Request, type RequestHandler, type Response } from 'express'
+import { Router, type Request, type RequestHandler } from 'express'
 import type { z } from 'zod'
 import type { AuthRepository } from '../auth/repository.js'
 import { HttpError } from '../errors/http-error.js'
@@ -10,6 +10,7 @@ import {
   silentNotifier,
   type PlatformNotifier,
 } from '../platform/notifications.js'
+import { sendPdf } from '../reports/http.js'
 import type {
   ReportActor,
 } from '../reports/repository.js'
@@ -94,17 +95,6 @@ function parseQuery<T>(schema: z.ZodType<T>, query: unknown): T {
   }
 
   return result.data
-}
-
-function sendPdf(res: Response, data: Buffer, fileName: string): void {
-  res.setHeader('Content-Type', 'application/pdf')
-  res.setHeader(
-    'Content-Disposition',
-    `inline; filename="${fileName.replace(/["\\]/g, '')}"`,
-  )
-  res.setHeader('Cache-Control', 'private, no-store')
-  res.setHeader('X-Content-Type-Options', 'nosniff')
-  res.status(200).send(data)
 }
 
 /**

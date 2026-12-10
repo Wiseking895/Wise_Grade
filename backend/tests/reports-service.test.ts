@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { HttpError } from '../src/errors/http-error.js'
 import { ReportService } from '../src/reports/service.js'
+import { FOOTER_TEXT } from '../src/reports/display.js'
 import { MemoryStorageAdapter } from '../src/storage/storage.js'
 import type { ReportActor } from '../src/reports/repository.js'
 import { FakeReportRepository } from './helpers/fake-report-repository.js'
+import { extractPdfText } from './helpers/pdf-text.js'
 import { makeReportData } from './helpers/report-fixtures.js'
 
 const admin: ReportActor = {
@@ -636,6 +638,34 @@ describe('bulk report collections', () => {
     expect(print.pageCount).toBeGreaterThanOrEqual(3)
     expect(print.fileName).toMatch(/^term-reports\.pdf$/)
   })
+
+  it('renders merged PDFs with the deployment Christmas template', async () => {
+    const { repository, storage } = await releasedSetup()
+    // Mirrors app wiring: the deployment template is injected once and every
+    // merged/zip render inherits it without a per-call override.
+    const christmas = new ReportService({
+      repository,
+      storage,
+      template: 'christmas',
+    })
+
+    expect(christmas.deploymentTemplate).toBe('christmas')
+
+    const print = await christmas.getReportCollectionPdf(
+      admin,
+      { academicTermId: 'term-1' },
+      audit,
+    )
+    const text = await extractPdfText(print.data)
+
+    expect(print.included).toBe(3)
+    expect(text).toContain('Merry Christmas')
+    expect(text).toContain('REPORT CARD')
+    expect(text).toContain('ACADEMIC PERFORMANCE')
+    expect(text).toContain(FOOTER_TEXT)
+    expect(text).not.toContain('Page 1 of 1')
+    expect(print.pageCount).toBeGreaterThanOrEqual(3)
+  }, 60_000)
 
   it('reports cards without a released version as explicit exclusions', async () => {
     const { service, repository } = await releasedSetup()

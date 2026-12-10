@@ -1,5 +1,41 @@
 import type { Response } from 'express'
 
+const STREAM_CHUNK_BYTES = 256 * 1024
+
+/**
+ * Writes a report buffer as a chunked response instead of a single
+ * `res.send()` payload. Vercel limits non-streamed response bodies to 4.5 MB;
+ * a Christmas report is roughly 3.7 MB and a multi-pupil merged PDF or ZIP is
+ * larger than that. Chunked streaming keeps those downloads inside the
+ * platform's streamed-response allowance without changing the bytes.
+ */
+function sendBuffer(res: Response, data: Buffer): void {
+  res.status(200)
+
+  let offset = 0
+
+  const writeNext = (): void => {
+    if (res.destroyed || res.writableEnded) {
+      return
+    }
+
+    while (offset < data.length) {
+      const end = Math.min(offset + STREAM_CHUNK_BYTES, data.length)
+      const canContinue = res.write(data.subarray(offset, end))
+      offset = end
+
+      if (!canContinue) {
+        res.once('drain', writeNext)
+        return
+      }
+    }
+
+    res.end()
+  }
+
+  writeNext()
+}
+
 /**
  * Shared response helpers for report PDF/ZIP downloads.
  *
@@ -15,7 +51,7 @@ export function sendPdf(res: Response, data: Buffer, fileName: string): void {
   )
   res.setHeader('Cache-Control', 'private, no-store')
   res.setHeader('X-Content-Type-Options', 'nosniff')
-  res.status(200).send(data)
+  sendBuffer(res, data)
 }
 
 export function sendZip(res: Response, data: Buffer, fileName: string): void {
@@ -26,7 +62,7 @@ export function sendZip(res: Response, data: Buffer, fileName: string): void {
   )
   res.setHeader('Cache-Control', 'private, no-store')
   res.setHeader('X-Content-Type-Options', 'nosniff')
-  res.status(200).send(data)
+  sendBuffer(res, data)
 }
 
 /**

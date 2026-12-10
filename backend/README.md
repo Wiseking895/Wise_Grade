@@ -539,7 +539,24 @@ caller's class assignment inside the service.
 | `GET` | `/cards` | Assigned teacher or admin | List report cards |
 | `GET` | `/cards/:reportCardId` | Assigned teacher or admin | Read card, versions and inputs |
 | `GET` | `/cards/:reportCardId/preview` | Assigned teacher or admin | Render a private draft PDF |
+| `GET` | `/cards/:reportCardId/preview-data` | `SCHOOL_ADMIN` | Presentation model for the live A4 web preview |
+| `GET` | `/cards/:reportCardId/preview/assets/:kind` | `SCHOOL_ADMIN` | Stream a private preview logo, photo or signature |
+| `GET` | `/christmas-assets/:name` | `SCHOOL_ADMIN` | Stream a prepared Christmas decoration figure |
 | `GET` | `/cards/:reportCardId/versions/:version/pdf` | Assigned teacher or admin | Download an exact stored version |
+
+The preview, preview-data and PDF routes accept optional `version` and
+`template` query parameters. `template` is `standard` or `christmas`; when it is
+omitted the deployment's `REPORT_TEMPLATE` value is used. The repository default
+is currently `christmas` for the season, so previews, print, downloads, merged
+PDFs and ZIPs all use the Christmas design unless an explicit template is
+requested. Set `REPORT_TEMPLATE=standard` to restore the ordinary report; the
+standard template remains fully available. The browser preview consumes the
+same immutable snapshot and the same layout-planner metrics as the PDF, so
+content, ordering, template composition, colours and artwork stay in sync.
+Private images are streamed as authenticated bytes with `ETag` support; the
+frontend never receives storage keys or data URLs. The preview is
+`SCHOOL_ADMIN`-only, matching the existing rule that class and subject teachers
+cannot print or download generated reports.
 
 ### Report contract
 

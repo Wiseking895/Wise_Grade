@@ -13,6 +13,10 @@ export const REPORT_SECTIONS = [
 
 export type ReportSection = (typeof REPORT_SECTIONS)[number]
 
+/**
+ * Ordinary report-card column ratios. These are the original, non-seasonal
+ * values and must stay unchanged so existing reports keep their appearance.
+ */
 export const ACADEMIC_COLUMNS = [
   { key: 'subject', label: 'SUBJECT', widthRatio: 0.19 },
   { key: 'classScore', label: 'CLASS SCORE', widthRatio: 0.148 },
@@ -21,6 +25,21 @@ export const ACADEMIC_COLUMNS = [
   { key: 'subjectPosition', label: 'POSITION', widthRatio: 0.115 },
   { key: 'grade', label: 'GRADE', widthRatio: 0.085 },
   { key: 'remark', label: 'REMARK', widthRatio: 0.152 },
+] as const
+
+/**
+ * Christmas report-card column ratios. The wider subject column and slightly
+ * narrower score columns give the seasonal renderer room for its framed card
+ * without changing the ordinary report layout.
+ */
+export const CHRISTMAS_ACADEMIC_COLUMNS = [
+  { key: 'subject', label: 'SUBJECT', widthRatio: 0.24 },
+  { key: 'classScore', label: 'CLASS SCORE', widthRatio: 0.12 },
+  { key: 'examScore', label: 'EXAMS SCORE', widthRatio: 0.125 },
+  { key: 'totalScore', label: 'TOTAL SCORE', widthRatio: 0.12 },
+  { key: 'subjectPosition', label: 'POSITION', widthRatio: 0.125 },
+  { key: 'grade', label: 'GRADE', widthRatio: 0.09 },
+  { key: 'remark', label: 'REMARK', widthRatio: 0.18 },
 ] as const
 
 export type AcademicColumnKey = (typeof ACADEMIC_COLUMNS)[number]['key']

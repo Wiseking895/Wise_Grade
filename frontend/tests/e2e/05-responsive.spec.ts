@@ -120,6 +120,12 @@ for (const viewport of VIEWPORTS) {
     await chooseTerm(page)
     const reportRow = page.getByRole('row').filter({ hasText: 'Mensah' })
 
+    // Reports load asynchronously. Give the table a moment so this spec does
+    // not race the fetch and skip the preview during a slow full-suite run.
+    await expect(reportRow.first())
+      .toBeVisible({ timeout: 10_000 })
+      .catch(() => undefined)
+
     if ((await reportRow.count()) > 0) {
       await reportRow.getByRole('link', { name: 'Preview' }).click()
       await waitForPage(page)

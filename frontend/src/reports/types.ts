@@ -21,6 +21,9 @@ export type ReportReleaseStatus =
   | 'RELEASED'
   | 'ON_HOLD'
 
+/** Report card presentation template chosen for one preview/download. */
+export type ReportTemplate = 'standard' | 'christmas'
+
 export interface ReportSettings {
   id: string
   schoolId: string

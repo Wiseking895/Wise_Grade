@@ -143,11 +143,15 @@ test.describe.serial('Phase 6C · billing and bulk report delivery', () => {
       page.getByText('RELEASED — PRIVATE SCHOOL ACCESS'),
     ).toBeVisible()
     await expect(
-      page.getByTitle('Report card preview for Ama Mensah Akua'),
+      page
+        .getByRole('article', {
+          name: 'Phase 6C Demo Academy report card',
+        })
+        .first(),
     ).toBeVisible()
 
     const downloadPromise = page.waitForEvent('download')
-    await page.getByRole('button', { name: 'Download released PDF' }).click()
+    await page.getByRole('button', { name: 'Download PDF' }).click()
     const download = await downloadPromise
     expect(download.suggestedFilename()).toMatch(/\.pdf$/i)
     await download.saveAs('./.artifacts/phase6c/ama-mensah-report-card.pdf')
@@ -285,7 +289,9 @@ test.describe.serial('Phase 6C · billing and bulk report delivery', () => {
     expect(printed.headers()['content-type']).toContain('application/pdf')
     const printPdf = Buffer.from(await printed.body())
     expect(printPdf.subarray(0, 5).toString('latin1')).toBe('%PDF-')
-    expect(countPdfPages(printPdf)).toBe(2)
+    // Enlarged report typography paginates; the collection contains at least
+    // one A4 page per pupil plus any continuation pages.
+    expect(countPdfPages(printPdf)).toBeGreaterThanOrEqual(2)
     await expect(
       page
         .getByRole('status')
