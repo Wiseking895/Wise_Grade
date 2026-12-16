@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+﻿import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import PDFDocument from 'pdfkit'
 import { sha256 } from '../storage/storage.js'
@@ -28,7 +28,6 @@ import {
 import {
   GREETING_LINE_1,
   GREETING_LINE_2,
-  REPORT_CARD_SUBTITLE,
   REPORT_CARD_TITLE,
   academicRowValues,
   display,
@@ -70,25 +69,21 @@ export const CHRISTMAS_GRADING_LAYOUT = {
 // Header composition. The school logo occupies the upper-left crest position,
 // the pupil photograph the upper-right portrait frame, and everything between
 // them stacks greeting, school identity, the REPORT CARD plaque and subtitle.
-// Every measurable text/plaque token below is 1.4x the previous typography.
+// Text tokens are 1.25x the original baseline; the header geometry is compact
+// so every report can keep that typography on a single sheet.
 const HEADER_COLUMN_GAP = 14
-const GREETING_MAIN_SIZE = 14
-const GREETING_MAIN_HEIGHT = 17
-const GREETING_SUB_SIZE = 11.2
-const GREETING_SUB_HEIGHT = 11.2
-const GREETING_GAP = 0
-const REPORT_PLAQUE_HEIGHT = 39
-const REPORT_PLAQUE_GAP = 5.6
-const REPORT_TITLE_SIZE = 25.2
-const SUBTITLE_SIZE = 14.28
-const SUBTITLE_GAP = 2.8
+const GREETING_MAIN_SIZE = 12
+const GREETING_MAIN_HEIGHT = 16
+const REPORT_PLAQUE_HEIGHT = 26
+const REPORT_PLAQUE_GAP = 2
+const REPORT_TITLE_SIZE = 22.5
 // Remark panel metrics. The label sits at the top, the value wraps below it,
 // and the panel height is the value's natural height plus these fixed
 // offsets, with `remarksMin` setting the floor for short content.
-const REMARK_LABEL_TOP = 2.2
-const REMARK_LABEL_HEIGHT = 12
-const REMARK_VALUE_TOP = 16
-const REMARK_VALUE_BOTTOM = 1.4
+const REMARK_LABEL_TOP = 1.8
+const REMARK_LABEL_HEIGHT = 10.5
+const REMARK_VALUE_TOP = 14
+const REMARK_VALUE_BOTTOM = 1.2
 
 const COLORS = {
   ink: '#111827',
@@ -131,8 +126,12 @@ interface ReportStyle {
   footerSize: number
   metaSize: number
   rowPadding: number
+  /** Line gap used by the academic table; negative values tighten line height. */
+  tableLineGap: number
   sectionGap: number
   headerGap: number
+  /** Measured gap between the ACADEMIC PERFORMANCE plaque and the table header. */
+  titleGap: number
   logoWidth: number
   logoHeight: number
   photoWidth: number
@@ -148,42 +147,48 @@ interface ReportStyle {
 }
 
 /**
- * The report now uses one readable typography profile. Every text token is
- * 1.4x the previous baseline; reports that need more room continue onto a
- * second A4 page instead of shrinking the type or clipping the content.
+ * The Christmas typography profile, measured from the preferred reference
+ * (`0075-v1-christmas.pdf`): school name 24.5pt, table body 17.25pt, table
+ * header 11.76pt, summary value 16.1pt, remarks 12.04pt, grading 15.65pt and
+ * footer 10.08pt. The reference itself paginates; this profile is the top of a
+ * measured ladder that keeps those proportions while always composing one A4
+ * page. The table is the only token that steps down (in 0.2pt increments) and
+ * only as far as the content requires.
  */
 const REPORT_STYLE: ReportStyle = {
   id: 'standard',
   schoolNameSize: 24.5,
-  reportHeadingSize: 18.9,
-  pupilNameSize: 14.7,
-  pupilValueSize: 12.6,
-  pupilLabelSize: 12.6,
-  sectionHeadingSize: 14,
+  reportHeadingSize: 22.5,
+  pupilNameSize: 13.5,
+  pupilValueSize: 11.75,
+  pupilLabelSize: 11.75,
+  sectionHeadingSize: 13,
   tableSize: 17.25,
   tableHeaderSize: 11.76,
-  remarkSize: 12.04,
-  remarkLabelSize: 10.36,
-  gradingSize: 15.65,
-  footerSize: 10.08,
-  metaSize: 11.2,
-  rowPadding: 3.5,
-  sectionGap: 6.3,
-  headerGap: 5.6,
-  logoWidth: 76,
-  logoHeight: 62,
-  photoWidth: 100,
-  photoHeight: 118,
-  pupilInfoMin: 104,
-  academicTitleHeight: 22,
-  columnHeaderHeight: 50,
-  summaryHeight: 53,
-  remarksMin: 36,
-  // Substantially taller than the old 44pt signature area: the name, role and
-  // uploaded signature image all need clear space above the signature line.
-  signatureHeight: 92,
-  gradingHeader: 21,
-  gradingRow: 15.4,
+  remarkSize: 10.75,
+  remarkLabelSize: 9.5,
+  gradingSize: 13,
+  footerSize: 9.5,
+  metaSize: 10,
+  rowPadding: 2,
+  tableLineGap: 0.6,
+  sectionGap: 5,
+  headerGap: 5,
+  titleGap: 4,
+  logoWidth: 64,
+  logoHeight: 54,
+  photoWidth: 84,
+  photoHeight: 100,
+  pupilInfoMin: 52,
+  academicTitleHeight: 18,
+  columnHeaderHeight: 34,
+  summaryHeight: 32,
+  remarksMin: 24,
+  // Tall enough for a large, aspect-ratio-preserving signature image above the
+  // grading scale, with the bolder caption beneath the rule.
+  signatureHeight: 76,
+  gradingHeader: 17,
+  gradingRow: 12.5,
 }
 
 /**
@@ -193,13 +198,38 @@ const REPORT_STYLE: ReportStyle = {
  * plaque still reaches the reserved bottom line.
  */
 export const CHRISTMAS_FLOW_BOTTOM_PT = PAGE.height - 156
-const FLOW_BOTTOM = CHRISTMAS_FLOW_BOTTOM_PT
+/**
+ * The single table accepts a measured reduction only when a dense subject list
+ * or genuinely long names require it. The floor stays readable; every column,
+ * subject, score and remark is still printed in full.
+ */
+const EXTREME_TABLE_FLOOR = 9.5
+const NUMERIC_TABLE_FLOOR = 9.2
+const TABLE_RATIO_VARIANTS = [
+  CHRISTMAS_ACADEMIC_COLUMNS,
+  // Long subject names take priority while numeric headings still fit.
+  [
+    { key: 'subject', widthRatio: 0.31 },
+    { key: 'classScore', widthRatio: 0.125 },
+    { key: 'examScore', widthRatio: 0.135 },
+    { key: 'totalScore', widthRatio: 0.125 },
+    { key: 'grade', widthRatio: 0.09 },
+    { key: 'remark', widthRatio: 0.215 },
+  ],
+  // Long grading remarks take priority over subject width.
+  [
+    { key: 'subject', widthRatio: 0.21 },
+    { key: 'classScore', widthRatio: 0.13 },
+    { key: 'examScore', widthRatio: 0.14 },
+    { key: 'totalScore', widthRatio: 0.13 },
+    { key: 'grade', widthRatio: 0.09 },
+    { key: 'remark', widthRatio: 0.3 },
+  ],
+] as const satisfies ReadonlyArray<
+  ReadonlyArray<{ key: AcademicColumnKey; widthRatio: number }>
+>
 
-// Compact running header repeated on continuation pages. It carries the school
-// identity without repeating the portrait, plaque or greeting. Its height is
-// measured from the wrapped school name so long names are never clipped.
-const CONTINUATION_HEADER_GAP = 6
-
+type AcademicColumn = { key: AcademicColumnKey; widthRatio: number }
 
 let regularFont: Buffer | null | undefined
 let boldFont: Buffer | null | undefined
@@ -300,63 +330,57 @@ export async function renderReportPdf(
   startPage(state)
   setFitWidthOpenAction(doc)
 
-  const style = REPORT_STYLE
-  const pages = planReportPages(state, style)
+  const layout = planChristmasLayout(state, REPORT_STYLE)
+  const style = layout.style
 
-  pages.forEach((page, pageIndex) => {
-    if (pageIndex > 0) {
-      startPage(state)
-    }
+  let y = drawSchoolHeader(state, style)
+  y = drawPupilInformation(state, y, style)
+  y = drawAcademicTable(state, y, style, layout.table)
+  y = drawSummary(state, y, style)
+  y = drawRemarks(state, y, style, layout.remarksSpan)
 
-    let y = pageStartY(state)
+  // Signature and grading are anchored to the reserved bottom area. The
+  // planner only returns a layout whose measured stack fits above this line.
+  const gradingHeight = measureGradingHeight(state, style)
+  const gradingTop = GRADING_BOTTOM - gradingHeight
+  const signatureHeight = measureSignatureHeight(state, style)
+  const signatureTop = Math.max(
+    y,
+    gradingTop - style.sectionGap - signatureHeight,
+  )
 
-    if (page.first) {
-      y = drawSchoolHeader(state, style)
-      y = drawPupilInformation(state, y, style)
-    } else if (page.continuationHeader) {
-      y = drawContinuationHeader(state, y, style)
-    }
-
-    if (page.rows.length > 0) {
-      y = drawAcademicTable(state, y, style, {
-        indices: page.rows,
-        continued: !page.first,
-      })
-    }
-
-    if (page.showBottom) {
-      y = drawSummary(state, page.rows.length > 0 ? y : y, style)
-      y = drawRemarks(state, y, style)
-
-      // The signature and grading plaque are anchored to the reserved bottom
-      // area. The page planner only marks `showBottom` when the measured stack
-      // fits above this line, so they can never collide with remarks or Santa.
-      const gradingHeight = measureGradingHeight(state, style)
-      const gradingTop = GRADING_BOTTOM - gradingHeight
-      const signatureHeight = measureSignatureHeight(state, style)
-      const signatureTop = Math.max(
-        y,
-        gradingTop - style.sectionGap - signatureHeight,
-      )
-
-      drawSignature(state, signatureTop, style)
-      drawGradingScale(state, gradingTop, style)
-    }
-
-    drawPageFooter(state, style)
-  })
+  drawSignature(state, signatureTop, style)
+  drawGradingScale(state, gradingTop, style)
+  drawPageFooter(state, style)
 
   doc.end()
 
   return completed
 }
 
-interface ChristmasPagePlan {
-  /** Indices into `snapshot.academic.subjects` rendered on this page. */
-  rows: number[]
-  first: boolean
-  continuationHeader: boolean
-  showBottom: boolean
+export interface AcademicTableLayout {
+  /** Subject and Remark font size. */
+  size: number
+  /** Numeric font size, reduced only to keep score tokens on one line. */
+  numericSize: number
+  headerSize: number
+  rowPadding: number
+  /** Per-line gap used by both measurement and drawing. */
+  lineGap: number
+  headerHeight: number
+  columns: readonly AcademicColumn[]
+}
+
+interface ChristmasLayoutPlan {
+  style: ReportStyle
+  table: AcademicTableLayout
+  /**
+   * When true the very long teacher's remark occupies the full content width
+   * and the three short attitude/interest/conduct remarks share one row below
+   * it. This keeps every character visible when the two-by-two grid would push
+   * the report past the bottom of a single A4 page.
+   */
+  remarksSpan: boolean
 }
 
 function pageStartY(state: RenderState): number {
@@ -380,162 +404,360 @@ function mixedWeightNoteHeight(state: RenderState, style: ReportStyle): number {
   )
 }
 
-function firstRowsStart(state: RenderState, style: ReportStyle): number {
+/** Slightly smaller school name only when an unusually long name needs it. */
+function fitHeaderStyle(state: RenderState, style: ReportStyle): ReportStyle {
+  let nameSize = style.schoolNameSize
+  const width = headerCenterWidth(style)
+  const name = state.snapshot.school.name.toUpperCase()
+  let height = textHeight(state, name, 'bold', nameSize, width, 0.4)
+
+  // Normal names keep the full 1.25x size. Exceptionally long names shrink
+  // only until they occupy at most three lines; the floor keeps them larger and
+  // more prominent than ordinary body text.
+  while (nameSize > 15 && height > nameSize * 1.4 * 3) {
+    nameSize = Math.max(15, Math.round((nameSize - 0.5) * 10) / 10)
+    height = textHeight(state, name, 'bold', nameSize, width, 0.4)
+  }
+
+  return nameSize === style.schoolNameSize
+    ? style
+    : { ...style, schoolNameSize: nameSize }
+}
+
+/**
+ * Last-resort header profile for an exceptionally long school name.
+ *
+ * The table typography is never reduced to make room for the identity block.
+ * Instead the school name, its meta line and the academic plaque are allowed to
+ * tighten together, and only when every ordinary composition at the current
+ * table size has already failed. Short names never reach this profile because
+ * the planner accepts the first, full-size candidate.
+ */
+function compactHeaderStyle(style: ReportStyle): ReportStyle {
+  return {
+    ...style,
+    schoolNameSize: Math.min(style.schoolNameSize, 11),
+    metaSize: Math.min(style.metaSize, 9.4),
+    academicTitleHeight: Math.min(style.academicTitleHeight, 13),
+  }
+}
+
+function bottomStackHeight(
+  state: RenderState,
+  style: ReportStyle,
+  remarksSpan = false,
+): number {
+  return (
+    style.summaryHeight +
+    style.sectionGap +
+    measureRemarksHeight(state, style, remarksSpan) +
+    style.sectionGap +
+    measureSignatureHeight(state, style) +
+    style.sectionGap +
+    measureGradingHeight(state, style)
+  )
+}
+
+function academicTitleBlockHeight(style: ReportStyle): number {
+  // The green plaque is drawn at the exact top of the academic section and the
+  // first table row starts immediately below it. Measuring the real plaque
+  // height prevents the heading from overlapping the pupil panel.
+  return style.academicTitleHeight + 3
+}
+
+/** Top of the academic section, immediately below the pupil information panel. */
+function academicSectionStart(state: RenderState, style: ReportStyle): number {
   return (
     pageStartY(state) +
     measureHeaderHeight(state, style) +
     measurePupilInformation(state, style).height +
-    style.sectionGap +
-    style.academicTitleHeight +
-    academicColumnHeaderHeight(style) +
-    mixedWeightNoteHeight(state, style)
+    style.sectionGap
   )
 }
 
-function continuationHeaderHeight(
-  state: RenderState,
-  style: ReportStyle,
-): number {
-  const nameSize = Math.min(style.schoolNameSize, 17.5)
-  const nameHeight = textHeight(
-    state,
-    state.snapshot.school.name.toUpperCase(),
-    'bold',
-    nameSize,
-    CONTENT_WIDTH,
-    0.2,
-  )
-
-  // School name, the "continued" tag and a little breathing room above the
-  // gold rule that closes the running header.
-  return Math.max(58, Math.ceil(nameHeight + 1 + 13 + 10))
-}
-
-function continuationRowsStart(state: RenderState, style: ReportStyle): number {
+/** First point of the academic table, below the heading and any weight note. */
+function academicTableTop(state: RenderState, style: ReportStyle): number {
   return (
-    pageStartY(state) +
-    continuationHeaderHeight(state, style) +
-    CONTINUATION_HEADER_GAP +
-    style.academicTitleHeight +
-    academicColumnHeaderHeight(style) +
+    academicSectionStart(state, style) +
+    academicTitleBlockHeight(style) +
+    style.titleGap +
     mixedWeightNoteHeight(state, style)
   )
 }
 
 /**
- * Splits the measured academic rows across as many A4 pages as needed. Each
- * page fills down to `FLOW_BOTTOM`, which is deliberately above the lower-right
- * Santa illustration. The summary/remarks/signature/grading stack is placed on
- * the last row page when it fits; otherwise it gets a dedicated continuation
- * page, so the typography is never reduced to force a single sheet.
+ * Second rung of the measured layout ladder. The bottom block keeps readable
+ * panel sizes and 10pt remarks while the inter-section gaps tighten from the
+ * comfortable profile. It is only selected when the comfortable profile cannot
+ * fit even at its smallest table size.
  */
-function planReportPages(
+function compactStyle(style: ReportStyle): ReportStyle {
+  return {
+    ...style,
+    sectionGap: 4,
+    headerGap: 4,
+    titleGap: 3,
+    remarksMin: 26,
+    remarkSize: 10,
+    remarkLabelSize: 9.2,
+    signatureHeight: 70,
+    gradingSize: 11.5,
+    gradingHeader: 15,
+    gradingRow: 11,
+    academicTitleHeight: Math.min(style.academicTitleHeight, 16),
+    rowPadding: 1.4,
+    tableLineGap: 0.2,
+  }
+}
+
+/** Third rung: a dense but still legible single-page composition. */
+function denseStyle(style: ReportStyle): ReportStyle {
+  return {
+    ...style,
+    sectionGap: 4,
+    headerGap: 4,
+    titleGap: 3,
+    summaryHeight: 28,
+    remarksMin: 24,
+    remarkSize: 9.5,
+    remarkLabelSize: 9,
+    signatureHeight: 64,
+    gradingSize: 10.5,
+    gradingHeader: 14,
+    gradingRow: 10.2,
+    sectionHeadingSize: Math.min(style.sectionHeadingSize, 12.5),
+    academicTitleHeight: Math.min(style.academicTitleHeight, 15),
+    rowPadding: 1,
+    tableLineGap: 0,
+  }
+}
+
+/**
+ * Extreme rung: used when a 9+ subject report still needs more space than the
+ * dense profile. The signature stays prominent (44pt image), remarks stay at
+ * 9.5pt and every panel keeps its internal padding.
+ */
+function extremeStyle(style: ReportStyle): ReportStyle {
+  return {
+    ...style,
+    sectionGap: 3.5,
+    headerGap: 3.5,
+    titleGap: 2.5,
+    pupilNameSize: 12.5,
+    pupilValueSize: 11,
+    pupilLabelSize: 11,
+    summaryHeight: 24,
+    remarksMin: 22,
+    remarkSize: 9.5,
+    remarkLabelSize: 8.5,
+    signatureHeight: 64,
+    gradingSize: 10,
+    gradingHeader: 12.5,
+    gradingRow: 9.6,
+    // The plaque shrinks with the profile, so the heading shrinks with it to
+    // stay fully inside the green box instead of touching its gold border.
+    sectionHeadingSize: Math.min(style.sectionHeadingSize, 11.5),
+    academicTitleHeight: Math.min(style.academicTitleHeight, 14),
+    rowPadding: 0.5,
+    tableLineGap: 0,
+  }
+}
+
+/**
+ * Final rung, reserved for fifteen short subjects. Remarks never fall below
+ * 9.5pt; only panel padding, pupil-field sizes, gaps, signature and grading
+ * space are reduced, and the table header compresses to two lines. The
+ * signature keeps its full prominence unless the subject count leaves no room
+ * for it, in which case the caller passes a reduced height.
+ */
+function ultraStyle(style: ReportStyle, signatureHeight = 64): ReportStyle {
+  return {
+    ...style,
+    sectionGap: 3,
+    headerGap: 3,
+    titleGap: 2,
+    pupilNameSize: 12,
+    pupilValueSize: 10.75,
+    pupilLabelSize: 10.75,
+    summaryHeight: 22,
+    remarksMin: 22,
+    remarkSize: 9.5,
+    remarkLabelSize: 8.5,
+    signatureHeight,
+    gradingSize: 9.5,
+    gradingHeader: 12.5,
+    gradingRow: 9.4,
+    sectionHeadingSize: Math.min(style.sectionHeadingSize, 11),
+    academicTitleHeight: Math.min(style.academicTitleHeight, 13),
+    rowPadding: 0.4,
+    tableLineGap: 0,
+  }
+}
+
+/**
+ * Draft-only rung. An unreleased copy prints a review band above the school
+ * header, which costs fourteen points of vertical space. The same panels are
+ * kept, but the summary/remark padding, title plaque and row gaps tighten
+ * slightly so a fifteen-subject draft still fits on one page with the same
+ * table size as the released report.
+ */
+function draftStyle(style: ReportStyle): ReportStyle {
+  return {
+    ...ultraStyle(style, 48),
+    sectionGap: 2,
+    headerGap: 2,
+    titleGap: 2,
+    summaryHeight: 20,
+    remarksMin: 20,
+    gradingHeader: 11.5,
+    gradingRow: 9,
+    sectionHeadingSize: Math.min(style.sectionHeadingSize, 10.5),
+    academicTitleHeight: Math.min(style.academicTitleHeight, 12),
+  }
+}
+
+/**
+ * Chooses the single-page composition before anything is drawn.
+ *
+ * The report always uses one continuous academic table with one header row and
+ * every subject in its existing order. For each vertical profile the planner
+ * finds the largest table size that fits, then scores that composition as
+ * `tableSize - profilePenalty`. The penalties are measured in table points: a
+ * 1pt table reduction is preferred to losing the prominent signature and the
+ * panel breathing room of a roomier profile. This keeps the table as close to
+ * the preferred reference typography as the page allows without ever trading
+ * readable remarks or all of the signature space just to inflate the table.
+ *
+ * The result is always one page; if no readable composition fits, rendering
+ * fails loudly rather than emitting a clipped or second page.
+ */
+function planChristmasLayout(
   state: RenderState,
-  style: ReportStyle,
-): ChristmasPagePlan[] {
-  const rowHeights = state.snapshot.academic.subjects.map((subject) =>
-    measureAcademicRowHeight(state, style, subject),
-  )
-  const pages: ChristmasPagePlan[] = []
-  let index = 0
-  let first = true
+  baseStyle: ReportStyle,
+): ChristmasLayoutPlan {
+  const comfortable = fitHeaderStyle(state, baseStyle)
+  const profiles: Array<{ style: ReportStyle; penalty: number }> = [
+    { style: comfortable, penalty: 0 },
+    { style: compactStyle(comfortable), penalty: 0.5 },
+    { style: denseStyle(comfortable), penalty: 1.2 },
+    { style: extremeStyle(comfortable), penalty: 2 },
+    { style: ultraStyle(comfortable), penalty: 2.6 },
+    // Only the longest class lists trade the tall signature box for the last
+    // point of table size. Everything else in this profile is unchanged.
+    { style: ultraStyle(comfortable, 48), penalty: 4 },
+  ]
 
-  while (index < state.snapshot.academic.subjects.length) {
-    const start = first
-      ? firstRowsStart(state, style)
-      : continuationRowsStart(state, style)
-    const rows: number[] = []
-    let y = start
+  // Draft copies carry a review band at the top, so the tight bottom profiles
+  // get an extra rung that keeps the same table size by trimming panel padding.
+  if (!state.released) {
+    profiles.push({ style: draftStyle(comfortable), penalty: 4.2 })
+  }
 
-    while (index < rowHeights.length && y + rowHeights[index]! <= FLOW_BOTTOM) {
-      rows.push(index)
-      y += rowHeights[index]!
-      index += 1
-    }
+  // A very long school name can make the identity block taller than the pupil
+  // panel. Only then may the tightest profiles also compress the name and
+  // plaque, so ordinary reports keep their full heading typography.
+  if (
+    comfortable.schoolNameSize < baseStyle.schoolNameSize &&
+    comfortable.schoolNameSize <= 16
+  ) {
+    profiles.push(
+      { style: compactHeaderStyle(extremeStyle(comfortable)), penalty: 2 },
+      { style: compactHeaderStyle(ultraStyle(comfortable)), penalty: 2.6 },
+      { style: compactHeaderStyle(ultraStyle(comfortable, 48)), penalty: 4 },
+      ...(state.released
+        ? []
+        : [
+            {
+              style: compactHeaderStyle(draftStyle(comfortable)),
+              penalty: 4.2,
+            },
+          ]),
+    )
+  }
 
-    if (rows.length === 0) {
-      if (first) {
-        // A very long school name can make the first-page header taller than
-        // the space one long subject row needs. Keep the identity block on its
-        // own page and begin the table on the next page rather than clipping or
-        // shrinking the typography.
-        pages.push({
-          rows: [],
-          first: true,
-          continuationHeader: false,
-          showBottom: false,
-        })
-        first = false
-        continue
+  let best: ChristmasLayoutPlan | null = null
+  let bestScore = Number.NEGATIVE_INFINITY
+
+  for (const profile of profiles) {
+    for (
+      let size = Math.round(comfortable.tableSize * 10) / 10;
+      size >= EXTREME_TABLE_FLOOR - 1e-9;
+      size = Math.round((size - 0.2) * 10) / 10
+    ) {
+      const style = profile.style
+      let fitted: ChristmasLayoutPlan | null = null
+
+      // The teacher's remark spanning the full width is the more economical
+      // arrangement for long text; both arrangements are measured.
+      for (const remarksSpan of [false, true]) {
+        const tableTop = academicTableTop(state, style)
+        const bottom = bottomStackHeight(state, style, remarksSpan)
+
+        for (const columns of TABLE_RATIO_VARIANTS) {
+          const measured = measureAcademicTable(
+            state,
+            style,
+            size,
+            columns,
+          )
+
+          if (!measured.wordSafe || !measured.numericSafe) {
+            continue
+          }
+
+          if (
+            tableTop +
+              measured.height +
+              style.sectionGap +
+              bottom <=
+            GRADING_BOTTOM
+          ) {
+            fitted = { style, table: measured.layout, remarksSpan }
+            break
+          }
+        }
+
+        if (fitted) {
+          break
+        }
       }
 
-      throw new ReportLayoutOverflowError({
-        subjectCount: state.snapshot.academic.subjects.length,
-        requiredHeight: rowHeights[index] ?? 0,
-        availableHeight: FLOW_BOTTOM - start,
-      })
+      if (fitted) {
+        const score = size - profile.penalty
+
+        if (score > bestScore) {
+          best = fitted
+          bestScore = score
+        }
+
+        break
+      }
     }
-
-    pages.push({
-      rows,
-      first,
-      continuationHeader: !first,
-      showBottom: false,
-    })
-    first = false
   }
 
-  if (pages.length === 0) {
-    pages.push({
-      rows: [],
-      first: true,
-      continuationHeader: false,
-      showBottom: true,
-    })
-
-    return pages
+  if (best) {
+    return best
   }
 
-  const last = pages[pages.length - 1]!
-  const lastStart = last.first
-    ? firstRowsStart(state, style)
-    : continuationRowsStart(state, style)
-  const lastEnd =
-    lastStart + last.rows.reduce((sum, row) => sum + (rowHeights[row] ?? 0), 0)
-  const bottomStack =
-    style.sectionGap * 3 +
-    style.summaryHeight +
-    measureRemarksHeight(state, style) +
-    measureSignatureHeight(state, style) +
-    measureGradingHeight(state, style)
-
-  if (lastEnd + bottomStack <= GRADING_BOTTOM) {
-    last.showBottom = true
-    return pages
-  }
-
-  const bottomOnlyStart =
-    pageStartY(state) +
-    continuationHeaderHeight(state, style) +
-    CONTINUATION_HEADER_GAP
-
-  if (bottomOnlyStart + bottomStack <= GRADING_BOTTOM) {
-    pages.push({
-      rows: [],
-      first: false,
-      continuationHeader: true,
-      showBottom: true,
-    })
-    return pages
-  }
+  const fallbackTop = academicTableTop(state, comfortable)
+  const fallback = measureAcademicTable(
+    state,
+    comfortable,
+    EXTREME_TABLE_FLOOR,
+    CHRISTMAS_ACADEMIC_COLUMNS,
+  )
 
   throw new ReportLayoutOverflowError({
     subjectCount: state.snapshot.academic.subjects.length,
-    requiredHeight: bottomStack,
-    availableHeight: GRADING_BOTTOM - bottomOnlyStart,
+    requiredHeight:
+      fallbackTop +
+      fallback.height +
+      comfortable.sectionGap +
+      bottomStackHeight(state, comfortable, false) -
+      pageStartY(state),
+    availableHeight: GRADING_BOTTOM - pageStartY(state),
   })
 }
-
 
 function startPage(state: RenderState): void {
   const { doc } = state
@@ -616,29 +838,20 @@ function headerCenterLeft(style: ReportStyle): number {
   return LEFT + style.logoWidth + HEADER_COLUMN_GAP
 }
 
-function subtitleHeight(state: RenderState): number {
-  return textHeight(
-    state,
-    REPORT_CARD_SUBTITLE,
-    'regular',
-    SUBTITLE_SIZE,
-    CONTENT_WIDTH,
-    0.4,
-  )
-}
-
 /**
  * Measured height of the stacked centre column: greeting, school name,
- * address, contact, the REPORT CARD plaque and the subtitle. The plaque lives
- * inside this stack (beside the taller photograph), so it does not add a
- * separate full-width band to the header.
+ * address, contact and the REPORT CARD plaque. The plaque lives inside this
+ * stack (beside the taller photograph), so it does not add a separate
+ * full-width band to the header.
  */
 function centerColumnHeight(state: RenderState, style: ReportStyle): number {
   const { snapshot } = state
   const width = headerCenterWidth(style)
   let height = 0
 
-  height += GREETING_MAIN_HEIGHT + GREETING_SUB_HEIGHT + GREETING_GAP
+  // The two greeting phrases share one right-aligned line: both remain fully
+  // visible while the centre identity column stays compact.
+  height += greetingHeight(state, style)
   height += textHeight(
     state,
     snapshot.school.name.toUpperCase(),
@@ -650,30 +863,75 @@ function centerColumnHeight(state: RenderState, style: ReportStyle): number {
   height += 1
 
   const address = schoolAddress(snapshot)
-
-  if (address) {
-    height += textHeight(state, address, 'regular', style.metaSize, width, 0.4)
-  }
-
   const contact = schoolContact(snapshot)
+  const combined = combinedAddressContact(state, style)
 
-  if (contact) {
-    height +=
-      1 +
-      textHeight(
-        state,
-        contact,
-        'regular',
-        Math.max(7, style.metaSize - 0.4),
-        width,
-        0.4,
-      )
+  if (combined) {
+    height += textHeight(state, combined, 'regular', style.metaSize, width, 0.4)
+  } else {
+    if (address) {
+      height += textHeight(state, address, 'regular', style.metaSize, width, 0.4)
+    }
+
+    if (contact) {
+      height +=
+        1 +
+        textHeight(
+          state,
+          contact,
+          'regular',
+          Math.max(7, style.metaSize - 0.4),
+          width,
+          0.4,
+        )
+    }
   }
 
   height += REPORT_PLAQUE_GAP + REPORT_PLAQUE_HEIGHT
-  height += SUBTITLE_GAP + subtitleHeight(state)
 
   return height
+}
+
+function greetingLine(): string {
+  return `${GREETING_LINE_1} ${GREETING_LINE_2}`
+}
+
+function greetingHeight(state: RenderState, style: ReportStyle): number {
+  return Math.max(
+    GREETING_MAIN_HEIGHT,
+    textHeight(
+      state,
+      greetingLine(),
+      'bold',
+      GREETING_MAIN_SIZE,
+      headerCenterWidth(style),
+      0.3,
+    ),
+  )
+}
+
+/**
+ * Address and contact share one centred line whenever the combined string fits
+ * the centre column. Both values remain fully visible; the saved line is what
+ * lets dense reports keep their 1.25x typography on one page.
+ */
+function combinedAddressContact(
+  state: RenderState,
+  style: ReportStyle,
+): string | null {
+  const address = schoolAddress(state.snapshot)
+  const contact = schoolContact(state.snapshot)
+
+  if (!address || !contact) {
+    return null
+  }
+
+  const combined = `${address}  •  ${contact}`
+
+  return textWidth(state, combined, 'regular', style.metaSize) <=
+    headerCenterWidth(style)
+    ? combined
+    : null
 }
 
 function measureHeaderHeight(state: RenderState, style: ReportStyle): number {
@@ -699,6 +957,8 @@ function measurePupilInformation(
       height: number
       prominence: number
       valueSize: number
+      labelWidth: number
+      inline: boolean
     }>
   >
   widths: number[]
@@ -706,10 +966,13 @@ function measurePupilInformation(
   height: number
 } {
   const { snapshot } = state
+  // Wider first column lets the pupil name and the long admission-number
+  // label sit on fewer lines; the balanced outer columns keep every date field
+  // visible without increasing the panel height.
   const blockWidths = [
-    CONTENT_WIDTH * 0.37,
-    CONTENT_WIDTH * 0.34,
+    CONTENT_WIDTH * 0.41,
     CONTENT_WIDTH * 0.29,
+    CONTENT_WIDTH * 0.3,
   ]
   const blocks: Array<{
     rows: Array<[string, string]>
@@ -753,24 +1016,39 @@ function measurePupilInformation(
         width,
         0.4,
       )
+      const labelWidth = textWidth(
+        state,
+        label,
+        'bold',
+        style.pupilLabelSize,
+      )
+      const availableValueWidth = width - labelWidth - 4
+      const inline =
+        availableValueWidth > 18 &&
+        textWidth(state, value, 'bold', valueSize) <= availableValueWidth
       const valueHeight = textHeight(
         state,
         value,
         'bold',
         valueSize,
-        width,
+        inline ? availableValueWidth : width,
         0.4,
       )
-      const prominence = isName ? 2 : 0
+      const prominence = isName ? 1.5 : 0
+      const height = inline
+        ? Math.max(labelHeight, valueHeight) + 0.8 + prominence
+        : labelHeight + valueHeight + 1 + prominence
 
       return {
         label,
         value,
         labelHeight,
         valueHeight,
-        height: labelHeight + valueHeight + 1.2 + prominence,
+        height,
         prominence,
         valueSize,
+        labelWidth,
+        inline,
       }
     })
   })
@@ -778,49 +1056,267 @@ function measurePupilInformation(
   const naturalHeights = measured.map((rows) =>
     rows.reduce((sum, row) => sum + row.height, 0),
   )
-  const height = Math.max(style.pupilInfoMin, ...naturalHeights)
+  // Two points of measured breathing room below the tallest column keep the
+  // CLASS value and every other field fully inside the panel, even when the
+  // name, admission number and class wrap to several lines.
+  const height = Math.max(style.pupilInfoMin, ...naturalHeights) + 2
 
   return { blocks: measured, widths: blockWidths, naturalHeights, height }
 }
 
-function measureAcademicRowHeight(
-  state: RenderState,
-  style: ReportStyle,
-  subject: SnapshotSubjectRow,
-): number {
-  const values = academicRowValues(state.snapshot, subject)
-  const textHeights = CHRISTMAS_ACADEMIC_COLUMNS.map((column) =>
-    textHeight(
-      state,
-      values[column.key],
-      'bold',
-      style.tableSize,
-      academicColumnWidth(column.key) - 5,
-      0.1,
-    ),
-  )
-
-  return Math.max(
-    style.tableSize + style.rowPadding * 2 + 1,
-    Math.max(...textHeights) + style.rowPadding * 2,
-  )
+const TABLE_HEADINGS: Record<AcademicColumnKey, string> = {
+  subject: 'SUBJECT',
+  classScore: 'CLASS SCORE',
+  examScore: 'EXAMS SCORE',
+  totalScore: 'TOTAL SCORE',
+  grade: 'GRADE',
+  remark: 'REMARK',
 }
 
-function academicColumnHeaderHeight(style: ReportStyle): number {
-  // The heading may wrap onto two lines (e.g. EXAMS / SCORE) and the weight
-  // percentage sits on a third line beneath it. Both must stay inside the band.
-  return Math.max(style.columnHeaderHeight, style.tableHeaderSize * 3.4 + 6)
+const NUMERIC_COLUMN_KEYS: AcademicColumnKey[] = [
+  'classScore',
+  'examScore',
+  'totalScore',
+  'grade',
+]
+
+function tableColumnWidth(
+  columns: readonly AcademicColumn[],
+  key: AcademicColumnKey,
+): number {
+  const column = columns.find((item) => item.key === key)
+  return CONTENT_WIDTH * (column?.widthRatio ?? 0.14)
+}
+
+function tableHeaderCells(
+  state: RenderState,
+  columns: readonly AcademicColumn[],
+): Array<{
+  key: AcademicColumnKey
+  label: string
+  sublabel: string | null
+}> {
+  const weights = state.snapshot.academic.mixedSubjectWeights
+    ? { sba: 'SBA', exam: 'EXAM' }
+    : {
+        sba: state.snapshot.academic.sbaWeight,
+        exam: state.snapshot.academic.examWeight,
+      }
+  const percent = (value: string) =>
+    value.includes('%') ? value : `${value}%`
+  const sublabels: Partial<Record<AcademicColumnKey, string>> = {
+    classScore: `(${percent(weights.sba)})`,
+    examScore: `(${percent(weights.exam)})`,
+    totalScore: '(100%)',
+  }
+
+  return columns.map((column) => ({
+    key: column.key,
+    label: TABLE_HEADINGS[column.key],
+    sublabel: sublabels[column.key] ?? null,
+  }))
+}
+
+function measureTableHeaderHeight(
+  state: RenderState,
+  headerSize: number,
+  columns: readonly AcademicColumn[],
+  lineGap: number,
+): number {
+  const height = tableHeaderCells(state, columns).reduce(
+    (tallest, cell) => {
+      const width = tableColumnWidth(columns, cell.key) - 4
+      const labelHeight = textHeight(
+        state,
+        cell.label,
+        'bold',
+        headerSize,
+        width,
+        lineGap,
+      )
+      const sublabelHeight = cell.sublabel
+        ? 1 + textHeight(state, cell.sublabel, 'bold', headerSize, width, lineGap)
+        : 0
+
+      return Math.max(tallest, labelHeight + sublabelHeight)
+    },
+    0,
+  )
+
+  return Math.max(22, height + 4)
+}
+
+function measureAcademicRowHeight(
+  state: RenderState,
+  layout: AcademicTableLayout,
+  row: Record<AcademicColumnKey, string>,
+): number {
+  const textHeights = layout.columns.map((column) => {
+    const numeric =
+      column.key !== 'subject' && column.key !== 'remark'
+    const size = numeric ? layout.numericSize : layout.size
+
+    return textHeight(
+      state,
+      row[column.key],
+      'bold',
+      size,
+      tableColumnWidth(layout.columns, column.key) - 5,
+      layout.lineGap,
+    )
+  })
+
+  return Math.max(...textHeights) + layout.rowPadding * 2
+}
+
+/**
+ * Measures the one continuous academic table. Word-safe wrapping is allowed for
+ * subject names and remarks; numeric tokens are checked separately so scores
+ * and ordinals such as 1st, 10th and 21st never break across lines.
+ */
+function measureAcademicTable(
+  state: RenderState,
+  style: ReportStyle,
+  requestedSize: number,
+  columns: readonly AcademicColumn[],
+): {
+  layout: AcademicTableLayout
+  height: number
+  wordSafe: boolean
+  numericSafe: boolean
+} {
+  const values = state.snapshot.academic.subjects.map((subject) =>
+    academicRowValues(state.snapshot, subject),
+  )
+  const subjectWidth = tableColumnWidth(columns, 'subject') - 5
+  const remarkWidth = tableColumnWidth(columns, 'remark') - 5
+
+  const wordsFit = (
+    texts: string[],
+    width: number,
+    size: number,
+  ): boolean =>
+    texts.every((text) =>
+      text
+        .split(/\s+/)
+        .filter(Boolean)
+        .every((word) => textWidth(state, word, 'bold', size) <= width),
+    )
+
+  const wordSafe =
+    wordsFit(
+      state.snapshot.academic.subjects.map((subject) => subject.name),
+      subjectWidth,
+      requestedSize,
+    ) &&
+    wordsFit(
+      values.map((row) => row.remark),
+      remarkWidth,
+      requestedSize,
+    )
+
+  const numericFits = (size: number): boolean =>
+    NUMERIC_COLUMN_KEYS.every((key) => {
+      const width = tableColumnWidth(columns, key) - 5
+
+      return values.every(
+        (row) => textWidth(state, row[key], 'bold', size) <= width,
+      )
+    })
+
+  let numericSize = requestedSize
+
+  while (numericSize > NUMERIC_TABLE_FLOOR && !numericFits(numericSize)) {
+    numericSize = Math.round((numericSize - 0.2) * 10) / 10
+  }
+
+  const numericSafe = numericFits(numericSize)
+  const headerSize = Math.max(
+    9,
+    Math.min(style.tableHeaderSize, requestedSize),
+  )
+  const rowPadding = Math.max(
+    0.4,
+    Math.min(
+      style.rowPadding,
+      requestedSize < 10 ? requestedSize * 0.06 : style.rowPadding,
+    ),
+  )
+  const layout: AcademicTableLayout = {
+    size: requestedSize,
+    numericSize,
+    headerSize,
+    rowPadding,
+    lineGap: style.tableLineGap,
+    headerHeight: measureTableHeaderHeight(
+      state,
+      headerSize,
+      columns,
+      style.tableLineGap,
+    ),
+    columns,
+  }
+  const rowsHeight = values.reduce(
+    (sum, row) => sum + measureAcademicRowHeight(state, layout, row),
+    0,
+  )
+
+  return {
+    layout,
+    height: layout.headerHeight + rowsHeight,
+    wordSafe,
+    numericSafe,
+  }
+}
+
+function textWidth(
+  state: RenderState,
+  value: string,
+  weight: 'regular' | 'bold',
+  size: number,
+): number {
+  return state.doc
+    .font(weight === 'bold' ? state.fontBold : state.fontRegular)
+    .fontSize(size)
+    .widthOfString(value)
 }
 
 function measureRemarksHeight(
   state: RenderState,
   style: ReportStyle,
+  span = false,
 ): number {
-  const width = (CONTENT_WIDTH - REMARK_GAP) / 2 - 8
   const teacher = safeText(state.snapshot.remarks.teacher)
   const attitude = safeText(state.snapshot.remarks.attitude)
   const interest = safeText(state.snapshot.remarks.interest)
   const conduct = safeText(state.snapshot.remarks.conduct)
+
+  if (span) {
+    // Teacher's remark across the full content width, then the three short
+    // remarks side by side beneath it.
+    const teacherHeight = textHeight(
+      state,
+      teacher,
+      'regular',
+      style.remarkSize,
+      CONTENT_WIDTH - 8,
+      0.6,
+    )
+    const threeWidth = (CONTENT_WIDTH - REMARK_GAP * 2) / 3 - 8
+    const threeHeight = Math.max(
+      textHeight(state, attitude, 'regular', style.remarkSize, threeWidth, 0.6),
+      textHeight(state, interest, 'regular', style.remarkSize, threeWidth, 0.6),
+      textHeight(state, conduct, 'regular', style.remarkSize, threeWidth, 0.6),
+    )
+
+    return (
+      Math.max(style.remarksMin, teacherHeight + REMARK_VALUE_TOP + REMARK_VALUE_BOTTOM) +
+      Math.max(style.remarksMin, threeHeight + REMARK_VALUE_TOP + REMARK_VALUE_BOTTOM) +
+      4
+    )
+  }
+
+  const width = (CONTENT_WIDTH - REMARK_GAP) / 2 - 8
 
   const rowOne = Math.max(
     textHeight(state, teacher, 'regular', style.remarkSize, width, 0.6),
@@ -944,8 +1440,14 @@ function measureGradingHeight(
   return style.gradingHeader + rowHeight + 2
 }
 
+const SIGNATURE_IMAGE_WIDTH = 360
+const SIGNATURE_IMAGE_HEIGHT = 60
+const SIGNATURE_NAME_SIZE = 15
+const SIGNATURE_DESIGNATION_SIZE = 11
+const SIGNATURE_CAPTION_SIZE = 11.5
+
 function signatureLineOffset(style: ReportStyle): number {
-  return Math.max(12, style.signatureHeight - 30)
+  return Math.max(12, style.signatureHeight - 16)
 }
 
 function measureSignatureHeight(
@@ -956,21 +1458,21 @@ function measureSignatureHeight(
   const designation = safeText(
     state.snapshot.document.signatureDesignation ?? null,
   )
-  const textTop = signatureLineOffset(style) + 5
-  const nameSize = 14
-  const designationSize = 10.5
-  const captionSize = 10.5
+  const textTop = signatureLineOffset(style) + 4
+  const nameSize = SIGNATURE_NAME_SIZE
+  const designationSize = SIGNATURE_DESIGNATION_SIZE
+  const captionSize = SIGNATURE_CAPTION_SIZE
 
   if (printedName || designation) {
     const nameHeight = printedName
-      ? textHeight(state, printedName, 'bold', nameSize, 300, 0.3)
+      ? textHeight(state, printedName, 'bold', nameSize, SIGNATURE_IMAGE_WIDTH, 0.3)
       : 0
     const designationHeight = textHeight(
       state,
       designation || 'School Administrator',
       'regular',
       designationSize,
-      300,
+      SIGNATURE_IMAGE_WIDTH,
       0.3,
     )
 
@@ -986,7 +1488,7 @@ function measureSignatureHeight(
       'SCHOOL ADMIN SIGNATURE',
     'bold',
     captionSize,
-    300,
+    SIGNATURE_IMAGE_WIDTH,
     0.3,
   )
 
@@ -1063,15 +1565,17 @@ export function christmasGradingPreviewRows(
 }
 
 /**
- * Returns the authoritative Christmas page plan plus typography. The browser
- * preview renders the same row split and the same bottom-section placement, so
- * a multi-page PDF and the live preview stay in step.
+ * Returns the authoritative Christmas one-page plan plus typography. The
+ * browser preview renders the same table mode, panel split and metrics, so the
+ * live preview and the PDF never disagree about the page count.
  */
 export function christmasPreviewPlan(
   snapshot: ReportSnapshot,
   released = true,
 ): {
   metrics: ReportPresentationMetrics
+  table: AcademicTableLayout
+  remarksSpan: boolean
   pages: Array<{
     rowIndices: number[]
     first: boolean
@@ -1108,14 +1612,20 @@ export function christmasPreviewPlan(
   }
 
   try {
+    const layout = planChristmasLayout(state, REPORT_STYLE)
+
     return {
-      metrics: { ...REPORT_STYLE },
-      pages: planReportPages(state, REPORT_STYLE).map((page) => ({
-        rowIndices: page.rows,
-        first: page.first,
-        continuationHeader: page.continuationHeader,
-        showBottom: page.showBottom,
-      })),
+      metrics: { ...layout.style },
+      table: layout.table,
+      remarksSpan: layout.remarksSpan,
+      pages: [
+        {
+          rowIndices: snapshot.academic.subjects.map((_, index) => index),
+          first: true,
+          continuationHeader: false,
+          showBottom: true,
+        },
+      ],
     }
   } finally {
     doc.end()
@@ -1150,30 +1660,20 @@ function drawSchoolHeader(state: RenderState, style: ReportStyle): number {
   let y = headerTop
 
   // Festive greeting, right-aligned at the top of the centre column.
+  const greeting = greetingHeight(state, style)
   doc
     .fillColor(COLORS.red)
     .font(state.fontBold)
     .fontSize(GREETING_MAIN_SIZE)
-    .text(GREETING_LINE_1, centerX, y, {
+    .text(greetingLine(), centerX, y, {
       width: centerWidth,
       align: 'right',
-      height: GREETING_MAIN_HEIGHT,
+      height: greeting,
       lineBreak: false,
       ellipsis: true,
+      characterSpacing: 0.2,
     })
-  y += GREETING_MAIN_HEIGHT
-  doc
-    .fillColor(COLORS.green)
-    .font(state.fontRegular)
-    .fontSize(GREETING_SUB_SIZE)
-    .text(GREETING_LINE_2, centerX, y, {
-      width: centerWidth,
-      align: 'right',
-      height: GREETING_SUB_HEIGHT,
-      lineBreak: false,
-      ellipsis: true,
-    })
-  y += GREETING_SUB_HEIGHT + GREETING_GAP
+  y += greeting
 
   // School name: large, bold, dark navy, centred in the header column.
   const schoolName = snapshot.school.name.toUpperCase()
@@ -1199,11 +1699,13 @@ function drawSchoolHeader(state: RenderState, style: ReportStyle): number {
   y += nameHeight + 1
 
   const address = schoolAddress(snapshot)
+  const contact = schoolContact(snapshot)
+  const combined = combinedAddressContact(state, style)
 
-  if (address) {
-    const addressHeight = textHeight(
+  if (combined) {
+    const combinedHeight = textHeight(
       state,
-      address,
+      combined,
       'regular',
       style.metaSize,
       centerWidth,
@@ -1214,39 +1716,60 @@ function drawSchoolHeader(state: RenderState, style: ReportStyle): number {
       .fillColor(COLORS.navy)
       .font(state.fontRegular)
       .fontSize(style.metaSize)
-      .text(address, centerX, y, {
+      .text(combined, centerX, y, {
         width: centerWidth,
         align: 'center',
-        height: addressHeight + 1,
+        height: combinedHeight + 1,
         lineGap: 0.4,
       })
-    y += addressHeight
-  }
+    y += combinedHeight
+  } else {
+    if (address) {
+      const addressHeight = textHeight(
+        state,
+        address,
+        'regular',
+        style.metaSize,
+        centerWidth,
+        0.4,
+      )
 
-  const contact = schoolContact(snapshot)
+      doc
+        .fillColor(COLORS.navy)
+        .font(state.fontRegular)
+        .fontSize(style.metaSize)
+        .text(address, centerX, y, {
+          width: centerWidth,
+          align: 'center',
+          height: addressHeight + 1,
+          lineGap: 0.4,
+        })
+      y += addressHeight
+    }
 
-  if (contact) {
-    const contactSize = Math.max(7, style.metaSize - 0.4)
-    const contactHeight = textHeight(
-      state,
-      contact,
-      'regular',
-      contactSize,
-      centerWidth,
-      0.4,
-    )
+    if (contact) {
+      const contactSize = Math.max(7, style.metaSize - 0.4)
+      const contactHeight = textHeight(
+        state,
+        contact,
+        'regular',
+        contactSize,
+        centerWidth,
+        0.4,
+      )
 
-    doc
-      .font(state.fontRegular)
-      .fontSize(contactSize)
-      .fillColor(COLORS.navy)
-      .text(contact, centerX, y + 1, {
-        width: centerWidth,
-        align: 'center',
-        height: contactHeight + 1,
-        lineGap: 0.4,
-      })
-    y += 1 + contactHeight
+      doc
+        .font(state.fontRegular)
+        .fontSize(contactSize)
+        .fillColor(COLORS.navy)
+        .text(contact, centerX, y + 1, {
+          width: centerWidth,
+          align: 'center',
+          height: contactHeight + 1,
+          lineGap: 0.4,
+        })
+      y += 1 + contactHeight
+    }
   }
 
   // REPORT CARD plaque sits under the school identity and beside the
@@ -1254,37 +1777,23 @@ function drawSchoolHeader(state: RenderState, style: ReportStyle): number {
   y += REPORT_PLAQUE_GAP
   drawPlaqueFlourish(doc, centerX, y, centerWidth, REPORT_PLAQUE_HEIGHT)
   drawPlaque(doc, centerX, y, centerWidth, REPORT_PLAQUE_HEIGHT, 'red')
-  doc
-    .fillColor(COLORS.white)
-    .font(state.fontBold)
-    .fontSize(REPORT_TITLE_SIZE)
-    .text(
-      REPORT_CARD_TITLE,
-      centerX,
-      y + (REPORT_PLAQUE_HEIGHT - REPORT_TITLE_SIZE) / 2 + 1,
-      {
-        width: centerWidth,
-        align: 'center',
-        height: REPORT_TITLE_SIZE + 4,
-        lineBreak: false,
-        characterSpacing: 1.4,
-      },
-    )
-  y += REPORT_PLAQUE_HEIGHT
-
-  // Academic Excellence... Our Priority
-  y += SUBTITLE_GAP
-  doc
-    .fillColor(COLORS.navy)
-    .font(state.fontRegular)
-    .fontSize(SUBTITLE_SIZE)
-    .text(REPORT_CARD_SUBTITLE, centerX, y, {
+  doc.fillColor(COLORS.white).font(state.fontBold).fontSize(REPORT_TITLE_SIZE)
+  // Centre the real line box inside the plaque so the capital-only label has
+  // equal space above and below. This is derived from font metrics, not a
+  // hand-tuned baseline offset.
+  const titleLineHeight = doc.currentLineHeight()
+  doc.text(
+    REPORT_CARD_TITLE,
+    centerX,
+    y + (REPORT_PLAQUE_HEIGHT - titleLineHeight) / 2,
+    {
       width: centerWidth,
       align: 'center',
-      height: subtitleHeight(state) + 1,
+      height: titleLineHeight + 1,
       lineBreak: false,
-      ellipsis: true,
-    })
+      characterSpacing: 1.4,
+    },
+  )
 
   return headerTop + measureHeaderHeight(state, style)
 }
@@ -1442,7 +1951,7 @@ function drawPupilPhoto(
     }
     doc.restore()
   } else {
-    // Clean silhouette placeholder — never another pupil's photograph.
+    // Clean silhouette placeholder â€” never another pupil's photograph.
     const cx = x + width / 2
     const headR = Math.max(8, width * 0.13)
     const headY = y + height * 0.34
@@ -1554,20 +2063,39 @@ function drawPupilInformation(
         .font(state.fontBold)
         .fontSize(style.pupilLabelSize)
         .fillColor(COLORS.darkGreen)
-        .text(row.label, blockX + 4, labelY, {
-          width: blockWidth - 8,
-          height: row.labelHeight + 1,
-          lineGap: 0.4,
-        })
+        .text(
+          row.label,
+          blockX + 4,
+          labelY,
+          row.inline
+            ? {
+                width: row.labelWidth + 2,
+                height: rowHeight,
+                lineBreak: false,
+                ellipsis: true,
+              }
+            : {
+                width: blockWidth - 8,
+                height: row.labelHeight + 1,
+                lineGap: 0.4,
+              },
+        )
       doc
         .font(state.fontBold)
         .fontSize(row.valueSize)
         .fillColor(COLORS.ink)
-        .text(row.value, blockX + 4, labelY + row.labelHeight + 1, {
-          width: blockWidth - 8,
-          height: row.valueHeight + 1,
-          lineGap: 0.4,
-        })
+        .text(
+          row.value,
+          row.inline ? blockX + 4 + row.labelWidth + 4 : blockX + 4,
+          row.inline ? labelY : labelY + row.labelHeight + 1,
+          {
+            width: row.inline
+              ? blockWidth - 8 - row.labelWidth - 4
+              : blockWidth - 8,
+            height: row.inline ? rowHeight : row.valueHeight + 1,
+            lineGap: 0.4,
+          },
+        )
 
       rowY += rowHeight
     })
@@ -1578,20 +2106,18 @@ function drawPupilInformation(
   return y + height + style.sectionGap
 }
 
-function academicColumnWidth(key: AcademicColumnKey): number {
-  const column = CHRISTMAS_ACADEMIC_COLUMNS.find((item) => item.key === key)
-  return CONTENT_WIDTH * (column?.widthRatio ?? 0.14)
-}
-
-function academicColumnX(key: AcademicColumnKey): number {
+function academicColumnX(
+  columns: readonly AcademicColumn[],
+  key: AcademicColumnKey,
+): number {
   let x = LEFT
 
-  for (const column of CHRISTMAS_ACADEMIC_COLUMNS) {
+  for (const column of columns) {
     if (column.key === key) {
       return x
     }
 
-    x += academicColumnWidth(column.key)
+    x += tableColumnWidth(columns, column.key)
   }
 
   return x
@@ -1601,17 +2127,17 @@ function drawAcademicTable(
   state: RenderState,
   startY: number,
   style: ReportStyle,
-  options: { indices: number[]; continued: boolean },
+  layout: AcademicTableLayout,
 ): number {
   const { doc, snapshot } = state
   let y = startY
 
   const plaqueInset = Math.min(40, CONTENT_WIDTH * 0.08)
-  const plaqueHeight = style.academicTitleHeight + 3
+  const plaqueHeight = academicTitleBlockHeight(style)
   drawPlaque(
     doc,
     LEFT + plaqueInset,
-    y - 2,
+    y,
     CONTENT_WIDTH - plaqueInset * 2,
     plaqueHeight,
     'green',
@@ -1620,128 +2146,77 @@ function drawAcademicTable(
     .font(state.fontBold)
     .fontSize(style.sectionHeadingSize)
     .fillColor(COLORS.white)
-    .text(
-      options.continued
-        ? 'ACADEMIC PERFORMANCE (CONTINUED)'
-        : 'ACADEMIC PERFORMANCE',
-      LEFT + plaqueInset,
-      y - 2 + (plaqueHeight - style.sectionHeadingSize) / 2,
-      {
-        width: CONTENT_WIDTH - plaqueInset * 2,
-        align: 'center',
-        height: style.sectionHeadingSize + 2,
-        lineBreak: false,
-        ellipsis: true,
-        characterSpacing: 0.5,
-      },
-    )
-  y += style.academicTitleHeight
+  const headingLineHeight = doc.currentLineHeight()
+  doc.text(
+    'ACADEMIC PERFORMANCE',
+    LEFT + plaqueInset,
+    y + (plaqueHeight - headingLineHeight) / 2,
+    {
+      width: CONTENT_WIDTH - plaqueInset * 2,
+      align: 'center',
+      height: headingLineHeight + 1,
+      lineBreak: false,
+      ellipsis: true,
+      characterSpacing: 0.5,
+    },
+  )
+  y += plaqueHeight
+  y += style.titleGap
 
-  y = drawAcademicColumnHeader(state, y, style)
+  y = drawMixedWeightNote(state, y, style)
+  y = drawAcademicColumnHeader(state, y, layout)
 
-  if (snapshot.academic.mixedSubjectWeights) {
-    const note =
-      'Per-subject weights are shown beside each score as (weight %).'
-    const noteHeight = textHeight(
+  snapshot.academic.subjects.forEach((subject, index) => {
+    const rowHeight = measureAcademicRowHeight(
       state,
-      note,
-      'bold',
-      style.metaSize,
-      CONTENT_WIDTH - 6,
-      0.3,
+      layout,
+      academicRowValues(snapshot, subject),
     )
-
-    doc
-      .font(state.fontBold)
-      .fontSize(style.metaSize)
-      .fillColor(COLORS.muted)
-      .text(note, LEFT + 3, y + 1, {
-        width: CONTENT_WIDTH - 6,
-        height: noteHeight + 1,
-      })
-    y += noteHeight + 2
-  }
-
-  options.indices.forEach((subjectIndex) => {
-    const subject = snapshot.academic.subjects[subjectIndex]
-
-    if (!subject) {
-      return
-    }
-
-    const rowHeight = measureAcademicRowHeight(state, style, subject)
-    y = drawAcademicRow(state, y, subject, subjectIndex, rowHeight, style)
+    y = drawAcademicRow(state, y, subject, index, rowHeight, layout)
   })
 
   return y + style.sectionGap
 }
 
-function drawContinuationHeader(
+function drawMixedWeightNote(
   state: RenderState,
   startY: number,
   style: ReportStyle,
 ): number {
-  const { doc } = state
-  const width = CONTENT_WIDTH
-  const nameSize = Math.min(style.schoolNameSize, 17.5)
-  const nameHeight = textHeight(
-    state,
-    state.snapshot.school.name.toUpperCase(),
-    'bold',
-    nameSize,
-    width,
-    0.2,
-  )
-  const headerHeight = continuationHeaderHeight(state, style)
+  if (!state.snapshot.academic.mixedSubjectWeights) {
+    return startY
+  }
 
-  doc
+  const note =
+    'Per-subject weights are shown beside each score as (weight %).'
+  const noteHeight = textHeight(
+    state,
+    note,
+    'bold',
+    style.metaSize,
+    CONTENT_WIDTH - 6,
+    0.3,
+  )
+
+  state.doc
     .font(state.fontBold)
-    .fontSize(nameSize)
-    .fillColor(COLORS.navy)
-    .text(state.snapshot.school.name.toUpperCase(), LEFT, startY, {
-      width,
-      align: 'center',
-      height: nameHeight,
-      lineGap: 0.2,
+    .fontSize(style.metaSize)
+    .fillColor(COLORS.muted)
+    .text(note, LEFT + 3, startY + 1, {
+      width: CONTENT_WIDTH - 6,
+      height: noteHeight + 1,
     })
 
-  doc
-    .font(state.fontBold)
-    .fontSize(10)
-    .fillColor(COLORS.green)
-    .text(
-      'WISE GRADE • REPORT CARD CONTINUED',
-      LEFT,
-      startY + nameHeight + 1,
-      {
-        width,
-        align: 'center',
-        height: 13,
-        lineBreak: false,
-        ellipsis: true,
-        characterSpacing: 0.5,
-      },
-    )
-
-  doc.save()
-  doc
-    .moveTo(LEFT + 40, startY + headerHeight - 2)
-    .lineTo(RIGHT - 40, startY + headerHeight - 2)
-    .lineWidth(1)
-    .strokeColor(COLORS.gold)
-    .stroke()
-  doc.restore()
-
-  return startY + headerHeight + CONTINUATION_HEADER_GAP
+  return startY + noteHeight + 2
 }
 
 function drawAcademicColumnHeader(
   state: RenderState,
   startY: number,
-  style: ReportStyle,
+  layout: AcademicTableLayout,
 ): number {
-  const { doc, snapshot } = state
-  const height = academicColumnHeaderHeight(style)
+  const { doc } = state
+  const height = layout.headerHeight
   const y = startY
 
   doc.save()
@@ -1759,67 +2234,50 @@ function drawAcademicColumnHeader(
     .stroke()
   doc.restore()
 
-  const weights = snapshot.academic.mixedSubjectWeights
-    ? { sba: 'SBA', exam: 'EXAM' }
-    : { sba: snapshot.academic.sbaWeight, exam: snapshot.academic.examWeight }
-  const percent = (value: string) => (value.includes('%') ? value : `${value}%`)
-  const headings: Record<AcademicColumnKey, string> = {
-    subject: 'SUBJECT',
-    classScore: 'CLASS SCORE',
-    examScore: 'EXAMS SCORE',
-    totalScore: 'TOTAL SCORE',
-    subjectPosition: 'POSITION',
-    grade: 'GRADE',
-    remark: 'REMARK',
-  }
-  const percentages: Partial<Record<AcademicColumnKey, string>> = {
-    classScore: `(${percent(weights.sba)})`,
-    examScore: `(${percent(weights.exam)})`,
-    totalScore: '(100%)',
-  }
-
-  for (const column of CHRISTMAS_ACADEMIC_COLUMNS) {
-    const x = academicColumnX(column.key)
-    const width = academicColumnWidth(column.key)
+  for (const [index, cell] of tableHeaderCells(state, layout.columns).entries()) {
+    const x = academicColumnX(layout.columns, cell.key)
+    const width = tableColumnWidth(layout.columns, cell.key)
     const align =
-      column.key === 'subject' || column.key === 'remark' ? 'left' : 'center'
+      cell.key === 'subject' || cell.key === 'remark' ? 'left' : 'center'
 
-    if (column.key !== 'subject') {
+    if (index > 0) {
       doc.save()
       doc.strokeColor(COLORS.darkGreen).lineWidth(0.5)
       doc.moveTo(x, y).lineTo(x, y + height).stroke()
       doc.restore()
     }
 
-    const percentage = percentages[column.key]
+    const labelHeight = textHeight(
+      state,
+      cell.label,
+      'bold',
+      layout.headerSize,
+      width - 4,
+      layout.lineGap,
+    )
+
     doc
       .font(state.fontBold)
-      .fontSize(style.tableHeaderSize)
+      .fontSize(layout.headerSize)
       .fillColor(COLORS.ink)
-      .text(headings[column.key], x + 2, y + 3.5, {
+      .text(cell.label, x + 2, y + 3.5, {
         width: width - 4,
-        height: style.tableHeaderSize * 2.4,
         align,
-        lineGap: 0,
+        lineGap: layout.lineGap,
       })
 
-    if (percentage) {
+    if (cell.sublabel) {
       doc
         .font(state.fontBold)
-        .fontSize(style.tableHeaderSize)
+        .fontSize(layout.headerSize)
         .fillColor(COLORS.darkGreen)
-        .text(
-          percentage,
-          x + 2,
-          y + 4 + style.tableHeaderSize * 2.4,
-          {
-            width: width - 4,
-            height: style.tableHeaderSize + 2,
-            align,
-            lineBreak: false,
-            ellipsis: true,
-          },
-        )
+        .text(cell.sublabel, x + 2, y + 3.5 + labelHeight + 1, {
+          width: width - 4,
+          height: layout.headerSize + 2,
+          align,
+          lineBreak: false,
+          ellipsis: true,
+        })
     }
   }
 
@@ -1832,7 +2290,7 @@ function drawAcademicRow(
   subject: SnapshotSubjectRow,
   index: number,
   height: number,
-  style: ReportStyle,
+  layout: AcademicTableLayout,
 ): number {
   const { doc, snapshot } = state
   const y = startY
@@ -1845,33 +2303,35 @@ function drawAcademicRow(
   doc.strokeColor(COLORS.darkGreen).lineWidth(0.55)
   doc.rect(LEFT, y, CONTENT_WIDTH, height).stroke()
 
-  for (const column of CHRISTMAS_ACADEMIC_COLUMNS) {
+  for (const column of layout.columns) {
     if (column.key === 'subject') {
       continue
     }
 
-    const x = academicColumnX(column.key)
+    const x = academicColumnX(layout.columns, column.key)
     doc.moveTo(x, y).lineTo(x, y + height).stroke()
   }
   doc.restore()
 
   const values = academicRowValues(snapshot, subject)
 
-  for (const column of CHRISTMAS_ACADEMIC_COLUMNS) {
-    const x = academicColumnX(column.key)
-    const width = academicColumnWidth(column.key)
+  for (const column of layout.columns) {
+    const x = academicColumnX(layout.columns, column.key)
+    const width = tableColumnWidth(layout.columns, column.key)
+    const numeric = NUMERIC_COLUMN_KEYS.includes(column.key)
     const align =
       column.key === 'subject' || column.key === 'remark' ? 'left' : 'center'
 
     doc
       .font(state.fontBold)
-      .fontSize(style.tableSize)
+      .fontSize(numeric ? layout.numericSize : layout.size)
       .fillColor(COLORS.ink)
-      .text(values[column.key], x + 2.5, y + style.rowPadding, {
-        width: width - 5,
-        height: height - style.rowPadding * 2 + 1,
+      .text(values[column.key], x + (numeric ? 1 : 2.5), y + layout.rowPadding + layout.lineGap, {
+        width: width - (numeric ? 2 : 5),
         align,
-        lineGap: 0.1,
+        lineGap: layout.lineGap,
+        lineBreak: !numeric,
+        ellipsis: numeric,
       })
   }
 
@@ -1898,8 +2358,14 @@ function drawSummary(
   const y = startY
   const height = style.summaryHeight
   const width = (CONTENT_WIDTH - SUMMARY_GAP * 3) / 4
-  const headerHeight = Math.min(18, height * 0.38)
-  const labelSize = 9.52
+  // Full-height panels use the 9.5pt summary heading; the 20pt dense panel
+  // keeps 8.5pt so the heading still fits above its value on one page.
+  const labelSize = style.summaryHeight >= 28 ? 9.5 : 8.5
+  // Never let the navy title bar collapse below the label it holds; at the
+  // tight bottom profile the summary panel is only 20pt tall, so deriving the
+  // bar from the label keeps AGGREGATE/AVERAGE fully visible instead of
+  // clipping their ascenders.
+  const headerHeight = Math.max(labelSize + 0.6, Math.min(14, height * 0.42))
   const values = [
     snapshot.academic.aggregate.display,
     display(snapshot.academic.average),
@@ -1935,11 +2401,12 @@ function drawSummary(
       })
 
     const valueSize = Math.min(
-      16.1,
-      Math.max(10.5, (height - headerHeight - 2) * 0.72),
+      14,
+      Math.max(9.5, (height - headerHeight - 1.2) * 0.9),
     )
-    const valueTop =
-      y + headerHeight + Math.max(1, (height - headerHeight - valueSize) / 2)
+    const bodyTop = y + 1.2 + headerHeight
+    const bodyHeight = Math.max(valueSize + 0.5, height - 1.2 - headerHeight)
+    const valueTop = bodyTop + Math.max(0, (bodyHeight - valueSize) / 2)
 
     doc
       .font(state.fontBold)
@@ -1961,56 +2428,9 @@ function drawRemarks(
   state: RenderState,
   startY: number,
   style: ReportStyle,
+  span = false,
 ): number {
   const { doc, snapshot } = state
-  const width = (CONTENT_WIDTH - REMARK_GAP) / 2
-  const rowOneHeight = Math.max(
-    style.remarksMin,
-    Math.max(
-      textHeight(
-        state,
-        safeText(snapshot.remarks.teacher),
-        'regular',
-        style.remarkSize,
-        width - 8,
-        1,
-      ),
-      textHeight(
-        state,
-        safeText(snapshot.remarks.attitude),
-        'regular',
-        style.remarkSize,
-        width - 8,
-        1,
-      ),
-    ) +
-      REMARK_VALUE_TOP +
-      REMARK_VALUE_BOTTOM,
-  )
-  const rowTwoHeight = Math.max(
-    style.remarksMin,
-    Math.max(
-      textHeight(
-        state,
-        safeText(snapshot.remarks.interest),
-        'regular',
-        style.remarkSize,
-        width - 8,
-        1,
-      ),
-      textHeight(
-        state,
-        safeText(snapshot.remarks.conduct),
-        'regular',
-        style.remarkSize,
-        width - 8,
-        1,
-      ),
-    ) +
-      REMARK_VALUE_TOP +
-      REMARK_VALUE_BOTTOM,
-  )
-
   const boxes: Array<{ label: string; value: string }> = [
     { label: "TEACHER'S REMARKS", value: safeText(snapshot.remarks.teacher) },
     { label: 'ATTITUDE', value: safeText(snapshot.remarks.attitude) },
@@ -2018,13 +2438,13 @@ function drawRemarks(
     { label: 'CONDUCT', value: safeText(snapshot.remarks.conduct) },
   ]
 
-  boxes.forEach((box, index) => {
-    const column = index % 2
-    const row = Math.floor(index / 2)
-    const x = LEFT + column * (width + REMARK_GAP)
-    const y = row === 0 ? startY : startY + rowOneHeight + 4
-    const height = row === 0 ? rowOneHeight : rowTwoHeight
-
+  const paint = (
+    box: { label: string; value: string },
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+  ) => {
     doc.save()
     doc.rect(x, y, width, height).fillColor(COLORS.cream).fill()
     doc.strokeColor(COLORS.gold).lineWidth(1)
@@ -2033,11 +2453,11 @@ function drawRemarks(
     doc.rect(x + 1.2, y + 1.2, width - 2.4, height - 2.4).stroke()
     // Navy heading bar with a fine gold edge, as in the reference.
     doc
-      .roundedRect(x + 4, y + 1, width - 8, 14.5, 3)
+      .roundedRect(x + 4, y + 1, width - 8, 12.5, 3)
       .fillColor(COLORS.navy)
       .fill()
     doc
-      .roundedRect(x + 4, y + 1, width - 8, 14.5, 3)
+      .roundedRect(x + 4, y + 1, width - 8, 12.5, 3)
       .lineWidth(0.7)
       .strokeColor(COLORS.gold)
       .stroke()
@@ -2062,6 +2482,112 @@ function drawRemarks(
         height: height - REMARK_VALUE_TOP - REMARK_VALUE_BOTTOM,
         lineGap: 0.6,
       })
+  }
+
+  if (span) {
+    const teacher = boxes[0]!
+    const teacherHeight = Math.max(
+      style.remarksMin,
+      textHeight(
+        state,
+        teacher.value,
+        'regular',
+        style.remarkSize,
+        CONTENT_WIDTH - 8,
+        0.6,
+      ) +
+        REMARK_VALUE_TOP +
+        REMARK_VALUE_BOTTOM,
+    )
+    const threeWidth = (CONTENT_WIDTH - REMARK_GAP * 2) / 3
+    const threeHeight = Math.max(
+      style.remarksMin,
+      Math.max(
+        ...boxes.slice(1).map((box) =>
+          textHeight(
+            state,
+            box.value,
+            'regular',
+            style.remarkSize,
+            threeWidth - 8,
+            0.6,
+          ),
+        ),
+      ) +
+        REMARK_VALUE_TOP +
+        REMARK_VALUE_BOTTOM,
+    )
+
+    paint(teacher, LEFT, startY, CONTENT_WIDTH, teacherHeight)
+    boxes.slice(1).forEach((box, index) => {
+      paint(
+        box,
+        LEFT + index * (threeWidth + REMARK_GAP),
+        startY + teacherHeight + 4,
+        threeWidth,
+        threeHeight,
+      )
+    })
+
+    return startY + teacherHeight + threeHeight + 4 + style.sectionGap
+  }
+
+  const width = (CONTENT_WIDTH - REMARK_GAP) / 2
+  const rowOneHeight = Math.max(
+    style.remarksMin,
+    Math.max(
+      textHeight(
+        state,
+        safeText(snapshot.remarks.teacher),
+        'regular',
+        style.remarkSize,
+        width - 8,
+        0.6,
+      ),
+      textHeight(
+        state,
+        safeText(snapshot.remarks.attitude),
+        'regular',
+        style.remarkSize,
+        width - 8,
+        0.6,
+      ),
+    ) +
+      REMARK_VALUE_TOP +
+      REMARK_VALUE_BOTTOM,
+  )
+  const rowTwoHeight = Math.max(
+    style.remarksMin,
+    Math.max(
+      textHeight(
+        state,
+        safeText(snapshot.remarks.interest),
+        'regular',
+        style.remarkSize,
+        width - 8,
+        0.6,
+      ),
+      textHeight(
+        state,
+        safeText(snapshot.remarks.conduct),
+        'regular',
+        style.remarkSize,
+        width - 8,
+        0.6,
+      ),
+    ) +
+      REMARK_VALUE_TOP +
+      REMARK_VALUE_BOTTOM,
+  )
+
+  boxes.forEach((box, index) => {
+    const column = index % 2
+    const row = Math.floor(index / 2)
+    const x = LEFT + column * (width + REMARK_GAP)
+    const y = row === 0 ? startY : startY + rowOneHeight + 4
+    const height = row === 0 ? rowOneHeight : rowTwoHeight
+
+    paint(box, x, y, width, height)
   })
 
   return startY + rowOneHeight + rowTwoHeight + 4 + style.sectionGap
@@ -2075,28 +2601,33 @@ function drawSignature(
   const { doc, snapshot, assets } = state
   const y = startY
   const height = measureSignatureHeight(state, style)
-  const lineWidth = Math.min(470, CONTENT_WIDTH - 20)
+  const lineWidth = Math.min(500, CONTENT_WIDTH - 20)
   const lineX = PAGE.width / 2 - lineWidth / 2
   const lineY = y + signatureLineOffset(style)
-  const nameSize = 14
-  const designationSize = 10.5
-  const captionSize = 10.5
+  const nameSize = SIGNATURE_NAME_SIZE
+  const designationSize = SIGNATURE_DESIGNATION_SIZE
+  const captionSize = SIGNATURE_CAPTION_SIZE
 
   if (assets.signature) {
-    // The uploaded signature keeps its aspect ratio inside a much larger
-    // transparent box. It is centred above the line and never stretched.
+    // The uploaded signature keeps its aspect ratio inside a prominent
+    // transparent box. It is centred above the line and never stretched. The
+    // box shrinks with the active profile so the image can never cross the rule.
+    const imageHeight = Math.min(
+      SIGNATURE_IMAGE_HEIGHT,
+      Math.max(20, signatureLineOffset(style) - 4),
+    )
     drawCenteredImage(
       state,
       assets.signature,
-      PAGE.width / 2 - 105,
-      y + 4,
-      210,
-      Math.max(18, lineY - y - 10),
+      PAGE.width / 2 - SIGNATURE_IMAGE_WIDTH / 2,
+      y + 3,
+      SIGNATURE_IMAGE_WIDTH,
+      imageHeight,
     )
   }
 
   doc.save()
-  doc.strokeColor('#1f2937').lineWidth(0.9)
+  doc.strokeColor('#111827').lineWidth(1.4)
   doc.moveTo(lineX, lineY).lineTo(lineX + lineWidth, lineY).stroke()
   doc.restore()
 

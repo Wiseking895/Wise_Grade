@@ -143,6 +143,7 @@ export interface ReportFixtureOptions {
   onRoll?: number
   schoolName?: string
   className?: string
+  classLevel?: string
   academicYearName?: string
   academicTermName?: string
   submissions?: ReportSubmissionRecord[]
@@ -291,7 +292,7 @@ export function makeReportData(
     class: {
       id: 'class-1',
       name: options.className ?? 'Basic 6',
-      level: 'Primary 6',
+      level: options.classLevel ?? 'Primary 6',
     },
     settings,
     subjects: reportSubjects,

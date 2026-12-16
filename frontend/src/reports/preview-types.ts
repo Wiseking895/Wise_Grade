@@ -12,7 +12,6 @@ export type AcademicColumnKey =
   | 'classScore'
   | 'examScore'
   | 'totalScore'
-  | 'subjectPosition'
   | 'grade'
   | 'remark'
 
@@ -49,6 +48,8 @@ export interface ReportPresentationMetrics {
   rowPadding: number
   sectionGap: number
   headerGap: number
+  /** Gap between the ACADEMIC PERFORMANCE plaque and the table header. */
+  titleGap: number
   logoWidth: number
   logoHeight: number
   photoWidth: number
@@ -117,8 +118,20 @@ export interface ReportPreviewPagePlan {
   showBottom: boolean
 }
 
+export interface ReportPreviewAcademicLayout {
+  size: number
+  numericSize: number
+  headerSize: number
+  rowPadding: number
+  lineGap: number
+  headerHeight: number
+  columns: Array<{ key: AcademicColumnKey; widthRatio: number }>
+}
+
 export interface ReportPreviewData {
   template: ReportTemplate
+  /** Christmas only: teacher remark spans the full width, three remarks below. */
+  remarksSpan: boolean
   page: {
     widthPt: number
     heightPt: number
@@ -141,7 +154,6 @@ export interface ReportPreviewData {
     contact: string
     greeting: string[] | null
     plaqueTitle: string | null
-    subtitle: string | null
     heading: string | null
     logoWidthPt: number
     logoHeightPt: number
@@ -162,6 +174,7 @@ export interface ReportPreviewData {
     note: string | null
     columns: ReportPreviewColumn[]
     rows: Array<Record<AcademicColumnKey, string>>
+    layout: ReportPreviewAcademicLayout
   }
   summary: Array<{ label: string; value: string }>
   remarks: Array<{ label: string; value: string }>

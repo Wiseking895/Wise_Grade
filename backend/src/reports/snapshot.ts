@@ -9,6 +9,7 @@ import {
   earlyYearsPerformance,
   isEarlyYearsClass,
 } from '../assessment/early-years.js'
+import { isBasicSchoolClass, naccaRemark } from '../assessment/nacca.js'
 import type {
   ReportGenerationData,
   ReportInputRecord,
@@ -563,6 +564,10 @@ function fingerprintFor(
 export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
   const settings = effectiveSettings(data)
   const earlyYears = isEarlyYearsClass(data.class)
+  // NaCCA CCP levels apply only to Basic School classes and are printed in the
+  // subject Remark column. They never replace the school's subject grade and
+  // never feed the aggregate, average or total calculations.
+  const basicSchool = !earlyYears && isBasicSchoolClass(data.class)
   const subjects = [...data.subjects].sort(
     (a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name),
   )
@@ -888,10 +893,12 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
         totalScore: decimalString(prepared.score.finalScore),
         subjectPosition:
           subjectRanks.get(item.subject.id)?.get(pupil.id) ?? null,
-        grade: earlyYears ? null : prepared.band.gradeLabel,
+        grade: prepared.band.gradeLabel,
         remark: earlyYears
           ? `${prepared.band.remark} (${prepared.band.gradeLabel})`
-          : prepared.band.remark,
+          : basicSchool
+            ? (naccaRemark(prepared.score.finalScore) ?? prepared.band.remark)
+            : prepared.band.remark,
         weights: item.submission!.weights,
         policyId: policy.id,
         policyName: policy.name,

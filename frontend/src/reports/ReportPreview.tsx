@@ -237,15 +237,6 @@ function ChristmasHeader({
             {header.plaqueTitle}
           </div>
         ) : null}
-
-        {header.subtitle ? (
-          <div
-            className="rc-subtitle"
-            style={{ fontSize: pt(14.28), marginTop: pt(2.8) }}
-          >
-            {header.subtitle}
-          </div>
-        ) : null}
       </div>
 
       <PhotoFrame
@@ -415,8 +406,12 @@ function AcademicSection({
 }) {
   const { academic, metrics, theme, template } = data
   const christmas = template === 'christmas'
+  const layout = academic.layout
+  const ratios = new Map(
+    layout.columns.map((column) => [column.key, column.widthRatio]),
+  )
   const gridTemplateColumns = academic.columns
-    .map((column) => `${column.widthRatio}fr`)
+    .map((column) => `${ratios.get(column.key) ?? column.widthRatio}fr`)
     .join(' ')
   const heading = continued
     ? 'ACADEMIC PERFORMANCE (CONTINUED)'
@@ -428,63 +423,97 @@ function AcademicSection({
     }))
     .filter((item) => item.row !== undefined)
 
-  return (
-    <section>
-      {christmas ? (
-        <div
-          className="rc-plaque rc-plaque--green"
-          style={{
-            marginLeft: pt(40),
-            marginRight: pt(40),
-            height: pt(metrics.academicTitleHeight + 3),
-            fontSize: pt(metrics.sectionHeadingSize),
-            letterSpacing: '0.05em',
-          }}
-        >
-          {heading}
-        </div>
-      ) : (
-        <div
-          className="rc-section-title"
-          style={{
-            height: pt(metrics.academicTitleHeight),
-            fontSize: pt(metrics.sectionHeadingSize),
-            borderColor: theme.border,
-          }}
-        >
-          {heading}
-        </div>
-      )}
+  const title = christmas ? (
+    <div
+      className="rc-plaque rc-plaque--green"
+      style={{
+        marginLeft: pt(40),
+        marginRight: pt(40),
+        height: pt(metrics.academicTitleHeight + 3),
+        marginBottom: pt(metrics.titleGap),
+        fontSize: pt(metrics.sectionHeadingSize),
+        letterSpacing: '0.05em',
+      }}
+    >
+      {heading}
+    </div>
+  ) : (
+    <div
+      className="rc-section-title"
+      style={{
+        height: pt(metrics.academicTitleHeight),
+        marginBottom: pt(metrics.titleGap),
+        fontSize: pt(metrics.sectionHeadingSize),
+        borderColor: theme.border,
+      }}
+    >
+      {heading}
+    </div>
+  )
 
+  const headerCell = (
+    column: (typeof academic.columns)[number],
+    columnIndex: number,
+  ) => (
+    <div
+      className="rc-academic-cell"
+      key={column.key}
+      style={{
+        textAlign: column.align,
+        fontSize: pt(layout.headerSize || metrics.tableHeaderSize),
+        lineHeight: pt(
+          (layout.headerSize || metrics.tableHeaderSize) * 1.362 +
+            layout.lineGap,
+        ),
+        padding: '1.5pt 2pt',
+        borderLeft:
+          columnIndex === 0 ? undefined : `0.5pt solid ${theme.darkGreen}`,
+      }}
+    >
+      <div>{column.label}</div>
+      {column.sublabel ? (
+        <div className="rc-academic-sublabel" style={{ marginTop: pt(1) }}>
+          {column.sublabel}
+        </div>
+      ) : null}
+    </div>
+  )
+
+  const rowCell = (
+    row: Record<string, string>,
+    column: (typeof academic.columns)[number],
+    columnIndex: number,
+  ) => {
+    const numeric = column.key !== 'subject' && column.key !== 'remark'
+
+    return (
       <div
-        className="rc-academic-head"
+        className="rc-academic-row-cell"
+        key={column.key}
         style={{
-          gridTemplateColumns,
-          marginTop: christmas ? pt(0) : pt(0),
+          textAlign: column.align,
+          fontSize: pt(numeric ? layout.numericSize : layout.size),
+          lineHeight: pt(
+            (numeric ? layout.numericSize : layout.size) * 1.362 +
+              layout.lineGap,
+          ),
+          padding: '0 2pt',
+          whiteSpace: numeric ? 'nowrap' : 'normal',
+          overflowWrap: numeric ? 'normal' : 'break-word',
+          borderLeft:
+            columnIndex === 0
+              ? undefined
+              : `0.55pt solid ${theme.darkGreen}`,
         }}
       >
-        {academic.columns.map((column) => (
-          <div
-            className="rc-academic-cell"
-            key={column.key}
-            style={{
-              textAlign: column.align,
-              fontSize: pt(metrics.tableHeaderSize),
-              borderLeft:
-                column.key === 'subject'
-                  ? undefined
-                  : `0.5pt solid ${theme.darkGreen}`,
-            }}
-          >
-            <div>{column.label}</div>
-            {column.sublabel ? (
-              <div className="rc-academic-sublabel" style={{ marginTop: pt(1) }}>
-                {column.sublabel}
-              </div>
-            ) : null}
-          </div>
-        ))}
+        {row[column.key]}
       </div>
+    )
+  }
+
+  return (
+    <section>
+      {title}
 
       {academic.note ? (
         <div
@@ -495,6 +524,19 @@ function AcademicSection({
         </div>
       ) : null}
 
+      <div
+        className="rc-academic-head"
+        style={{
+          gridTemplateColumns,
+          minHeight: layout.headerHeight > 0 ? pt(layout.headerHeight) : undefined,
+          borderColor: theme.darkGreen,
+        }}
+      >
+        {academic.columns.map((column, columnIndex) =>
+          headerCell(column, columnIndex),
+        )}
+      </div>
+
       {rows.map(({ subjectIndex, row }) => (
         <div
           className="rc-academic-row"
@@ -503,26 +545,14 @@ function AcademicSection({
             gridTemplateColumns,
             background: subjectIndex % 2 === 0 ? theme.white : '#f4fbf5',
             borderColor: theme.darkGreen,
-            fontSize: pt(metrics.tableSize),
-            paddingTop: pt(metrics.rowPadding),
-            paddingBottom: pt(metrics.rowPadding),
+            fontSize: pt(layout.size),
+            paddingTop: pt(layout.rowPadding),
+            paddingBottom: pt(layout.rowPadding),
           }}
         >
-          {academic.columns.map((column, columnIndex) => (
-            <div
-              className="rc-academic-row-cell"
-              key={column.key}
-              style={{
-                textAlign: column.align,
-                borderLeft:
-                  columnIndex === 0
-                    ? undefined
-                    : `0.55pt solid ${theme.darkGreen}`,
-              }}
-            >
-              {row![column.key]}
-            </div>
-          ))}
+          {academic.columns.map((column, columnIndex) =>
+            rowCell(row!, column, columnIndex),
+          )}
         </div>
       ))}
     </section>
@@ -531,10 +561,16 @@ function AcademicSection({
 
 function SummarySection({ data }: { data: ReportPreviewData }) {
   const { summary, metrics, theme } = data
-  const headerHeight = Math.min(18, metrics.summaryHeight * 0.38)
+  // Keep the navy title bar at least as tall as its label so AGGREGATE and
+  // AVERAGE never clip; full-height panels use 9.5pt, the dense panel 8.5pt.
+  const labelSize = metrics.summaryHeight >= 28 ? 9.5 : 8.5
+  const headerHeight = Math.max(
+    labelSize + 0.6,
+    Math.min(14, metrics.summaryHeight * 0.42),
+  )
   const valueSize = Math.min(
-    16.1,
-    Math.max(10.5, (metrics.summaryHeight - headerHeight - 2) * 0.72),
+    14,
+    Math.max(9.5, (metrics.summaryHeight - headerHeight - 1.2) * 0.9),
   )
 
   return (
@@ -554,6 +590,7 @@ function SummarySection({ data }: { data: ReportPreviewData }) {
               background: theme.navy,
               borderColor: theme.gold,
               height: pt(headerHeight),
+              fontSize: pt(labelSize),
             }}
           >
             {cell.label}
@@ -572,32 +609,51 @@ function SummarySection({ data }: { data: ReportPreviewData }) {
 
 function RemarksSection({ data }: { data: ReportPreviewData }) {
   const { remarks, metrics, theme } = data
+  const remarkBox = (
+    box: { label: string; value: string },
+    className = 'rc-remark',
+  ) => (
+    <div
+      className={className}
+      key={box.label}
+      style={{
+        minHeight: pt(metrics.remarksMin),
+        borderColor: theme.gold,
+      }}
+    >
+      <div
+        className="rc-remark-label"
+        style={{ fontSize: pt(metrics.remarkLabelSize) }}
+      >
+        {box.label}
+      </div>
+      <div
+        className="rc-remark-value"
+        style={{ fontSize: pt(metrics.remarkSize) }}
+      >
+        {box.value}
+      </div>
+    </div>
+  )
+
+  // Long teacher remarks use the full width with the three short remarks in a
+  // row beneath, mirroring the PDF planner's compact composition.
+  if (data.remarksSpan) {
+    return (
+      <section className="rc-remarks rc-remarks--span">
+        {remarks.map((box, index) =>
+          remarkBox(
+            box,
+            index === 0 ? 'rc-remark rc-remark--wide' : 'rc-remark',
+          ),
+        )}
+      </section>
+    )
+  }
 
   return (
     <section className="rc-remarks">
-      {remarks.map((box) => (
-        <div
-          className="rc-remark"
-          key={box.label}
-          style={{
-            minHeight: pt(metrics.remarksMin),
-            borderColor: theme.gold,
-          }}
-        >
-          <div
-            className="rc-remark-label"
-            style={{ fontSize: pt(metrics.remarkLabelSize) }}
-          >
-            {box.label}
-          </div>
-          <div
-            className="rc-remark-value"
-            style={{ fontSize: pt(metrics.remarkSize) }}
-          >
-            {box.value}
-          </div>
-        </div>
-      ))}
+      {remarks.map((box) => remarkBox(box))}
     </section>
   )
 }
@@ -611,10 +667,11 @@ function SignatureSection({
 }) {
   const { signature, metrics, theme, template, page } = data
   const christmas = template === 'christmas'
-  const lineOffset = Math.max(12, metrics.signatureHeight - 30)
+  const lineOffset = Math.max(12, metrics.signatureHeight - 16)
   const lineWidth = christmas
-    ? Math.min(470, page.contentWidthPt - 20)
+    ? Math.min(500, page.contentWidthPt - 20)
     : 240
+  const imageHeight = Math.min(60, Math.max(20, lineOffset - 4))
 
   return (
     <section
@@ -626,7 +683,7 @@ function SignatureSection({
           className="rc-signature-image"
           src={assets.signature}
           alt=""
-          style={{ height: pt(Math.max(18, lineOffset - 10)) }}
+          style={{ height: pt(imageHeight) }}
         />
       ) : null}
 
@@ -637,13 +694,13 @@ function SignatureSection({
       />
 
       {signature.name ? (
-        <div className="rc-signature-name" style={{ fontSize: pt(14) }}>
+        <div className="rc-signature-name" style={{ fontSize: pt(13) }}>
           {signature.name}
         </div>
       ) : null}
 
       {signature.designation ? (
-        <div className="rc-signature-caption" style={{ fontSize: pt(10.5) }}>
+        <div className="rc-signature-caption" style={{ fontSize: pt(10) }}>
           {signature.designation}
         </div>
       ) : null}

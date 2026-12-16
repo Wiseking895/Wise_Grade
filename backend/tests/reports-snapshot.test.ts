@@ -45,7 +45,7 @@ describe('report snapshot generation', () => {
       examScore: '46.00',
       totalScore: '92.00',
       grade: 'A',
-      remark: 'Excellent',
+      remark: 'HP',
       subjectPosition: 1,
       weights: { sba: '50.00', exam: '50.00', total: '100.00' },
     })
@@ -150,7 +150,7 @@ describe('report snapshot generation', () => {
     })
   })
 
-  it('classifies early-years subjects with Gold/Silver/Bronze and hides letter grades', () => {
+  it('classifies early-years subjects with Gold/Silver/Bronze in grade and remark', () => {
     const data = makeReportData({ className: 'Creche' })
     const snapshot = snapshotFor(data).snapshot!
 
@@ -162,9 +162,9 @@ describe('report snapshot generation', () => {
       snapshot.academic.grading.bands.map((band) => band.gradeLabel),
     ).toEqual(['G', 'S', 'B'])
     expect(snapshot.academic.subjects.map((row) => row.grade)).toEqual([
-      null,
-      null,
-      null,
+      'G',
+      'G',
+      'G',
     ])
     expect(snapshot.academic.subjects.map((row) => row.remark)).toEqual([
       'Gold (G)',
@@ -174,9 +174,9 @@ describe('report snapshot generation', () => {
 
     const esi = snapshotFor(data, 'pupil-esi').snapshot!
     expect(esi.academic.subjects.map((row) => row.grade)).toEqual([
-      null,
-      null,
-      null,
+      'S',
+      'S',
+      'B',
     ])
     expect(esi.academic.subjects.map((row) => row.remark)).toEqual([
       'Silver (S)',
@@ -201,8 +201,61 @@ describe('report snapshot generation', () => {
     const math = snapshot.academic.subjects.find(
       (row) => row.subjectId === 'sub-math',
     )
-    expect(math?.grade).toBeNull()
+    expect(math?.grade).toBe('G')
     expect(math?.remark).toBe('Gold (G)')
+  })
+
+  it('uses NaCCA CCP levels in Basic School remarks while keeping school grades', () => {
+    const snapshot = snapshotFor(makeReportData()).snapshot!
+
+    // Ada scores 92, 88 and 84: Highly Proficient in every subject.
+    expect(snapshot.academic.subjects.map((row) => row.remark)).toEqual([
+      'HP',
+      'HP',
+      'HP',
+    ])
+    // The school's configured grade is untouched.
+    expect(snapshot.academic.subjects.map((row) => row.grade)).toEqual([
+      'A',
+      'A',
+      'A',
+    ])
+    expect(snapshot.academic.aggregate.display).toBe('264.00')
+    expect(snapshot.academic.average).toBe('88.00')
+
+    const esi = snapshotFor(makeReportData(), 'pupil-esi').snapshot!
+    // 70 -> Proficient, 60 -> Approaching Proficiency, 50 -> Developing.
+    expect(esi.academic.subjects.map((row) => row.remark)).toEqual([
+      'P',
+      'AP',
+      'D',
+    ])
+    expect(esi.academic.subjects.map((row) => row.grade)).toEqual([
+      'B',
+      'C',
+      'D',
+    ])
+  })
+
+  it('derives the NaCCA stage from the structured class level, not its name', () => {
+    const snapshot = snapshotFor(
+      makeReportData({ className: 'Primary Six', classLevel: 'Primary 6' }),
+    ).snapshot!
+
+    expect(snapshot.academic.subjects[0]!.remark).toBe('HP')
+  })
+
+  it('keeps the preschool grading and descriptors for Kindergarten classes', () => {
+    const snapshot = snapshotFor(
+      makeReportData({ className: 'KG 2', classLevel: 'Kindergarten' }),
+    ).snapshot!
+
+    expect(snapshot.academic.earlyYears).toBe(true)
+    expect(snapshot.academic.subjects.map((row) => row.remark)).toEqual([
+      'Gold (G)',
+      'Gold (G)',
+      'Gold (G)',
+    ])
   })
 
   it('refuses to generate when any required subject result is missing', () => {

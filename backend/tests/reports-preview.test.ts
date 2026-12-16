@@ -8,7 +8,7 @@ import { buildReportPreview } from '../src/reports/preview-model.js'
 import { buildReportSet } from '../src/reports/snapshot.js'
 import { christmasPageDecorations, christmasPhotoHat } from '../src/reports/christmas.js'
 import { FOOTER_TEXT } from '../src/reports/display.js'
-import { christmasPresentationMetrics } from '../src/reports/pdf-christmas.js'
+import { christmasPreviewPlan } from '../src/reports/pdf-christmas.js'
 import { standardPresentationMetrics } from '../src/reports/pdf-standard.js'
 import { MemoryStorageAdapter } from '../src/storage/storage.js'
 import {
@@ -72,7 +72,7 @@ describe('report preview model', () => {
     )
     expect(preview.infoBlocks[2]![1]!.value).toBe('31/07/2026')
 
-    expect(preview.academic.columns).toHaveLength(7)
+    expect(preview.academic.columns).toHaveLength(6)
     expect(preview.academic.columns[1]!.sublabel).toBe('(50.00%)')
     expect(preview.academic.columns[2]!.sublabel).toBe('(50.00%)')
     expect(preview.academic.columns[3]!.sublabel).toBe('(100%)')
@@ -122,9 +122,6 @@ describe('report preview model', () => {
       'and a Prosperous New Year!',
     ])
     expect(preview.header.plaqueTitle).toBe('REPORT CARD')
-    expect(preview.header.subtitle).toBe(
-      'Academic Excellence... Our Priority',
-    )
     expect(preview.header.heading).toBeNull()
     expect(preview.signature.label).toBeNull()
 
@@ -219,18 +216,30 @@ describe('report preview model', () => {
       standardPresentationMetrics(snapshot, true),
     )
     expect(christmas.metrics).toEqual(
-      christmasPresentationMetrics(snapshot, true),
+      christmasPreviewPlan(snapshot, true).metrics,
     )
     expect(christmas.metrics.sectionGap).toBeGreaterThan(0)
     expect(christmas.metrics.logoWidth).toBeGreaterThan(0)
-    // The enlarged typography paginates; every subject appears exactly once
-    // across the page plan and the flow stops above the Santa illustration.
-    expect(christmas.pages.length).toBeGreaterThanOrEqual(2)
+    // The enlarged typography now fits on a single A4 page; every subject
+    // appears exactly once in the one-page flow plan.
+    expect(christmas.pages).toHaveLength(1)
     expect(christmas.pages[0]!.first).toBe(true)
-    expect(
-      christmas.pages.flatMap((page) => page.rowIndices),
-    ).toEqual(christmas.academic.rows.map((_, index) => index))
+    expect(christmas.pages[0]!.rowIndices).toEqual(
+      christmas.academic.rows.map((_, index) => index),
+    )
     expect(christmas.page.flowBottomPt).toBeLessThan(christmas.page.bottomPt)
+    // One continuous table: every column present, one plan row per subject.
+    expect(christmas.academic.layout.columns.map((column) => column.key)).toEqual([
+      'subject',
+      'classScore',
+      'examScore',
+      'totalScore',
+      'grade',
+      'remark',
+    ])
+    expect(christmas.academic.layout.size).toBeGreaterThanOrEqual(10.5)
+    expect(christmas.academic.layout.numericSize).toBeGreaterThanOrEqual(10.5)
+    expect(typeof christmas.remarksSpan).toBe('boolean')
   })
 
   it('shows N/A instead of inventing missing report values', () => {

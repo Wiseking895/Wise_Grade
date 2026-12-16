@@ -24,7 +24,6 @@ import {
   GREETING_LINE_1,
   GREETING_LINE_2,
   GRADING_HEADING,
-  REPORT_CARD_SUBTITLE,
   REPORT_CARD_TITLE,
   academicRowValues,
   display,
@@ -140,8 +139,25 @@ export interface ReportPreviewPagePlan {
   showBottom: boolean
 }
 
+/**
+ * Academic table composition chosen by the PDF planner. One continuous table
+ * with one header row; `size` drives subject/remark text and `numericSize`
+ * keeps scores and ordinals on a single line.
+ */
+export interface ReportPreviewAcademicLayout {
+  size: number
+  numericSize: number
+  headerSize: number
+  rowPadding: number
+  lineGap: number
+  headerHeight: number
+  columns: Array<{ key: AcademicColumnKey; widthRatio: number }>
+}
+
 export interface ReportPreviewData {
   template: ReportTemplate
+  /** Christmas only: teacher remark spans the full width, three remarks below. */
+  remarksSpan: boolean
   page: {
     widthPt: number
     heightPt: number
@@ -167,7 +183,6 @@ export interface ReportPreviewData {
     greeting: string[] | null
     /** Christmas-only REPORT CARD plaque. */
     plaqueTitle: string | null
-    subtitle: string | null
     /** Ordinary template heading: "<TERM> REPORT CARD". */
     heading: string | null
     logoWidthPt: number
@@ -189,6 +204,7 @@ export interface ReportPreviewData {
     note: string | null
     columns: ReportPreviewColumn[]
     rows: Array<Record<AcademicColumnKey, string>>
+    layout: ReportPreviewAcademicLayout
   }
   summary: Array<{ label: string; value: string }>
   remarks: ReportPreviewRemark[]
@@ -417,9 +433,24 @@ export function buildReportPreview({
           showBottom: true,
         },
       ]
+  const previewColumns = academicColumns(snapshot, template)
+  const table = christmasPlan?.table ?? null
+  const academicLayout: ReportPreviewAcademicLayout = {
+    size: table?.size ?? metrics.tableSize,
+    numericSize: table?.numericSize ?? metrics.tableSize,
+    headerSize: table?.headerSize ?? metrics.tableHeaderSize,
+    rowPadding: table?.rowPadding ?? metrics.rowPadding,
+    lineGap: table?.lineGap ?? 0,
+    headerHeight: table?.headerHeight ?? 0,
+    columns: (table?.columns ?? previewColumns).map((column) => ({
+      key: column.key,
+      widthRatio: column.widthRatio,
+    })),
+  }
 
   return {
     template,
+    remarksSpan: christmasPlan?.remarksSpan ?? false,
     page: {
       widthPt: A4_PORTRAIT.width,
       heightPt: A4_PORTRAIT.height,
@@ -443,7 +474,6 @@ export function buildReportPreview({
       contact: schoolContact(snapshot),
       greeting: christmas ? [GREETING_LINE_1, GREETING_LINE_2] : null,
       plaqueTitle: christmas ? REPORT_CARD_TITLE : null,
-      subtitle: christmas ? REPORT_CARD_SUBTITLE : null,
       heading: christmas ? null : reportHeading(snapshot),
       logoWidthPt: metrics.logoWidth,
       logoHeightPt: metrics.logoHeight,
@@ -464,8 +494,9 @@ export function buildReportPreview({
       note: snapshot.academic.mixedSubjectWeights
         ? 'Per-subject weights are shown beside each score as (weight %).'
         : null,
-      columns: academicColumns(snapshot, template),
+      columns: previewColumns,
       rows: academicRows,
+      layout: academicLayout,
     },
     summary: SUMMARY_CELLS.map((label, index) => ({
       label,

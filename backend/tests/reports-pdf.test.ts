@@ -48,7 +48,7 @@ describe('report PDF rendering', () => {
     expect(page.getHeight()).toBeCloseTo(841.89, 1)
   })
 
-  it('prints stored subject positions as ordinals', async () => {
+  it('keeps stored subject positions in the snapshot while the PDF omits them', async () => {
     const pupils = [
       {
         ...DEFAULT_PUPILS[0]!,
@@ -104,18 +104,21 @@ describe('report PDF rendering', () => {
       ),
     ).toEqual([1, 2, 2, 4])
 
-    const pages = await Promise.all(
-      built.builds.map(async (item) => {
-        const result = await renderReportPdf(item.snapshot!)
-        return extractPdfText(result.data)
-      }),
+    const results = await Promise.all(
+      built.builds.map((item) => renderReportPdf(item.snapshot!)),
     )
-    const text = pages.join('\n')
+    expect(results.every((result) => result.pageCount === 1)).toBe(true)
 
-    expect(text).toContain('1st')
-    expect(text).toContain('2nd')
-    expect(text).not.toMatch(/Pending submission|Pending review|Not ranked/)
-    expect(text).toContain('4th')
+    const texts = await Promise.all(
+      results.map((result) => extractPdfText(result.data)),
+    )
+    for (const text of texts) {
+      expect(text).toContain('SUBJECT')
+      expect(text).toContain('GRADE')
+      expect(text).toContain('REMARK')
+      expect(text).toContain('CLASS POSITION')
+      expect((text.match(/POSITION/g) ?? []).length).toBe(1)
+    }
   })
 
   it('renders a released report without the draft label', async () => {
@@ -683,7 +686,6 @@ describe('report PDF rendering', () => {
       'CLASS SCORE',
       'EXAMS SCORE',
       'TOTAL SCORE',
-      'POSITION',
       'GRADE',
       'REMARK',
     ]
@@ -869,7 +871,8 @@ describe('report PDF rendering', () => {
     expect(panelBottom - grading.y).toBeLessThan(105)
   })
 
-  it('prints early-years Gold/Silver/Bronze remarks that match the preview snapshot', async () => {    const data = makeReportData({ className: 'Creche' })
+  it('prints early-years Gold/Silver/Bronze remarks that match the preview snapshot', async () => {
+    const data = makeReportData({ className: 'Creche' })
     const built = buildReportSet(data)
 
     const esi = built.builds.find(
@@ -888,9 +891,9 @@ describe('report PDF rendering', () => {
       )!.snapshot!
 
       expect(snapshot.academic.earlyYears).toBe(true)
-      expect(snapshot.academic.subjects.every((row) => row.grade === null)).toBe(
-        true,
-      )
+      expect(
+        snapshot.academic.subjects.every((row) => /^[GSB]$/.test(row.grade ?? '')),
+      ).toBe(true)
 
       const result = await renderReportPdf(snapshot)
       const text = await extractPdfText(result.data)

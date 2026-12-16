@@ -24,13 +24,12 @@ describe('report layout contract', () => {
     ])
   })
 
-  it('defines the seven academic performance columns in the reference order', () => {
+  it('defines the six academic performance columns in the reference order', () => {
     expect(ACADEMIC_COLUMNS.map((column) => column.label)).toEqual([
       'SUBJECT',
       'CLASS SCORE',
       'EXAMS SCORE',
       'TOTAL SCORE',
-      'POSITION',
       'GRADE',
       'REMARK',
     ])
@@ -39,9 +38,9 @@ describe('report layout contract', () => {
     ).toBeCloseTo(1, 5)
   })
 
-  it('keeps the ordinary academic column ratios unchanged', () => {
+  it('redistributes the removed POSITION width across the six ordinary columns', () => {
     expect(ACADEMIC_COLUMNS.map((column) => column.widthRatio)).toEqual([
-      0.19, 0.148, 0.16, 0.15, 0.115, 0.085, 0.152,
+      0.22, 0.16, 0.175, 0.165, 0.095, 0.185,
     ])
   })
 
@@ -58,7 +57,7 @@ describe('report layout contract', () => {
     expect(CHRISTMAS_ACADEMIC_COLUMNS[0]!.widthRatio).toBeGreaterThan(
       ACADEMIC_COLUMNS[0]!.widthRatio,
     )
-    expect(ACADEMIC_COLUMNS[0]!.widthRatio).toBe(0.19)
+    expect(ACADEMIC_COLUMNS[0]!.widthRatio).toBe(0.22)
   })
 
   it('defines three pupil information blocks with the required fields', () => {

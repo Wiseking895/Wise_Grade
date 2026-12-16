@@ -18,28 +18,26 @@ export type ReportSection = (typeof REPORT_SECTIONS)[number]
  * values and must stay unchanged so existing reports keep their appearance.
  */
 export const ACADEMIC_COLUMNS = [
-  { key: 'subject', label: 'SUBJECT', widthRatio: 0.19 },
-  { key: 'classScore', label: 'CLASS SCORE', widthRatio: 0.148 },
-  { key: 'examScore', label: 'EXAMS SCORE', widthRatio: 0.16 },
-  { key: 'totalScore', label: 'TOTAL SCORE', widthRatio: 0.15 },
-  { key: 'subjectPosition', label: 'POSITION', widthRatio: 0.115 },
-  { key: 'grade', label: 'GRADE', widthRatio: 0.085 },
-  { key: 'remark', label: 'REMARK', widthRatio: 0.152 },
+  { key: 'subject', label: 'SUBJECT', widthRatio: 0.22 },
+  { key: 'classScore', label: 'CLASS SCORE', widthRatio: 0.16 },
+  { key: 'examScore', label: 'EXAMS SCORE', widthRatio: 0.175 },
+  { key: 'totalScore', label: 'TOTAL SCORE', widthRatio: 0.165 },
+  { key: 'grade', label: 'GRADE', widthRatio: 0.095 },
+  { key: 'remark', label: 'REMARK', widthRatio: 0.185 },
 ] as const
 
 /**
- * Christmas report-card column ratios. The wider subject column and slightly
- * narrower score columns give the seasonal renderer room for its framed card
- * without changing the ordinary report layout.
+ * Christmas report-card column ratios. The removed POSITION column's width is
+ * redistributed to the subject, grade and remark columns so numeric values
+ * never wrap and long names/remarks have the room they need. Total is 1.00.
  */
 export const CHRISTMAS_ACADEMIC_COLUMNS = [
-  { key: 'subject', label: 'SUBJECT', widthRatio: 0.24 },
-  { key: 'classScore', label: 'CLASS SCORE', widthRatio: 0.12 },
-  { key: 'examScore', label: 'EXAMS SCORE', widthRatio: 0.125 },
-  { key: 'totalScore', label: 'TOTAL SCORE', widthRatio: 0.12 },
-  { key: 'subjectPosition', label: 'POSITION', widthRatio: 0.125 },
+  { key: 'subject', label: 'SUBJECT', widthRatio: 0.245 },
+  { key: 'classScore', label: 'CLASS SCORE', widthRatio: 0.13 },
+  { key: 'examScore', label: 'EXAMS SCORE', widthRatio: 0.14 },
+  { key: 'totalScore', label: 'TOTAL SCORE', widthRatio: 0.13 },
   { key: 'grade', label: 'GRADE', widthRatio: 0.09 },
-  { key: 'remark', label: 'REMARK', widthRatio: 0.18 },
+  { key: 'remark', label: 'REMARK', widthRatio: 0.265 },
 ] as const
 
 export type AcademicColumnKey = (typeof ACADEMIC_COLUMNS)[number]['key']

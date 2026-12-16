@@ -571,6 +571,28 @@ test.describe.serial('Phase 6C · school workflow', () => {
       .first()
     await expect(previewArticle).toBeVisible()
 
+    // One continuous academic table with a single header row and all six
+    // reference columns. Basic School remarks show the NaCCA CCP level.
+    await expect(previewArticle.locator('.rc-academic-head')).toHaveCount(1)
+    const academicHead = previewArticle.locator('.rc-academic-head').first()
+    for (const heading of [
+      'SUBJECT',
+      'CLASS SCORE',
+      'EXAMS SCORE',
+      'TOTAL SCORE',
+      'GRADE',
+      'REMARK',
+    ]) {
+      await expect(
+        academicHead.getByText(heading, { exact: true }),
+      ).toBeVisible()
+    }
+    const firstAcademicRow = previewArticle.locator('.rc-academic-row').first()
+    await expect(firstAcademicRow.locator('.rc-academic-row-cell')).toHaveCount(6)
+    await expect(
+      firstAcademicRow.locator('.rc-academic-row-cell').last(),
+    ).toHaveText(/^(HP|P|AP|D|E)$/)
+
     // The Christmas frame and figure layers must actually occupy the page.
     // A zero-width absolute layer silently hides garlands/gifts/artwork.
     await expect(previewArticle.locator('.rc-frame-line').first()).toBeVisible()
@@ -607,9 +629,9 @@ test.describe.serial('Phase 6C · school workflow', () => {
     expect(printed.headers()['content-type']).toContain('application/pdf')
     const printPdf = Buffer.from(await printed.body())
     expect(printPdf.subarray(0, 5).toString('latin1')).toBe('%PDF-')
-    // Larger report typography paginates, so the combined print contains at
-    // least one page per pupil (and may contain continuation pages).
-    expect(countPdfPages(printPdf)).toBeGreaterThanOrEqual(2)
+    // Each pupil report is exactly one A4 page, so the combined print has one
+    // page per pupil with no continuation pages.
+    expect(countPdfPages(printPdf)).toBe(2)
     await expect(
       page
         .getByRole('status')
@@ -640,7 +662,7 @@ test.describe.serial('Phase 6C · school workflow', () => {
     expect(names).toContain('Kojo Owusu - ADM-6C-002.pdf')
     for (const entry of zipEntries) {
       expect(entry.data.subarray(0, 5).toString('latin1')).toBe('%PDF-')
-      expect(countPdfPages(entry.data)).toBeGreaterThanOrEqual(1)
+      expect(countPdfPages(entry.data)).toBe(1)
     }
     await expect(
       page.getByRole('status').filter({

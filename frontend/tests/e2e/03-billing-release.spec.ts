@@ -289,9 +289,8 @@ test.describe.serial('Phase 6C · billing and bulk report delivery', () => {
     expect(printed.headers()['content-type']).toContain('application/pdf')
     const printPdf = Buffer.from(await printed.body())
     expect(printPdf.subarray(0, 5).toString('latin1')).toBe('%PDF-')
-    // Enlarged report typography paginates; the collection contains at least
-    // one A4 page per pupil plus any continuation pages.
-    expect(countPdfPages(printPdf)).toBeGreaterThanOrEqual(2)
+    // Each pupil report is exactly one A4 page, so two pupils yield two pages.
+    expect(countPdfPages(printPdf)).toBe(2)
     await expect(
       page
         .getByRole('status')

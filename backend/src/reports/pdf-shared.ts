@@ -71,6 +71,8 @@ export interface ReportPresentationMetrics {
   rowPadding: number
   sectionGap: number
   headerGap: number
+  /** Gap between the ACADEMIC PERFORMANCE plaque and the table header. */
+  titleGap: number
   logoWidth: number
   logoHeight: number
   photoWidth: number

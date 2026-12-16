@@ -635,7 +635,8 @@ describe('bulk report collections', () => {
 
     expect(print.data.subarray(0, 5).toString()).toBe('%PDF-')
     expect(print.included).toBe(3)
-    expect(print.pageCount).toBeGreaterThanOrEqual(3)
+    // Each pupil report is exactly one A4 page, so the merged PDF is 3 pages.
+    expect(print.pageCount).toBe(3)
     expect(print.fileName).toMatch(/^term-reports\.pdf$/)
   })
 
@@ -664,7 +665,8 @@ describe('bulk report collections', () => {
     expect(text).toContain('ACADEMIC PERFORMANCE')
     expect(text).toContain(FOOTER_TEXT)
     expect(text).not.toContain('Page 1 of 1')
-    expect(print.pageCount).toBeGreaterThanOrEqual(3)
+    // One page per pupil for the Christmas template too.
+    expect(print.pageCount).toBe(3)
   }, 60_000)
 
   it('reports cards without a released version as explicit exclusions', async () => {

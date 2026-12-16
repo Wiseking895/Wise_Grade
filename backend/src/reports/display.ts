@@ -13,7 +13,6 @@ import type { ReportSnapshot, SnapshotSubjectRow } from './snapshot.js'
 export const GREETING_LINE_1 = 'Merry Christmas'
 export const GREETING_LINE_2 = 'and a Prosperous New Year!'
 export const REPORT_CARD_TITLE = 'REPORT CARD'
-export const REPORT_CARD_SUBTITLE = 'Academic Excellence... Our Priority'
 export const GRADING_HEADING = 'GRADING SCALE:'
 
 export function formatDate(value: string | null): string {
@@ -107,7 +106,6 @@ export function academicRowValues(
     classScore: withWeight(subject.classScore, subject.weights.sba, mixed),
     examScore: withWeight(subject.examScore, subject.weights.exam, mixed),
     totalScore: display(subject.totalScore),
-    subjectPosition: formatOrdinal(subject.subjectPosition),
     grade: safeText(subject.grade),
     remark: subject.remark ?? '',
   }

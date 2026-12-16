@@ -65,7 +65,7 @@ describe('report PDF template selection', () => {
     )
     const text = await extractPdfText(result.data)
 
-    expect(result.pageCount).toBeGreaterThanOrEqual(2)
+    expect(result.pageCount).toBe(1)
     expect(text).toContain('Merry Christmas')
     expect(text).toContain('REPORT CARD')
     expect(text).toContain('ACADEMIC PERFORMANCE')
@@ -76,13 +76,80 @@ describe('report PDF template selection', () => {
     expect(text).toContain(FOOTER_TEXT)
     expect(text).not.toContain('Page 1 of 1')
     expect(text).not.toMatch(/Generated on/i)
+    // The old school motto is gone completely; no replacement line or reserved
+    // space remains between the title plaque and the academic table.
+    expect(text).not.toMatch(/Academic Excellence/i)
+    expect(text).not.toMatch(/Our Priority/i)
+    // Six academic columns only. POSITION survives solely inside the pupil
+    // panel as CLASS POSITION.
+    for (const heading of [
+      'SUBJECT',
+      'CLASS SCORE',
+      'EXAMS SCORE',
+      'TOTAL SCORE',
+      'GRADE',
+      'REMARK',
+    ]) {
+      expect(text).toContain(heading)
+    }
+    expect((text.match(/POSITION/g) ?? []).length).toBe(1)
+    expect(text).toContain('CLASS POSITION')
+    // Every Basic School subject with a final score carries a configured grade.
+    for (const row of snapshot.academic.subjects) {
+      expect(row.grade).toBeTruthy()
+      expect(text).toContain(row.grade!)
+    }
     expect(text).toContain(snapshot.academic.subjects[0]!.name)
     expect(text).toContain(
       snapshot.academic.subjects[snapshot.academic.subjects.length - 1]!.name,
     )
   })
 
-  it('paginates a dense 15-subject Christmas report without dropping subjects', { timeout: 60_000 }, async () => {
+  it('prints the preschool G/S/B grade for every subject', { timeout: 60_000 }, async () => {
+    const snapshot = snapshotFor(
+      makeReportData({
+        className: 'Creche',
+        pupils: [DEFAULT_PUPILS[2]!],
+      }),
+    )
+    const result = await renderReportPdf(
+      snapshot,
+      { schoolLogo: tinyPng(6), pupilPhoto: tinyPng(6) },
+      { released: true, template: 'christmas' },
+    )
+    const text = await extractPdfText(result.data)
+
+    expect(result.pageCount).toBe(1)
+    expect(snapshot.academic.earlyYears).toBe(true)
+    expect(
+      snapshot.academic.subjects.every((row) => /^[GSB]$/.test(row.grade ?? '')),
+    ).toBe(true)
+    for (const row of snapshot.academic.subjects) {
+      expect(text).toContain(row.grade!)
+    }
+    expect(text).toContain('Silver (S)')
+    expect(text).toContain('Bronze (B)')
+    expect(text).not.toMatch(/Academic Excellence/i)
+  })
+
+  it('prints NaCCA CCP levels in the subject REMARK column for Basic School', { timeout: 60_000 }, async () => {
+    const snapshot = snapshotFor()
+    const result = await renderReportPdf(
+      snapshot,
+      { schoolLogo: tinyPng(6), pupilPhoto: tinyPng(6) },
+      { released: true, template: 'christmas' },
+    )
+    const text = await extractPdfText(result.data)
+    const matches = text.match(/\bHP\b/g) ?? []
+
+    expect(result.pageCount).toBe(1)
+    // Three subjects at 92/88/84 all reach Highly Proficient.
+    expect(matches.length).toBeGreaterThanOrEqual(3)
+    // The school grading scale is still printed.
+    expect(text).toContain('GRADING SCALE:')
+  })
+
+  it('keeps a dense 15-subject Christmas report on a single page without dropping subjects', { timeout: 60_000 }, async () => {
     const subjects = Array.from({ length: 15 }, (_, index) => ({
       id: `subject-${index}`,
       name: `Subject ${index + 1}`,
@@ -103,13 +170,13 @@ describe('report PDF template selection', () => {
     const result = await renderReportPdf(snapshot, {}, { template: 'christmas' })
     const text = await extractPdfText(result.data)
 
-    expect(result.pageCount).toBeGreaterThanOrEqual(2)
+    expect(result.pageCount).toBe(1)
     expect(text).toContain('Subject 15')
     expect(text).toContain('Merry Christmas')
   })
 
   it(
-    'paginates long names and long remarks without a photo',
+    'keeps long names and long remarks readable on one page without a photo',
     { timeout: 60_000 },
     async () => {
       const longRemarks =
@@ -134,7 +201,7 @@ describe('report PDF template selection', () => {
       )
       const text = await extractPdfText(result.data)
 
-      expect(result.pageCount).toBeGreaterThanOrEqual(2)
+      expect(result.pageCount).toBe(1)
       expect(text).toContain('Serwaa')
       expect(text).toContain('Amoako')
       expect(text).toContain('steady concentration')
@@ -143,12 +210,22 @@ describe('report PDF template selection', () => {
   )
 
   it(
-    'keeps a very long school name and long subjects readable across pages',
+    'keeps a very long school name and long subjects readable on one page',
     { timeout: 60_000 },
     async () => {
-      const subjects = Array.from({ length: 9 }, (_, index) => ({
+      const subjects = [
+        'Religious and Moral Education',
+        'Information Communication Technology',
+        'Social Studies and Civic Education',
+        'English Language and Comprehension',
+        'Mathematics and Numeracy Skills',
+        'Integrated Science and Technology',
+        'Ghanaian Language and Culture',
+        'Creative Arts and Design Studies',
+        'Physical and Health Education',
+      ].map((name, index) => ({
         id: `subject-${index}`,
-        name: `Subject Number ${index + 1} with a descriptive name`,
+        name,
         sortOrder: index,
       }))
       const scores = Object.fromEntries(
@@ -173,15 +250,14 @@ describe('report PDF template selection', () => {
       const text = await extractPdfText(result.data)
       const normalized = text.replace(/\s+/g, ' ')
 
-      // The identity block takes its own page when the long name leaves no room
-      // for even one subject row, and the table continues with the complete
-      // school name instead of silently truncating it.
-      expect(result.pageCount).toBeGreaterThanOrEqual(4)
+      // The complete school name wraps instead of being truncated, and the whole
+      // 9-subject table plus its bottom block still fits on the single page.
+      expect(result.pageCount).toBe(1)
       expect(normalized).toContain('SAINT AUGUSTINE')
       expect(normalized).toContain('COMMUNITY LEARNING CENTRE')
       expect(normalized).toContain('REGION')
-      expect(normalized).toContain('ACADEMIC PERFORMANCE (CONTINUED)')
-      expect(normalized).toContain('Subject Number 9 with a descriptive name')
+      expect(normalized).not.toContain('ACADEMIC PERFORMANCE (CONTINUED)')
+      expect(normalized).toContain('Physical and Health Education')
       expect(normalized).toContain(FOOTER_TEXT)
     },
   )

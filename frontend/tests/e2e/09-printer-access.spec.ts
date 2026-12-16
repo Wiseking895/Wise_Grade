@@ -99,7 +99,7 @@ test.describe.serial('Phase 6C · external printer access', () => {
       'Ama Mensah Akua - ADM-6C-001.pdf',
     )
     for (const entry of entries) {
-      expect(countPdfPages(entry.data)).toBeGreaterThanOrEqual(1)
+      expect(countPdfPages(entry.data)).toBe(1)
     }
 
     // Print the merged collection. The PDF is fetched by the printer session.
@@ -114,9 +114,8 @@ test.describe.serial('Phase 6C · external printer access', () => {
     expect(printResponse.headers()['content-type']).toContain('application/pdf')
     const printPdf = Buffer.from(await printResponse.body())
     expect(printPdf.subarray(0, 5).toString('latin1')).toBe('%PDF-')
-    // Enlarged report typography paginates; the collection contains at least
-    // one A4 page per pupil plus any continuation pages.
-    expect(countPdfPages(printPdf)).toBeGreaterThanOrEqual(2)
+    // Each pupil report is exactly one A4 page, so two pupils yield two pages.
+    expect(countPdfPages(printPdf)).toBe(2)
 
     await expect(
       printer
