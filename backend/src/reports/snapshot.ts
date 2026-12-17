@@ -203,9 +203,22 @@ export interface ClassRankingPosition {
 }
 
 /**
- * One pupil's official academic ranking result. Eligibility here depends only
- * on complete accepted subject results and valid scores; report-card calendar,
- * attendance and print constraints are deliberately excluded.
+ * Review state of the single unified class ranking.
+ *
+ * PROVISIONAL means at least one active class subject still has an incomplete,
+ * draft, submitted or returned result. FINAL means every active class subject
+ * result has been accepted. The positions, totals and averages are the same
+ * ranking in both states; acceptance never starts a second ranking.
+ */
+export type RankingStatus = 'PROVISIONAL' | 'FINAL'
+
+/**
+ * One pupil's class ranking result. Eligibility depends only on comparable
+ * saved subject scores; report-card calendar, attendance and print constraints
+ * are deliberately excluded. Scores may be draft, saved-but-unsubmitted,
+ * submitted or accepted, but a pupil is only ranked when every subject in the
+ * comparison basis has a complete saved score, so missing marks are never
+ * treated as zero and pupils are never compared on different coverage.
  */
 export interface RankingPupilBuild {
   pupil: ReportPupilRecord
@@ -232,11 +245,24 @@ export interface BuiltReportSet {
   classRankings: ClassRankingPosition[]
   /**
    * Academic ranking entries used by the Ranking page and floating widget.
-   * They include every pupil on roll with real positions, totals and averages
-   * only when all active subjects have valid accepted assessment scores.
+   * They include every pupil on roll. A pupil receives a real position, total
+   * and average only when every subject in `comparisonSubjects` has a complete
+   * saved score; otherwise the entry carries an explicit "awaiting sufficient
+   * scores" failure and no invented values.
    */
   rankingEntries: RankingPupilBuild[]
   rankingEligibleCount: number
+  /**
+   * Active class subjects that form the comparison basis: every subject with
+   * at least one complete, valid saved score. Every ranked pupil covers this
+   * exact set, so no two ranked pupils are compared on different coverage.
+   */
+  comparisonSubjects: ReportSubjectRecord[]
+  /**
+   * PROVISIONAL until every active class subject result is accepted, then
+   * FINAL. Acceptance changes this status only; it never creates a new ranking.
+   */
+  rankingStatus: RankingStatus
   /**
    * Official academic class order produced by `rankClassPositions`. Empty when
    * ranking is disabled, and independent of report-card calendar/attendance
@@ -760,8 +786,6 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
     {
       prepared: Map<string, PreparedScore>
       failures: EligibilityFailure[]
-      /** Academic-only failures used for class ranking eligibility. */
-      rankingFailures: EligibilityFailure[]
       totalCenti: number
     }
   >()
@@ -773,7 +797,6 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
       ...calendarFailures,
       ...subjectFailures,
     ]
-    const rankingFailures: EligibilityFailure[] = [...subjectFailures]
 
     if (mixedGrading) {
       failures.push(mixedGrading)
@@ -792,7 +815,6 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
           message: `${pupil.firstName} ${pupil.lastName} has no complete accepted score for ${item.subject.name}.`,
         }
         failures.push(failure)
-        rankingFailures.push(failure)
         continue
       }
 
@@ -804,7 +826,6 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
           message: `${item.subject.name} has a non-numeric accepted score.`,
         }
         failures.push(failure)
-        rankingFailures.push(failure)
         continue
       }
 
@@ -824,7 +845,6 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
             : `${item.subject.name} score does not fall inside the stored grading scale.`,
         }
         failures.push(failure)
-        rankingFailures.push(failure)
         continue
       }
 
@@ -838,7 +858,6 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
           message: `${item.subject.name} stored grade ${score.gradeLabel} does not match the stored grading scale (${band.gradeLabel}).`,
         }
         failures.push(failure)
-        rankingFailures.push(failure)
         continue
       }
 
@@ -883,39 +902,87 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
     preparedByPupil.set(pupil.id, {
       prepared,
       failures,
-      rankingFailures,
       totalCenti,
     })
   }
 
-  // Academic ranking eligibility is intentionally independent from report-card
-  // calendar dates, attendance inputs and print-scheme constraints. A pupil
-  // needs every active class subject to have an accepted result with a valid
-  // score; those are the same completeness rules used by the report snapshot.
-  const noAcademicResultsFailure: EligibilityFailure = {
-    code: 'RESULTS_INCOMPLETE',
-    message:
-      'No active class subjects with accepted assessment results are available for ranking.',
+  // Provisional class ranking uses the latest saved subject results regardless
+  // of submission status: draft, saved-but-unsubmitted, submitted and accepted
+  // score rows all contribute. A subject enters the comparison basis as soon as
+  // at least one pupil on roll has a complete, valid saved score for it. A pupil
+  // is ranked only when they cover the whole basis, so every ranked pupil is
+  // compared on identical subject coverage and a missing score is never treated
+  // as zero. The basis is recalculated on every read, which is what makes the
+  // ranking update automatically as scores are saved.
+  const activeSubjectIds = new Set(subjects.map((subject) => subject.id))
+  const savedCentiByPupil = new Map<string, Map<string, number>>()
+
+  for (const score of data.scores) {
+    if (!activeSubjectIds.has(score.subjectId) || score.finalScore === null) {
+      continue
+    }
+
+    const centi = decimalToCenti(score.finalScore)
+
+    if (centi === null) {
+      continue
+    }
+
+    let map = savedCentiByPupil.get(score.pupilId)
+
+    if (!map) {
+      map = new Map()
+      savedCentiByPupil.set(score.pupilId, map)
+    }
+
+    map.set(score.subjectId, centi)
   }
 
+  const onRollPupilIds = new Set(data.pupils.map((pupil) => pupil.id))
+  const subjectsWithSavedScores = new Set<string>()
+
+  for (const [pupilId, savedScores] of savedCentiByPupil) {
+    if (!onRollPupilIds.has(pupilId)) {
+      continue
+    }
+
+    for (const subjectId of savedScores.keys()) {
+      subjectsWithSavedScores.add(subjectId)
+    }
+  }
+
+  const comparisonSubjects = subjects.filter((subject) =>
+    subjectsWithSavedScores.has(subject.id),
+  )
+
+  const rankingTotals = new Map<string, number>()
   const rankingCandidates = data.pupils
     .map((pupil) => {
-      const entry = preparedByPupil.get(pupil.id)
-      const academicallyComplete =
-        entry !== undefined &&
-        entry.rankingFailures.length === 0 &&
-        entry.prepared.size === preparedSubjects.length &&
-        preparedSubjects.length > 0
+      const coverage = savedCentiByPupil.get(pupil.id)
 
-      if (!academicallyComplete || !entry) {
+      if (!coverage || comparisonSubjects.length === 0) {
         return null
       }
+
+      let totalCenti = 0
+
+      for (const subject of comparisonSubjects) {
+        const centi = coverage.get(subject.id)
+
+        if (centi === undefined) {
+          return null
+        }
+
+        totalCenti += centi
+      }
+
+      rankingTotals.set(pupil.id, totalCenti)
 
       return {
         pupilId: pupil.id,
         name: fullName(pupil),
-        totalCenti: entry.totalCenti,
-        subjectCount: entry.prepared.size,
+        totalCenti,
+        subjectCount: comparisonSubjects.length,
       }
     })
     .filter((item): item is NonNullable<typeof item> => item !== null)
@@ -927,34 +994,74 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
     rankingPositions.map((item) => [item.pupilId, item.rank]),
   )
 
+  // FINAL requires every active class subject to be part of the comparison
+  // basis and to have an accepted result. One accepted subject never makes the
+  // ranking final while other relevant results are still incomplete, draft,
+  // submitted or returned for correction.
+  const acceptedSubjectIds = new Set(
+    data.submissions
+      .filter((submission) => submission.status === 'ACCEPTED')
+      .map((submission) => submission.subjectId),
+  )
+  const rankingStatus: RankingStatus =
+    subjects.length > 0 &&
+    comparisonSubjects.length === subjects.length &&
+    subjects.every((subject) => acceptedSubjectIds.has(subject.id))
+      ? 'FINAL'
+      : 'PROVISIONAL'
+
   const rankingEntries: RankingPupilBuild[] = data.pupils.map((pupil) => {
-    const entry = preparedByPupil.get(pupil.id)!
+    const coverage = savedCentiByPupil.get(pupil.id)
+    const missing = comparisonSubjects.filter(
+      (subject) => coverage?.get(subject.id) === undefined,
+    )
     const eligible =
-      entry.rankingFailures.length === 0 &&
-      entry.prepared.size === preparedSubjects.length &&
-      preparedSubjects.length > 0
-    const subjectCount = entry.prepared.size
-    const failure = eligible
-      ? null
-      : (entry.rankingFailures[0] ??
-        (preparedSubjects.length === 0
-          ? noAcademicResultsFailure
-          : {
-              code: 'RESULTS_INCOMPLETE',
-              message: `${fullName(pupil)} does not have complete accepted assessment results for ranking.`,
-            }))
+      comparisonSubjects.length > 0 && missing.length === 0
+    const name = fullName(pupil)
+
+    let failure: EligibilityFailure | null = null
+
+    if (!eligible) {
+      if (comparisonSubjects.length === 0) {
+        failure = {
+          code: 'AWAITING_SUFFICIENT_SCORES',
+          message:
+            'Awaiting sufficient scores. No active class subject has a complete saved score yet.',
+        }
+      } else if (!coverage || coverage.size === 0) {
+        failure = {
+          code: 'AWAITING_SUFFICIENT_SCORES',
+          message: `Awaiting sufficient scores. ${name} has no complete saved scores for this term.`,
+        }
+      } else {
+        failure = {
+          code: 'AWAITING_SUFFICIENT_SCORES',
+          message: `Awaiting sufficient scores for ${missing.length} of ${comparisonSubjects.length} subjects (${missing
+            .map((subject) => subject.name)
+            .join(', ')}).`,
+        }
+      }
+    }
+
+    const totalCenti = eligible ? (rankingTotals.get(pupil.id) ?? null) : null
 
     return {
       pupil,
       eligible,
       failure,
       position: eligible ? (rankingRankById.get(pupil.id) ?? null) : null,
-      total: eligible ? centiToNumber(entry.totalCenti).toFixed(2) : null,
-      average: eligible
-        ? centiToNumber(averageCenti(entry.totalCenti, subjectCount)).toFixed(2)
-        : null,
-      totalCenti: eligible ? entry.totalCenti : null,
-      subjectCount: eligible ? subjectCount : 0,
+      total:
+        totalCenti === null
+          ? null
+          : centiToNumber(totalCenti).toFixed(2),
+      average:
+        totalCenti === null
+          ? null
+          : centiToNumber(
+              averageCenti(totalCenti, comparisonSubjects.length),
+            ).toFixed(2),
+      totalCenti,
+      subjectCount: eligible ? comparisonSubjects.length : 0,
     }
   })
 
@@ -1294,6 +1401,8 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
     rankingEntries,
     rankingEligibleCount: rankingEntries.filter((entry) => entry.eligible)
       .length,
+    comparisonSubjects,
+    rankingStatus,
     rankingPositions,
   }
 }

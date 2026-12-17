@@ -11,8 +11,8 @@ import { useLocation, useNavigate } from 'react-router-dom'
 import { apiAssetUrl } from '../lib/api'
 import { useSchool } from '../schools/use-school'
 import { useClassRankingsContext } from './class-rankings-context'
-import { phaseLabel, scoreText } from './rankings-logic'
-import type { ClassRankingPupil } from './types'
+import { phaseLabel, rankingStatusLabel, scoreText } from './rankings-logic'
+import type { ClassRankingPupil, RankingStatus } from './types'
 import {
   RankingsPlayback,
   RankingsPlaybackClock,
@@ -32,6 +32,12 @@ function initialsFor(name: string): string {
     .slice(0, 2)
     .map((part) => part[0]?.toUpperCase() ?? '')
     .join('')
+}
+
+function rankingStatusTone(status: RankingStatus): string {
+  return status === 'FINAL'
+    ? 'bg-[#137026]/12 text-[#137026]'
+    : 'bg-amber-100 text-[#7a5400]'
 }
 
 export function RankingPupilAvatar({
@@ -282,9 +288,20 @@ export default function OverallPositionWidget() {
                       <PhaseIcon aria-hidden="true" className="size-3" />
                       {phaseLabel(slot.phase)}
                     </span>
-                    <span className="text-[10px] font-semibold text-gradely-muted">
-                      {slot.order} of {slot.phaseSize}
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[10px] font-semibold text-gradely-muted">
+                        {slot.order} of {slot.phaseSize}
+                      </span>
+                      <span
+                        className={`inline-flex items-center rounded-full px-1.5 py-0.5 text-[9px] font-extrabold tracking-[0.1em] ${rankingStatusTone(
+                          rankings?.rankingStatus ?? 'PROVISIONAL',
+                        )}`}
+                      >
+                        {rankingStatusLabel(
+                          rankings?.rankingStatus ?? 'PROVISIONAL',
+                        )}
+                      </span>
+                    </div>
                   </div>
 
                   <div className="mt-3 flex items-center gap-3">
@@ -382,6 +399,15 @@ export default function OverallPositionWidget() {
                     <Trophy aria-hidden="true" className="size-3" />
                     OVERALL RANKING
                   </span>
+                  {rankings ? (
+                    <span
+                      className={`inline-flex items-center rounded-full px-1.5 py-0.5 text-[9px] font-extrabold tracking-[0.1em] ${rankingStatusTone(
+                        rankings.rankingStatus,
+                      )}`}
+                    >
+                      {rankingStatusLabel(rankings.rankingStatus)}
+                    </span>
+                  ) : null}
                 </div>
                 <p className="mt-2 text-xs leading-relaxed font-semibold text-gradely-muted">
                   {emptyMessage}

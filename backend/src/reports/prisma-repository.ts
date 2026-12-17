@@ -995,6 +995,7 @@ export function createPrismaReportRepository(): ReportRepository {
                 gradeRemark: true,
                 policySnapshot: true,
                 gradingSnapshot: true,
+                updatedAt: true,
               },
             }),
       ])
@@ -1063,6 +1064,7 @@ export function createPrismaReportRepository(): ReportRepository {
           gradeRemark: score.gradeRemark,
           policySnapshot: score.policySnapshot,
           gradingSnapshot: score.gradingSnapshot,
+          updatedAt: score.updatedAt,
         })),
         onRoll: enrollments.length,
       }

@@ -91,6 +91,12 @@ describe('ReportService.getClassRankings', () => {
     })
     expect(result.rankingEnabled).toBe(true)
     expect(result.tiePolicy).toBe('COMPETITION')
+    expect(result.rankingStatus).toBe('FINAL')
+    expect(result.comparisonSubjects.map((subject) => subject.name)).toEqual([
+      'Mathematics',
+      'English Language',
+      'Integrated Science',
+    ])
     expect(result.onRoll).toBe(3)
     expect(result.eligibleCount).toBe(3)
     expect(result.rankedCount).toBe(3)
@@ -116,22 +122,26 @@ describe('ReportService.getClassRankings', () => {
     expect(
       result.pupils.map((pupil) => ({
         admissionNumber: pupil.admissionNumber,
+        subjectCount: pupil.subjectCount,
         eligible: pupil.eligible,
         failure: pupil.failure,
       })),
     ).toEqual([
       {
         admissionNumber: 'GVA/2026/001',
+        subjectCount: 3,
         eligible: true,
         failure: null,
       },
       {
         admissionNumber: 'GVA/2026/002',
+        subjectCount: 3,
         eligible: true,
         failure: null,
       },
       {
         admissionNumber: 'GVA/2026/003',
+        subjectCount: 3,
         eligible: true,
         failure: null,
       },
@@ -187,7 +197,7 @@ describe('ReportService.getClassRankings', () => {
     }
   })
 
-  it('lists ineligible pupils without invented position or scores', async () => {
+  it('lists pupils awaiting sufficient scores without invented position or totals', async () => {
     const data = makeReportData()
     data.scores = data.scores.filter(
       (score) =>
@@ -198,6 +208,7 @@ describe('ReportService.getClassRankings', () => {
     const result = await service.getClassRankings(admin, query)
 
     expect(result.rankingEnabled).toBe(true)
+    expect(result.rankingStatus).toBe('FINAL')
     expect(result.onRoll).toBe(3)
     expect(result.eligibleCount).toBe(2)
     expect(result.rankedCount).toBe(2)
@@ -219,10 +230,12 @@ describe('ReportService.getClassRankings', () => {
       '80.00',
       null,
     ])
-    const ineligible = result.pupils[2]!
-    expect(ineligible.eligible).toBe(false)
-    expect(ineligible.failure?.code).toBe('RESULT_MISSING')
-    expect(ineligible.failure?.message).toContain('Esi Owusu')
+    const awaiting = result.pupils[2]!
+    expect(awaiting.eligible).toBe(false)
+    expect(awaiting.subjectCount).toBe(0)
+    expect(awaiting.failure?.code).toBe('AWAITING_SUFFICIENT_SCORES')
+    expect(awaiting.failure?.message).toContain('Awaiting sufficient scores')
+    expect(awaiting.failure?.message).toContain('Integrated Science')
   })
 
   it('calculates rankings without report-card next-term calendar configuration', async () => {
@@ -349,7 +362,7 @@ describe('ReportService.getClassRankings', () => {
     ).toBe(true)
   })
 
-  it('shows no rankings for classes without accepted scores or pupils', async () => {
+  it('shows provisional rankings from submitted but unaccepted scores and waits when no scores exist', async () => {
     const unaccepted = DEFAULT_SUBJECTS.map((subject) => ({
       subjectId: subject.id,
       status: 'SUBMITTED',
@@ -362,18 +375,20 @@ describe('ReportService.getClassRankings', () => {
       admin,
       unacceptedSetup.query,
     )
+    expect(unacceptedResult.rankingStatus).toBe('PROVISIONAL')
     expect(unacceptedResult.onRoll).toBe(3)
-    expect(unacceptedResult.eligibleCount).toBe(0)
-    expect(unacceptedResult.rankedCount).toBe(0)
-    expect(unacceptedResult.ineligibleCount).toBe(3)
-    expect(unacceptedResult.classAverage).toBeNull()
-    for (const pupil of unacceptedResult.pupils) {
-      expect(pupil.eligible).toBe(false)
-      expect(pupil.position).toBeNull()
-      expect(pupil.total).toBeNull()
-      expect(pupil.average).toBeNull()
-      expect(pupil.failure?.code).toBe('RESULT_NOT_ACCEPTED')
-    }
+    expect(unacceptedResult.eligibleCount).toBe(3)
+    expect(unacceptedResult.rankedCount).toBe(3)
+    expect(unacceptedResult.ineligibleCount).toBe(0)
+    expect(unacceptedResult.classAverage).toBe('76.00')
+    expect(unacceptedResult.pupils.map((pupil) => pupil.position)).toEqual([
+      1, 2, 3,
+    ])
+    expect(unacceptedResult.pupils.map((pupil) => pupil.total)).toEqual([
+      '264.00',
+      '240.00',
+      '180.00',
+    ])
 
     const noScores = setup(
       makeReportData({
@@ -388,13 +403,15 @@ describe('ReportService.getClassRankings', () => {
     expect(noScoresResult.eligibleCount).toBe(0)
     expect(noScoresResult.rankedCount).toBe(0)
     expect(noScoresResult.ineligibleCount).toBe(3)
+    expect(noScoresResult.comparisonSubjects).toEqual([])
+    expect(noScoresResult.rankingStatus).toBe('PROVISIONAL')
     expect(noScoresResult.classAverage).toBeNull()
     for (const pupil of noScoresResult.pupils) {
       expect(pupil.position).toBeNull()
       expect(pupil.total).toBeNull()
       expect(pupil.average).toBeNull()
-      expect(pupil.failure?.code).toBe('RESULT_MISSING')
-      expect(pupil.failure?.message).toContain(pupil.fullName.split(' ')[0])
+      expect(pupil.failure?.code).toBe('AWAITING_SUFFICIENT_SCORES')
+      expect(pupil.failure?.message).toContain('Awaiting sufficient scores')
     }
 
     const empty = setup(makeReportData({ pupils: [] }))
@@ -408,6 +425,232 @@ describe('ReportService.getClassRankings', () => {
     expect(emptyResult.rankedCount).toBe(0)
     expect(emptyResult.ineligibleCount).toBe(0)
     expect(emptyResult.classAverage).toBeNull()
+  })
+
+  it('ranks draft and never-submitted saved scores as PROVISIONAL', async () => {
+    const draftSubmissions = DEFAULT_SUBJECTS.map((subject) => ({
+      subjectId: subject.id,
+      status: 'DRAFT',
+      policySnapshot: policySnapshot(),
+      gradingSnapshot: gradingSnapshot(),
+      reviewedAt: null,
+    }))
+
+    for (const submissions of [draftSubmissions, []]) {
+      const { service, query } = setup(makeReportData({ submissions }))
+      const result = await service.getClassRankings(admin, query)
+
+      expect(result.rankingStatus).toBe('PROVISIONAL')
+      expect(result.onRoll).toBe(3)
+      expect(result.eligibleCount).toBe(3)
+      expect(result.rankedCount).toBe(3)
+      expect(result.ineligibleCount).toBe(0)
+      expect(result.pupils.map((pupil) => pupil.position)).toEqual([1, 2, 3])
+      expect(result.pupils.map((pupil) => pupil.total)).toEqual([
+        '264.00',
+        '240.00',
+        '180.00',
+      ])
+      expect(result.pupils.map((pupil) => pupil.average)).toEqual([
+        '88.00',
+        '80.00',
+        '60.00',
+      ])
+      for (const pupil of result.pupils) {
+        expect(pupil.eligible).toBe(true)
+        expect(pupil.failure).toBeNull()
+      }
+    }
+  })
+
+  it('changes the same ranking from PROVISIONAL to FINAL only when every subject is accepted', async () => {
+    const submissions = DEFAULT_SUBJECTS.map((subject, index) => ({
+      subjectId: subject.id,
+      status: index === 2 ? 'SUBMITTED' : 'ACCEPTED',
+      policySnapshot: policySnapshot(),
+      gradingSnapshot: gradingSnapshot(),
+      reviewedAt: index === 2 ? null : new Date('2026-07-01T00:00:00.000Z'),
+    }))
+    const { service, query, data } = setup(makeReportData({ submissions }))
+
+    const provisional = await service.getClassRankings(admin, query)
+    expect(provisional.rankingStatus).toBe('PROVISIONAL')
+    expect(provisional.pupils.map((pupil) => pupil.position)).toEqual([1, 2, 3])
+    expect(provisional.pupils.map((pupil) => pupil.total)).toEqual([
+      '264.00',
+      '240.00',
+      '180.00',
+    ])
+
+    // One accepted subject never marks the ranking final while another is
+    // still awaiting review.
+    expect(
+      data.submissions
+        .filter((submission) => submission.status === 'ACCEPTED')
+        .map((submission) => submission.subjectId),
+    ).toEqual(['sub-math', 'sub-english'])
+    expect(provisional.rankingStatus).toBe('PROVISIONAL')
+
+    // Accepting the remaining subject changes only the status of the same
+    // ranking: same pupils, positions, totals and averages.
+    data.submissions = data.submissions.map((submission) => ({
+      ...submission,
+      status: 'ACCEPTED',
+      reviewedAt: new Date('2026-07-02T00:00:00.000Z'),
+    }))
+    const accepted = await service.getClassRankings(admin, query)
+    expect(accepted.rankingStatus).toBe('FINAL')
+    expect(accepted.pupils.map((pupil) => pupil.pupilId)).toEqual(
+      provisional.pupils.map((pupil) => pupil.pupilId),
+    )
+    expect(accepted.pupils.map((pupil) => pupil.position)).toEqual(
+      provisional.pupils.map((pupil) => pupil.position),
+    )
+    expect(accepted.pupils.map((pupil) => pupil.total)).toEqual(
+      provisional.pupils.map((pupil) => pupil.total),
+    )
+    expect(accepted.pupils.map((pupil) => pupil.average)).toEqual(
+      provisional.pupils.map((pupil) => pupil.average),
+    )
+  })
+
+  it('returns to PROVISIONAL when an accepted result is returned for correction', async () => {
+    const data = makeReportData()
+    data.submissions[1] = {
+      ...data.submissions[1]!,
+      status: 'RETURNED_FOR_CORRECTION',
+      reviewedAt: new Date('2026-07-02T00:00:00.000Z'),
+    }
+    const { service, query } = setup(data)
+
+    const result = await service.getClassRankings(admin, query)
+
+    expect(result.rankingStatus).toBe('PROVISIONAL')
+    expect(result.pupils.map((pupil) => pupil.position)).toEqual([1, 2, 3])
+  })
+
+  it('uses the latest saved scores instead of stale previously accepted values', async () => {
+    const data = makeReportData()
+    // The durable PupilSubjectScore row is the latest saved result; ranking
+    // must read it even when an older accepted submission exists.
+    data.scores = data.scores.map((score) =>
+      score.pupilId === 'pupil-ada' && score.subjectId === 'sub-math'
+        ? { ...score, finalScore: '100.00' }
+        : score,
+    )
+    const { service, query } = setup(data)
+
+    const result = await service.getClassRankings(admin, query)
+
+    expect(result.pupils[0]!.total).toBe('272.00')
+    expect(result.pupils[0]!.average).toBe('90.67')
+    expect(result.pupils[1]!.total).toBe('240.00')
+    expect(result.pupils.map((pupil) => pupil.position)).toEqual([1, 2, 3])
+  })
+
+  it('ranks only pupils who cover the full comparison basis and never treats missing scores as zero', async () => {
+    const pupils: FixturePupil[] = [
+      {
+        ...DEFAULT_PUPILS[0]!,
+        id: 'pupil-full',
+        firstName: 'Full',
+        lastName: 'Coverage',
+        admissionNumber: 'COV/001',
+        scores: { 'sub-math': '90.00', 'sub-english': '80.00', 'sub-science': '70.00' },
+      },
+      {
+        ...DEFAULT_PUPILS[1]!,
+        id: 'pupil-partial',
+        firstName: 'Partial',
+        lastName: 'Coverage',
+        admissionNumber: 'COV/002',
+        scores: { 'sub-math': '95.00' },
+      },
+    ]
+    const { service, query } = setup(makeReportData({ pupils }))
+    const result = await service.getClassRankings(admin, query)
+
+    expect(result.comparisonSubjects.map((subject) => subject.id)).toEqual([
+      'sub-math',
+      'sub-english',
+      'sub-science',
+    ])
+    expect(result.eligibleCount).toBe(1)
+    expect(result.rankedCount).toBe(1)
+    expect(result.ineligibleCount).toBe(1)
+    expect(result.pupils[0]).toMatchObject({
+      pupilId: 'pupil-full',
+      eligible: true,
+      position: 1,
+      total: '240.00',
+      average: '80.00',
+      subjectCount: 3,
+    })
+    expect(result.pupils[1]).toMatchObject({
+      pupilId: 'pupil-partial',
+      eligible: false,
+      position: null,
+      total: null,
+      average: null,
+      subjectCount: 0,
+    })
+    expect(result.pupils[1]!.failure?.code).toBe('AWAITING_SUFFICIENT_SCORES')
+    expect(result.pupils[1]!.failure?.message).toContain('English Language')
+    expect(result.pupils[1]!.failure?.message).toContain('Integrated Science')
+    expect(result.pupils[1]!.failure?.message).not.toContain('Mathematics')
+    // The partial pupil's high Mathematics mark never creates a fabricated
+    // first position over the pupil with complete coverage.
+    expect(result.classAverage).toBe('80.00')
+  })
+
+  it('compares all pupils on the shared basis when only one subject has saved scores', async () => {
+    const pupils = DEFAULT_PUPILS.map((pupil) => ({
+      ...pupil,
+      scores: { 'sub-math': pupil.scores['sub-math']! },
+    }))
+    const { service, query } = setup(makeReportData({ pupils }))
+    const result = await service.getClassRankings(admin, query)
+
+    expect(result.comparisonSubjects.map((subject) => subject.id)).toEqual([
+      'sub-math',
+    ])
+    expect(result.eligibleCount).toBe(3)
+    expect(result.pupils.map((pupil) => pupil.position)).toEqual([1, 2, 3])
+    expect(result.pupils.map((pupil) => pupil.total)).toEqual([
+      '92.00',
+      '80.00',
+      '70.00',
+    ])
+    expect(result.pupils.map((pupil) => pupil.average)).toEqual([
+      '92.00',
+      '80.00',
+      '70.00',
+    ])
+  })
+
+  it('ignores partial score rows whose final score is not yet complete', async () => {
+    const data = makeReportData()
+    data.scores = data.scores.map((score) =>
+      score.subjectId === 'sub-science'
+        ? { ...score, finalScore: null, sbaContribution: null, examContribution: null }
+        : score,
+    )
+    const { service, query } = setup(data)
+    const result = await service.getClassRankings(admin, query)
+
+    expect(result.comparisonSubjects.map((subject) => subject.id)).toEqual([
+      'sub-math',
+      'sub-english',
+    ])
+    expect(result.pupils.map((pupil) => pupil.position)).toEqual([1, 2, 3])
+    expect(result.pupils.map((pupil) => pupil.total)).toEqual([
+      '180.00',
+      '160.00',
+      '130.00',
+    ])
+    // The accepted subject without a complete saved score keeps the ranking
+    // provisional until complete comparable data exists.
+    expect(result.rankingStatus).toBe('PROVISIONAL')
   })
 
   it('handles classes without configured subjects without inventing rankings', async () => {
@@ -430,7 +673,7 @@ describe('ReportService.getClassRankings', () => {
       expect(pupil.position).toBeNull()
       expect(pupil.total).toBeNull()
       expect(pupil.average).toBeNull()
-      expect(pupil.failure?.code).toBe('RESULTS_INCOMPLETE')
+      expect(pupil.failure?.code).toBe('AWAITING_SUFFICIENT_SCORES')
     }
   })
 
@@ -588,6 +831,11 @@ describe('ReportService.getClassRankings', () => {
     for (const input of data.inputs) input.updatedAt = new Date(NaN)
     const unavailable = await service.getClassRankings(admin, query)
     expect(unavailable.lastUpdated).toBeNull()
+
+    const scoreSavedAt = new Date('2026-07-06T08:00:00.000Z')
+    data.scores[0]!.updatedAt = scoreSavedAt
+    const fromScores = await service.getClassRankings(admin, query)
+    expect(fromScores.lastUpdated).toBe('2026-07-06T08:00:00.000Z')
   })
 
   it('enforces records-reader and class-assignment permissions', async () => {
@@ -776,6 +1024,10 @@ describe('class rankings HTTP route', () => {
     const rankings = response.body.data.rankings
     expect(rankings.class.name).toBe('Basic 6')
     expect(rankings.rankingEnabled).toBe(true)
+    expect(rankings.rankingStatus).toBe('FINAL')
+    expect(
+      rankings.comparisonSubjects.map((subject: { name: string }) => subject.name),
+    ).toEqual(['Mathematics', 'English Language', 'Integrated Science'])
     expect(rankings.onRoll).toBe(3)
     expect(rankings.eligibleCount).toBe(3)
     expect(rankings.rankedCount).toBe(3)

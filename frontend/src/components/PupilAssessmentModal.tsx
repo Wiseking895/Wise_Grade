@@ -20,6 +20,7 @@ import type { AcademicYear, PupilDetail } from '../schools/types'
 import { apiErrorMessage } from '../lib/api-error-message'
 import { pupilName } from '../lib/format'
 import { useAutoSave } from '../lib/use-auto-save'
+import { notifyRankingsChanged } from '../rankings/refresh-signal'
 import AutoSaveIndicator from './AutoSaveIndicator'
 import {
   EmptyState,
@@ -287,6 +288,9 @@ export default function PupilAssessmentModal({
       // A subject/term switch while the request was in flight supersedes it:
       // never let a stale response overwrite the currently displayed sheet.
       if (selectionVersionRef.current !== version) return
+
+      // Saved draft marks can change the provisional class ranking immediately.
+      notifyRankingsChanged()
 
       // Keep the refreshed sheet (and its bumped version) for any queued
       // follow-up save, without clobbering a newer local edit.

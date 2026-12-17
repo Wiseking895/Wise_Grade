@@ -57,6 +57,7 @@ import type {
   ScoreEntryView,
 } from '../../assessment/types'
 import { formatDateTime, statusLabel } from '../../lib/format'
+import { notifyRankingsChanged } from '../../rankings/refresh-signal'
 import { useAcademicTerms } from '../../reports/use-academic-terms'
 import { useSchool } from '../../schools/use-school'
 
@@ -457,6 +458,9 @@ export default function ResultReviewPage() {
           ? 'Results accepted. They are now immutable and eligible for the platform to generate report cards.'
           : 'Results returned for correction and unlocked for the teacher.',
       )
+      // Acceptance changes the shared ranking status to FINAL (or a return
+      // changes it back to PROVISIONAL); refresh rankings immediately.
+      notifyRankingsChanged()
       setComment('')
       setConfirmDecision(null)
       await Promise.all([loadDetail(), loadOverview(), loadPreview()])
@@ -496,6 +500,8 @@ export default function ResultReviewPage() {
       }
 
       setSuccess(`Bulk acceptance finished: ${parts.join(' · ')}.`)
+      // Several subjects may have changed status; refresh the shared ranking.
+      notifyRankingsChanged()
       if (result.failures.length > 0) {
         setActionError(
           result.failures

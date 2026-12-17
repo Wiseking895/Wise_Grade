@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { describe, it } from 'node:test'
 import {
+  AWAITING_SUFFICIENT_SCORES_LABEL,
   INSUFFICIENT_ASSESSMENT_LABEL,
   RANKING_DISABLED_LABEL,
   RANKINGS_PAGE_SIZE,
@@ -9,6 +10,8 @@ import {
   paginateRankingPupils,
   phaseLabel,
   positionText,
+  rankingStatusDescription,
+  rankingStatusLabel,
   scoreText,
   tiePolicyText,
 } from '../src/rankings/rankings-logic.ts'
@@ -51,11 +54,18 @@ function rankedPupil(
     position: number,
     total: `${300 - number}.00`,
     average: `${(90 - number / 10).toFixed(2)}`,
+    subjectCount: 3,
     eligible: true,
     failure: null,
     ...overrides,
   }
 }
+
+const DEFAULT_COMPARISON_SUBJECTS = [
+  { id: 'sub-math', name: 'Mathematics' },
+  { id: 'sub-english', name: 'English Language' },
+  { id: 'sub-science', name: 'Integrated Science' },
+]
 
 function makeRankings(
   count: number,
@@ -71,6 +81,8 @@ function makeRankings(
     class: { id: 'class-1', name: 'Basic 6', level: 'Primary 6' },
     rankingEnabled: true,
     tiePolicy: 'COMPETITION',
+    rankingStatus: 'FINAL',
+    comparisonSubjects: DEFAULT_COMPARISON_SUBJECTS,
     onRoll: count,
     eligibleCount: count,
     rankedCount: count,
@@ -637,11 +649,15 @@ describe('Overall Position widget lifecycle and visibility', () => {
     assert.match(provider, /clearInterval\(timer\)/)
     assert.match(provider, /getClassRankings\(/)
     assert.match(provider, /rankingsRequest\.current/)
-    // The provider refreshes on focus/visibility return without a duplicate burst.
+    // The provider refreshes on focus/visibility return and after a score
+    // save/acceptance signal without a duplicate burst.
     assert.match(provider, /window\.addEventListener\('focus', refreshOnReturn\)/)
+    assert.match(provider, /window\.addEventListener\(RANKINGS_REFRESH_EVENT, refreshOnReturn\)/)
     assert.match(provider, /document\.addEventListener\('visibilitychange', refreshOnReturn\)/)
     assert.match(provider, /document\.visibilityState === 'hidden'/)
-    assert.match(provider, /now - lastRefresh < 5_000/)
+    assert.match(provider, /const wait = 5_000 - \(now - lastRefresh\)/)
+    assert.match(provider, /trailingRefresh = setTimeout\(/)
+    assert.match(provider, /if \(trailingRefresh !== null\) clearTimeout\(trailingRefresh\)/)
     // Loaded rankings are keyed so a context switch never renders stale pupils.
     assert.match(provider, /loadedRankings\.key === rankingKey/)
     assert.match(provider, /contextPending/)
@@ -699,6 +715,9 @@ describe('Overall Position widget lifecycle and visibility', () => {
     )
     assert.match(widget, /Next in \{activeFrame\.remainingSeconds\}s/)
     assert.match(widget, /Updates automatically/)
+    assert.match(widget, /rankingStatusLabel/)
+    assert.match(widget, /rankingStatusTone/)
+    assert.match(widget, /rankingStatus \?\? 'PROVISIONAL'/)
     assert.match(widget, /View all rankings/)
     assert.match(widget, /motion-reduce:hidden/)
     assert.match(widget, /motion-reduce:transition-none/)
@@ -801,15 +820,15 @@ describe('Rankings page pure logic', () => {
     )
     assert.equal(
       positionText({ eligible: true, position: null }, true),
-      INSUFFICIENT_ASSESSMENT_LABEL,
+      AWAITING_SUFFICIENT_SCORES_LABEL,
     )
     assert.equal(
       positionText({ eligible: false, position: null }, true),
-      INSUFFICIENT_ASSESSMENT_LABEL,
+      AWAITING_SUFFICIENT_SCORES_LABEL,
     )
     assert.equal(
       positionText({ eligible: false, position: 4 }, true),
-      INSUFFICIENT_ASSESSMENT_LABEL,
+      AWAITING_SUFFICIENT_SCORES_LABEL,
     )
     assert.equal(
       positionText({ eligible: true, position: null }, false),
@@ -817,10 +836,58 @@ describe('Rankings page pure logic', () => {
     )
     assert.equal(
       positionText({ eligible: false, position: null }, false),
-      INSUFFICIENT_ASSESSMENT_LABEL,
+      AWAITING_SUFFICIENT_SCORES_LABEL,
     )
-    assert.equal(INSUFFICIENT_ASSESSMENT_LABEL, 'Insufficient assessment data')
+    assert.equal(AWAITING_SUFFICIENT_SCORES_LABEL, 'Awaiting sufficient scores')
+    assert.equal(
+      INSUFFICIENT_ASSESSMENT_LABEL,
+      AWAITING_SUFFICIENT_SCORES_LABEL,
+    )
     assert.equal(RANKING_DISABLED_LABEL, 'Ranking disabled')
+  })
+
+  it('labels the single ranking as PROVISIONAL or FINAL without starting another ranking', () => {
+    assert.equal(rankingStatusLabel('PROVISIONAL'), 'PROVISIONAL')
+    assert.equal(rankingStatusLabel('FINAL'), 'FINAL')
+    const provisional = rankingStatusDescription('PROVISIONAL', 1)
+    assert.match(provisional, /^Provisional ranking:/)
+    assert.match(provisional, /1 subject with saved scores/)
+    assert.match(provisional, /awaiting completion or acceptance/)
+    const final = rankingStatusDescription('FINAL', 3)
+    assert.match(final, /^Final ranking:/)
+    assert.match(final, /every active subject result has been accepted \(3 subjects with saved scores\)/)
+    assert.match(
+      rankingStatusDescription('PROVISIONAL', 0),
+      /no subjects with saved scores yet/,
+    )
+  })
+
+  it('dispatches one shared refresh signal after score saves, submissions and reviews', async () => {
+    const signal = await source('../src/rankings/refresh-signal.ts')
+    const modal = await source('../src/components/PupilAssessmentModal.tsx')
+    const entry = await source('../src/pages/dashboard/ScoreEntryPage.tsx')
+    const review = await source('../src/pages/dashboard/ResultReviewPage.tsx')
+
+    assert.match(signal, /export const RANKINGS_REFRESH_EVENT = 'gradely:rankings-updated'/)
+    assert.match(signal, /window\.dispatchEvent\(new Event\(RANKINGS_REFRESH_EVENT\)\)/)
+    assert.doesNotMatch(signal, /fetch\(|apiRequest|localStorage|sessionStorage/)
+
+    // Each save/submit/review call is followed by the signal once the request
+    // succeeds; failure paths never dispatch it.
+    const modalSave = modal.indexOf('saveScoreDraft(schoolId, input)')
+    assert.ok(modalSave > 0)
+    assert.ok(
+      modal.indexOf('notifyRankingsChanged()', modalSave) > modalSave,
+    )
+    const submit = entry.indexOf('submitScoreResults(schoolId, input)')
+    assert.ok(submit > 0)
+    assert.ok(entry.indexOf('notifyRankingsChanged()', submit) > submit)
+    const decision = review.indexOf('reviewSubmission(schoolId, submission.id,')
+    assert.ok(decision > 0)
+    assert.ok(review.indexOf('notifyRankingsChanged()', decision) > decision)
+    const bulk = review.indexOf('bulkAcceptComplete(schoolId,')
+    assert.ok(bulk > 0)
+    assert.ok(review.indexOf('notifyRankingsChanged()', bulk) > bulk)
   })
 
   it('renders real scores or explicit unavailable labels, never dashes', () => {
@@ -926,24 +993,39 @@ describe('Rankings page, navigation and permissions wiring', () => {
     assert.match(page, /filterRankingPupils\(ranking\?\.pupils \?\? \[\], query\)/)
     assert.match(page, /paginateRankingPupils\(filteredPupils, page\)/)
     assert.match(page, /positionText\(\s*pupil,\s*ranking\.rankingEnabled,?\s*\)/)
-    assert.match(page, /Official class ranking/)
+    assert.match(page, /Unified class ranking/)
+    assert.match(page, /rankingStatusLabel\(ranking\.rankingStatus\)/)
+    assert.match(
+      page,
+      /rankingStatusDescription\(\s*ranking\.rankingStatus,\s*ranking\.comparisonSubjects\.length,?\s*\)/,
+    )
+    assert.match(page, /ranking\.comparisonSubjects/)
+    assert.match(page, /Pupils are never ranked against different subject coverage/)
     assert.match(page, /Tie policy: \{tiePolicyText\(ranking\.tiePolicy\)\}/)
     assert.match(page, /Pupils on roll/)
     assert.match(page, /Ranked pupils/)
-    assert.match(page, /Insufficient data/)
+    assert.match(page, /Awaiting scores/)
     assert.match(page, /Class average/)
     assert.match(page, /Last updated/)
     assert.match(page, /formatDateTime\(ranking\.lastUpdated\)/)
     assert.match(page, /Ranking is disabled for this school and term/)
+    assert.match(page, /Awaiting sufficient scores\. Positions, totals and averages appear/)
     assert.match(
+      page,
+      /No position, total score or average has\s+been estimated/,
+    )
+    assert.match(page, /awaiting sufficient scores for every subject in the comparison\s+basis/)
+    assert.match(page, /no missing mark is treated as zero/)
+    // The page never claims acceptance is required to see provisional rankings
+    // and never mentions next-term reopening/dates or stale categories.
+    assert.doesNotMatch(page, /Insufficient data/)
+    assert.doesNotMatch(page, /Official class ranking/)
+    assert.doesNotMatch(
       page,
       /Rankings will appear once valid assessment scores are submitted/,
     )
-    assert.match(
-      page,
-      /no\s+position, total score or average has been estimated/,
-    )
-    assert.match(page, /insufficient assessment data for ranking/)
+    assert.doesNotMatch(page, /complete accepted results for every active class subject/)
+    assert.doesNotMatch(page, /insufficient assessment data for ranking/)
     assert.doesNotMatch(page, /Not ranked/)
     assert.doesNotMatch(page, /—/)
     assert.doesNotMatch(page, /attendance/i)
@@ -953,12 +1035,15 @@ describe('Rankings page, navigation and permissions wiring', () => {
     assert.doesNotMatch(page, /\.sort\(/)
     assert.doesNotMatch(page, /rankClassPositions|rankSubjectScores|averageCenti/)
 
-    // Live refresh on score changes: polling, focus/visibility and manual retry.
+    // Live refresh on score changes: polling, focus/visibility, save signal and
+    // manual retry.
     assert.match(page, /WIDGET_POLL_MS/)
     assert.match(page, /setInterval\([\s\S]{0,160}WIDGET_POLL_MS/)
     assert.match(page, /document\.visibilityState === 'hidden'/)
     assert.match(page, /window\.addEventListener\('focus', refreshOnReturn\)/)
+    assert.match(page, /window\.addEventListener\(RANKINGS_REFRESH_EVENT, refreshOnReturn\)/)
     assert.match(page, /document\.addEventListener\('visibilitychange', refreshOnReturn\)/)
+    assert.match(page, /window\.removeEventListener\(RANKINGS_REFRESH_EVENT, refreshOnReturn\)/)
     assert.match(page, /loadAdminRankings\(true\)/)
     assert.match(page, /loadTeacherRankings\(true\)/)
     // Admin rankings are keyed by class/year/term to prevent cross-context flash.
@@ -995,7 +1080,7 @@ describe('Rankings page, navigation and permissions wiring', () => {
     assert.match(page, /Page \{pageInfo\.page\} of \{pageInfo\.totalPages\}/)
 
     // Loading, empty, search-empty and retry states.
-    assert.match(page, /<LoadingPanel label="Loading official class rankings/)
+    assert.match(page, /<LoadingPanel label="Loading class rankings…" \/>/)
     assert.match(page, /<ErrorNotice message=\{error\} onRetry=\{handleRefresh\} \/>/)
     assert.match(page, /No class selected for this term/)
     assert.match(page, /No assigned class yet/)

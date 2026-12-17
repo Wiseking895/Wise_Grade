@@ -63,6 +63,7 @@ import type {
 import { getClassDashboard, listAcademicYears } from '../../schools/api'
 import type { AcademicYear, ClassDashboardClass } from '../../schools/types'
 import { ApiError, type ApiFieldError } from '../../lib/api'
+import { notifyRankingsChanged } from '../../rankings/refresh-signal'
 import { useSchool } from '../../schools/use-school'
 import { useAuth } from '../../auth/use-auth'
 
@@ -507,6 +508,8 @@ export default function ScoreEntryPage() {
       setSuccess(
         `Results submitted for ${response.submission.className} ${response.submission.subjectName}. They are now locked until a school administrator returns them for correction.`,
       )
+      // The saved scores are now submitted; refresh provisional rankings.
+      notifyRankingsChanged()
       // The submitted sheet is locked and immutable; clear the local dirty flag
       // immediately so changing subject does not prompt about "unsaved" edits
       // while the refreshed register is still loading.

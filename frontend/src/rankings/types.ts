@@ -5,16 +5,26 @@ export interface ClassRankingFailure {
   message: string
 }
 
+/**
+ * Review state of the single unified class ranking. PROVISIONAL while any
+ * active subject result is incomplete, draft, submitted or returned; FINAL
+ * once every active subject result has been accepted. Acceptance updates this
+ * status only and never creates a separate ranking.
+ */
+export type RankingStatus = 'PROVISIONAL' | 'FINAL'
+
 export interface ClassRankingPupil {
   pupilId: string
   fullName: string
   admissionNumber: string
   /** Private authenticated photo endpoint; null renders the default avatar. */
   photoUrl: string | null
-  /** Official class position, or null when not ranked. */
+  /** Class position from the unified ranking; null while awaiting scores. */
   position: number | null
   total: string | null
   average: string | null
+  /** Subjects in the comparison basis covered by this pupil. */
+  subjectCount: number
   eligible: boolean
   failure: ClassRankingFailure | null
 }
@@ -26,6 +36,8 @@ export interface ClassRankingsResult {
   class: { id: string; name: string; level: string | null }
   rankingEnabled: boolean
   tiePolicy: ReportTiePolicy
+  rankingStatus: RankingStatus
+  comparisonSubjects: Array<{ id: string; name: string }>
   onRoll: number
   eligibleCount: number
   rankedCount: number

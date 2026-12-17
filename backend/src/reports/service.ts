@@ -37,6 +37,7 @@ import type {
 import {
   buildReportSet,
   type EligibilityFailure,
+  type RankingStatus,
   type ReportSnapshot,
 } from './snapshot.js'
 import { buildZipArchive, safeZipName } from './zip.js'
@@ -103,12 +104,14 @@ export interface ClassRankingPupil {
   admissionNumber: string
   /** Existing authenticated pupil-photo endpoint, or null for a default avatar. */
   photoUrl: string | null
-  /** Official class position from `buildReportSet`; null when not ranked. */
+  /** Class position from the single unified ranking; null while awaiting scores. */
   position: number | null
-  /** Official accepted-result total; null when ineligible. */
+  /** Saved-score total for the comparison basis; null while awaiting scores. */
   total: string | null
-  /** Official accepted-result average; null when ineligible. */
+  /** Saved-score average for the comparison basis; null while awaiting scores. */
   average: string | null
+  /** Number of subjects in the comparison basis covered by this pupil. */
+  subjectCount: number
   eligible: boolean
   failure: EligibilityFailure | null
 }
@@ -120,13 +123,21 @@ export interface ClassRankingsResult {
   class: { id: string; name: string; level: string | null }
   rankingEnabled: boolean
   tiePolicy: ReportTiePolicy
+  /** PROVISIONAL until every active subject result is accepted, then FINAL. */
+  rankingStatus: RankingStatus
+  /**
+   * Subjects every ranked pupil covers. The provisional ranking is calculated
+   * only from these subjects so no two ranked pupils are compared on different
+   * assessment coverage.
+   */
+  comparisonSubjects: Array<{ id: string; name: string }>
   onRoll: number
   eligibleCount: number
   rankedCount: number
   ineligibleCount: number
-  /** Mean of official eligible totals across all accepted subject results. */
+  /** Mean of the ranked pupils' saved-score totals across the comparison basis. */
   classAverage: string | null
-  /** Latest known report-record update for this class and term, if any. */
+  /** Latest saved score, settings, input or review update for this class/term. */
   lastUpdated: string | null
   pupils: ClassRankingPupil[]
 }
@@ -614,16 +625,19 @@ export class ReportService {
   }
 
   /**
-   * Complete official class ranking for one class, academic year and term.
+   * Complete class ranking for one class, academic year and term.
    *
-   * Positions, totals and averages come from the academic ranking entries in
-   * `buildReportSet`; this method only presents them. Ranking eligibility uses
-   * accepted subject results and valid scores only, so report-card calendar,
-   * reopening-date, attendance and print constraints never block rankings.
-   * Ineligible pupils are returned with null position/score values rather than
-   * invented results. Ranking-disabled terms keep the neutral roster order and
-   * no positions. The same records-reader and class-assignment checks as report
-   * eligibility protect this read.
+   * This is the single ranking read used by both the Ranking page and the
+   * floating widget. Positions, totals and averages come from the provisional
+   * ranking entries in `buildReportSet`, which use the latest saved subject
+   * scores whether they are draft, saved-but-unsubmitted, submitted or
+   * accepted. Ranking eligibility never depends on report-card calendar,
+   * reopening-date, attendance or print constraints. Pupils without comparable
+   * data are returned with null position/score values and an explicit
+   * "awaiting sufficient scores" failure rather than invented results. The
+   * same ranking reports PROVISIONAL until every active subject result is
+   * accepted, then FINAL. The same records-reader and class-assignment checks
+   * as report eligibility protect this read.
    */
   async getClassRankings(
     actor: ReportActor,
@@ -669,6 +683,9 @@ export class ReportService {
     considerDate(data.settings?.updatedAt)
     for (const row of data.inputs) considerDate(row.updatedAt)
     for (const row of data.submissions) considerDate(row.reviewedAt)
+    // A draft save updates its PupilSubjectScore rows without touching a
+    // submission review timestamp, so include the saved score time as well.
+    for (const row of data.scores) considerDate(row.updatedAt)
     const latest = timestamps.reduce<Date | null>((newest, value) => {
       if (!newest || value.getTime() > newest.getTime()) return value
       return newest
@@ -695,6 +712,7 @@ export class ReportService {
         position: entry.position,
         total: entry.total,
         average: entry.average,
+        subjectCount: entry.subjectCount,
         eligible: entry.eligible,
         failure: entry.failure,
       }
@@ -715,6 +733,11 @@ export class ReportService {
       },
       rankingEnabled: built.settings.rankingEnabled,
       tiePolicy: built.settings.tiePolicy,
+      rankingStatus: built.rankingStatus,
+      comparisonSubjects: built.comparisonSubjects.map((subject) => ({
+        id: subject.id,
+        name: subject.name,
+      })),
       onRoll: data.onRoll,
       eligibleCount: built.rankingEligibleCount,
       rankedCount: pupils.filter((pupil) => pupil.position !== null).length,

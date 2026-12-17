@@ -261,6 +261,12 @@ export interface ReportScoreRecord {
   gradeRemark: string | null
   policySnapshot: unknown
   gradingSnapshot: unknown
+  /**
+   * Time the latest saved score was persisted. Used only for the ranking
+   * "last updated" timestamp so a draft save is visible before submission.
+   * Optional because historical fixtures and snapshots may omit it.
+   */
+  updatedAt?: Date | null
 }
 
 /**

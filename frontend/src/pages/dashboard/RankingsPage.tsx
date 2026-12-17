@@ -27,11 +27,20 @@ import {
   filterRankingPupils,
   paginateRankingPupils,
   positionText,
+  rankingStatusDescription,
+  rankingStatusLabel,
   scoreText,
   tiePolicyText,
 } from '../../rankings/rankings-logic'
+import { RANKINGS_REFRESH_EVENT } from '../../rankings/refresh-signal'
 import { WIDGET_POLL_MS } from '../../rankings/widget-logic'
-import type { ClassRankingsResult } from '../../rankings/types'
+import type { ClassRankingsResult, RankingStatus } from '../../rankings/types'
+
+function rankingStatusTone(status: RankingStatus): string {
+  return status === 'FINAL'
+    ? 'bg-[#137026]/12 text-[#137026]'
+    : 'bg-amber-100 text-[#7a5400]'
+}
 
 function positionBadgeClass(
   pupil: ClassRankingsResult['pupils'][number],
@@ -203,21 +212,38 @@ export default function RankingsPage() {
       loadAdminRankings(true)
     }, WIDGET_POLL_MS)
     let lastRefresh = 0
+    let trailingRefresh: ReturnType<typeof setTimeout> | null = null
     const refreshOnReturn = () => {
       if (document.visibilityState === 'hidden') return
       const now = Date.now()
-      if (now - lastRefresh < 5_000) return
+      const wait = 5_000 - (now - lastRefresh)
+
+      if (wait > 0) {
+        // Trailing refresh: a save or review decision still updates the page
+        // once the throttle window ends, without a burst of requests.
+        if (trailingRefresh === null) {
+          trailingRefresh = setTimeout(() => {
+            trailingRefresh = null
+            refreshOnReturn()
+          }, wait)
+        }
+        return
+      }
+
       lastRefresh = now
       loadAdminRankings(true)
     }
     window.addEventListener('focus', refreshOnReturn)
+    window.addEventListener(RANKINGS_REFRESH_EVENT, refreshOnReturn)
     document.addEventListener('visibilitychange', refreshOnReturn)
 
     return () => {
       cancelled = true
       clearInterval(timer)
       window.removeEventListener('focus', refreshOnReturn)
+      window.removeEventListener(RANKINGS_REFRESH_EVENT, refreshOnReturn)
       document.removeEventListener('visibilitychange', refreshOnReturn)
+      if (trailingRefresh !== null) clearTimeout(trailingRefresh)
     }
   }, [
     activeTerm,
@@ -304,7 +330,7 @@ export default function RankingsPage() {
     <div className="space-y-6">
       <PageHeader
         title="CLASS RANKINGS"
-        description="Official class positions calculated from accepted assessment results for the active academic year and term. Ties follow the school's configured ranking policy."
+        description="Class positions calculated from the latest saved assessment scores for the active academic year and term, including drafts not yet submitted or accepted. Acceptance changes the status from provisional to final; it never starts a separate ranking. Ties follow the school's configured ranking policy."
         actions={
           <Button
             variant="secondary"
@@ -390,7 +416,7 @@ export default function RankingsPage() {
       ) : null}
 
       {loading && !ranking ? (
-        <LoadingPanel label="Loading official class rankings…" />
+        <LoadingPanel label="Loading class rankings…" />
       ) : null}
 
       {!loading && !error && !termsError && !ranking ? (
@@ -417,7 +443,7 @@ export default function RankingsPage() {
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div className="min-w-0">
                 <p className="text-xs font-bold tracking-wide text-gradely-muted uppercase">
-                  Official class ranking
+                  Unified class ranking
                 </p>
                 <h2 className="mt-1 flex items-center gap-2 text-2xl font-extrabold tracking-tight text-gradely-navy">
                   <Trophy
@@ -436,12 +462,44 @@ export default function RankingsPage() {
                   {ranking.academicTerm.name}
                 </p>
               </div>
-              {ranking.rankingEnabled ? (
-                <p className="rounded-full bg-gradely-blue/10 px-3 py-1 text-xs font-semibold text-gradely-navy">
-                  Tie policy: {tiePolicyText(ranking.tiePolicy)}
-                </p>
-              ) : null}
+              <div className="flex flex-col items-start gap-2 sm:items-end">
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-extrabold tracking-[0.12em] ${rankingStatusTone(
+                    ranking.rankingStatus,
+                  )}`}
+                >
+                  {rankingStatusLabel(ranking.rankingStatus)}
+                </span>
+                {ranking.rankingEnabled ? (
+                  <p className="rounded-full bg-gradely-blue/10 px-3 py-1 text-xs font-semibold text-gradely-navy">
+                    Tie policy: {tiePolicyText(ranking.tiePolicy)}
+                  </p>
+                ) : null}
+              </div>
             </div>
+
+            <p className="mt-3 text-sm text-gradely-muted">
+              {rankingStatusDescription(
+                ranking.rankingStatus,
+                ranking.comparisonSubjects.length,
+              )}
+            </p>
+
+            <p className="mt-2 text-sm text-gradely-muted">
+              {ranking.comparisonSubjects.length > 0 ? (
+                <>
+                  Compared across{' '}
+                  <span className="font-semibold text-gradely-text">
+                    {ranking.comparisonSubjects
+                      .map((subject) => subject.name)
+                      .join(', ')}
+                  </span>
+                  . Pupils are never ranked against different subject coverage.
+                </>
+              ) : (
+                'No subject has a complete saved score yet, so no positions, totals or averages are shown.'
+              )}
+            </p>
 
             <dl className="mt-5 grid grid-cols-2 gap-4 border-t border-slate-200 pt-5 sm:grid-cols-3 lg:grid-cols-6">
               <div>
@@ -462,7 +520,7 @@ export default function RankingsPage() {
               </div>
               <div>
                 <dt className="text-xs font-semibold text-gradely-muted">
-                  Insufficient data
+                  Awaiting scores
                 </dt>
                 <dd className="mt-1 text-lg font-extrabold text-gradely-text">
                   {ranking.ineligibleCount}
@@ -517,9 +575,11 @@ export default function RankingsPage() {
               role="status"
               className="rounded-2xl border border-gradely-blue/25 bg-gradely-blue/5 p-4 text-sm text-gradely-navy"
             >
-              Rankings will appear once valid assessment scores are submitted
-              and accepted for this class and term. No positions, totals or
-              averages have been estimated.
+              Awaiting sufficient scores. Positions, totals and averages appear
+              automatically once complete saved scores cover the same subjects;
+              submission or School Admin acceptance is not required to see
+              provisional rankings. No position, total score or average has
+              been estimated.
             </div>
           ) : null}
 
@@ -531,10 +591,11 @@ export default function RankingsPage() {
               className="rounded-2xl border border-slate-300 bg-white p-4 text-sm text-gradely-muted"
             >
               {ranking.ineligibleCount}{' '}
-              {ranking.ineligibleCount === 1 ? 'pupil does' : 'pupils do'} not
-              yet have complete accepted results for every active class subject.
-              They are listed with insufficient assessment data for ranking; no
-              position, total score or average has been estimated.
+              {ranking.ineligibleCount === 1 ? 'pupil is' : 'pupils are'}{' '}
+              awaiting sufficient scores for every subject in the comparison
+              basis. They are listed without a position, total score or average;
+              no missing mark is treated as zero and no value has been
+              estimated.
             </div>
           ) : null}
 
@@ -608,7 +669,7 @@ export default function RankingsPage() {
                 <div className="hidden overflow-x-auto md:block">
                   <table className="w-full min-w-[720px] text-left text-sm">
                     <caption className="sr-only">
-                      Official class rankings for {ranking.class.name},{' '}
+                      Class rankings for {ranking.class.name},{' '}
                       {ranking.academicYear.name} {ranking.academicTerm.name}
                     </caption>
                     <thead className="bg-gradely-light text-xs tracking-wide text-gradely-muted uppercase">

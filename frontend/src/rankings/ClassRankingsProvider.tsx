@@ -16,6 +16,7 @@ import {
   type ClassRankingsContextValue,
 } from './class-rankings-context'
 import type { ClassRankingsResult } from './types'
+import { RANKINGS_REFRESH_EVENT } from './refresh-signal'
 import { WIDGET_POLL_MS } from './widget-logic'
 
 /**
@@ -267,25 +268,44 @@ export function ClassRankingsProvider({ children }: { children: ReactNode }) {
   }, [loadRankings, rankingKey, rankingQuery])
 
   // Refresh promptly when the user returns to the tab/page after submitting or
-  // accepting scores, without a rapid burst of duplicate requests.
+  // accepting scores, without a rapid burst of duplicate requests. The same
+  // throttled refresh reacts to completed score saves and review decisions
+  // through the in-app signal, so draft saves update rankings automatically.
   useEffect(() => {
     if (!rankingQuery) return
 
     let lastRefresh = 0
+    let trailingRefresh: ReturnType<typeof setTimeout> | null = null
     const refreshOnReturn = () => {
       if (document.visibilityState === 'hidden') return
       const now = Date.now()
-      if (now - lastRefresh < 5_000) return
+      const wait = 5_000 - (now - lastRefresh)
+
+      if (wait > 0) {
+        // Trailing refresh: the latest save still shows once the throttle
+        // window ends, while at most one request runs per five seconds.
+        if (trailingRefresh === null) {
+          trailingRefresh = setTimeout(() => {
+            trailingRefresh = null
+            refreshOnReturn()
+          }, wait)
+        }
+        return
+      }
+
       lastRefresh = now
       void loadRankings(true)
     }
 
     window.addEventListener('focus', refreshOnReturn)
+    window.addEventListener(RANKINGS_REFRESH_EVENT, refreshOnReturn)
     document.addEventListener('visibilitychange', refreshOnReturn)
 
     return () => {
       window.removeEventListener('focus', refreshOnReturn)
+      window.removeEventListener(RANKINGS_REFRESH_EVENT, refreshOnReturn)
       document.removeEventListener('visibilitychange', refreshOnReturn)
+      if (trailingRefresh !== null) clearTimeout(trailingRefresh)
     }
   }, [loadRankings, rankingQuery])
 

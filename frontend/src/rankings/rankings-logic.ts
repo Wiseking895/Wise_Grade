@@ -1,4 +1,4 @@
-import type { ClassRankingPupil } from './types'
+import type { ClassRankingPupil, RankingStatus } from './types'
 
 export const RANKINGS_PAGE_SIZE = 10
 
@@ -52,7 +52,9 @@ export function paginateRankingPupils<T>(
   }
 }
 
-export const INSUFFICIENT_ASSESSMENT_LABEL = 'Insufficient assessment data'
+export const AWAITING_SUFFICIENT_SCORES_LABEL = 'Awaiting sufficient scores'
+/** Backward-compatible alias for the single explicit awaiting-scores label. */
+export const INSUFFICIENT_ASSESSMENT_LABEL = AWAITING_SUFFICIENT_SCORES_LABEL
 export const RANKING_DISABLED_LABEL = 'Ranking disabled'
 
 /** Text position label; colour is never the sole carrier of rank meaning. */
@@ -60,10 +62,34 @@ export function positionText(
   pupil: Pick<ClassRankingPupil, 'eligible' | 'position'>,
   rankingEnabled: boolean,
 ): string {
-  if (!pupil.eligible) return INSUFFICIENT_ASSESSMENT_LABEL
+  if (!pupil.eligible) return AWAITING_SUFFICIENT_SCORES_LABEL
   if (!rankingEnabled) return RANKING_DISABLED_LABEL
-  if (pupil.position === null) return INSUFFICIENT_ASSESSMENT_LABEL
+  if (pupil.position === null) return AWAITING_SUFFICIENT_SCORES_LABEL
   return `#${pupil.position}`
+}
+
+export function rankingStatusLabel(status: RankingStatus): string {
+  return status === 'FINAL' ? 'FINAL' : 'PROVISIONAL'
+}
+
+/**
+ * Explains the status of the same ranking in plain language. It never implies
+ * acceptance is required before a provisional position is shown.
+ */
+export function rankingStatusDescription(
+  status: RankingStatus,
+  comparisonSubjectCount: number,
+): string {
+  const basis =
+    comparisonSubjectCount > 0
+      ? `${comparisonSubjectCount} ${
+          comparisonSubjectCount === 1 ? 'subject' : 'subjects'
+        } with saved scores`
+      : 'no subjects with saved scores yet'
+
+  return status === 'FINAL'
+    ? `Final ranking: every active subject result has been accepted (${basis}).`
+    : `Provisional ranking: calculated from the latest saved scores (${basis}); results are still awaiting completion or acceptance.`
 }
 
 /** Renders a real score value or an explicit unavailable label, never a dash. */
