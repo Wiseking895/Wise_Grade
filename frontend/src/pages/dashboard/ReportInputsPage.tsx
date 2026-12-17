@@ -30,6 +30,7 @@ import {
   upsertReportInput,
 } from '../../reports/api'
 import { DraftNotice } from '../../reports/components'
+import { reportDateOrderError } from '../../reports/report-dates'
 import type {
   ReportClass,
   ReportEligibilityItem,
@@ -231,6 +232,16 @@ export default function ReportInputsPage() {
       return
     }
 
+    const dateError = reportDateOrderError(
+      row.closingDate,
+      row.reopeningDate,
+    )
+
+    if (dateError) {
+      setError(dateError)
+      return
+    }
+
     try {
       patchRow(row.pupilId, { saving: true })
       setError(null)
@@ -368,42 +379,49 @@ export default function ReportInputsPage() {
             </Badge>
           </div>
 
-          {rows.map((row) => (
-            <Panel key={row.pupilId}>
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <h3 className="text-base font-bold text-gradely-text">
-                    {row.pupilName}
-                  </h3>
-                  <div className="mt-1 flex flex-wrap items-center gap-2">
-                    <Badge tone={row.eligible ? 'success' : 'warning'}>
-                      {row.eligible ? 'Eligible' : 'Generation skipped'}
-                    </Badge>
-                    {row.failureMessage ? (
-                      <span className="text-xs text-gradely-muted">
-                        {row.failureMessage}
-                      </span>
-                    ) : null}
-                    {row.savedAt ? (
-                      <span className="inline-flex items-center gap-1 text-xs text-gradely-muted">
-                        <CheckCircle2
-                          aria-hidden="true"
-                          className="size-3.5 text-gradely-green"
-                        />
-                        Saved {new Date(row.savedAt).toLocaleString('en-GB')}
-                      </span>
-                    ) : null}
+          {rows.map((row) => {
+            const dateError = reportDateOrderError(
+              row.closingDate,
+              row.reopeningDate,
+            )
+
+            return (
+              <Panel key={row.pupilId}>
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-base font-bold text-gradely-text">
+                      {row.pupilName}
+                    </h3>
+                    <div className="mt-1 flex flex-wrap items-center gap-2">
+                      <Badge tone={row.eligible ? 'success' : 'warning'}>
+                        {row.eligible ? 'Eligible' : 'Generation skipped'}
+                      </Badge>
+                      {row.failureMessage ? (
+                        <span className="text-xs text-gradely-muted">
+                          {row.failureMessage}
+                        </span>
+                      ) : null}
+                      {row.savedAt ? (
+                        <span className="inline-flex items-center gap-1 text-xs text-gradely-muted">
+                          <CheckCircle2
+                            aria-hidden="true"
+                            className="size-3.5 text-gradely-green"
+                          />
+                          Saved {new Date(row.savedAt).toLocaleString('en-GB')}
+                        </span>
+                      ) : null}
+                    </div>
                   </div>
+                  <Button
+                    size="sm"
+                    loading={row.saving}
+                    disabled={Boolean(dateError)}
+                    onClick={() => void saveRow(row)}
+                  >
+                    <Save aria-hidden="true" className="size-4" />
+                    Save pupil
+                  </Button>
                 </div>
-                <Button
-                  size="sm"
-                  loading={row.saving}
-                  onClick={() => void saveRow(row)}
-                >
-                  <Save aria-hidden="true" className="size-4" />
-                  Save pupil
-                </Button>
-              </div>
 
               <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                 <FormField
@@ -443,6 +461,7 @@ export default function ReportInputsPage() {
                   onChange={(event) =>
                     patchRow(row.pupilId, { reopeningDate: event.target.value })
                   }
+                  error={dateError ?? undefined}
                 />
               </div>
 
@@ -477,8 +496,9 @@ export default function ReportInputsPage() {
                 <CalendarDays aria-hidden="true" className="size-3.5" />
                 Dates and attendance are historical values stored with this term.
               </p>
-            </Panel>
-          ))}
+              </Panel>
+            )
+          })}
         </div>
       )}
     </div>

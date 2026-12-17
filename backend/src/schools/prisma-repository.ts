@@ -2058,10 +2058,10 @@ export function createPrismaSchoolRepository(): SchoolRepository {
         const reopeningDate = parseDate(input.reopeningDate)
         const closingDate = parseDate(input.closingDate)
 
-        if (closingDate <= reopeningDate) {
+        if (closingDate >= reopeningDate) {
           throw new HttpError(
             400,
-            'The closing date must be later than the reopening date',
+            'The school closing date must be earlier than the school reopening date.',
           )
         }
 

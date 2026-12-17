@@ -45,31 +45,114 @@ export interface ScoreInputResult {
   message: string | null
 }
 
-const DECIMAL_PATTERN = /^\d+(?:\.\d{1,2})?$/
+/**
+ * Score entry accepts up to two decimal places while typing. A trailing dot
+ * (`12.`) and a leading dot (`.5`) are intermediate forms that stay valid so
+ * the input never flashes an error mid-decimal; blur/save normalises them.
+ */
+const SCORE_INPUT_PATTERN = /^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/
+const WHOLE_NUMERIC_PATTERN = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))$/
 
-/** Parses a non-negative decimal string into hundredths. */
+function roundedWholeText(value: string): string {
+  const match = WHOLE_NUMERIC_PATTERN.exec(value)
+
+  if (!match) {
+    return value
+  }
+
+  const [
+    ,
+    sign = '',
+    wholePart = '',
+    wholeFraction = '',
+    leadingFraction = '',
+  ] = match
+  const integerPart = wholePart || '0'
+  const fractionPart =
+    wholePart !== '' ? (wholeFraction ?? '') : (leadingFraction ?? '')
+  let rounded = integerPart.replace(/^0+(?=\d)/, '') || '0'
+
+  if ((fractionPart.charAt(0) ?? '') >= '5') {
+    const digits = rounded.split('')
+    let carry = 1
+
+    for (let index = digits.length - 1; index >= 0 && carry === 1; index -= 1) {
+      const digit = Number(digits[index]) + carry
+
+      if (digit >= 10) {
+        digits[index] = '0'
+      } else {
+        digits[index] = String(digit)
+        carry = 0
+      }
+    }
+
+    if (carry === 1) {
+      digits.unshift('1')
+    }
+
+    rounded = digits.join('')
+  }
+
+  const isZero = /^0+$/.test(rounded)
+  return `${sign === '-' && !isZero ? '-' : ''}${rounded}`
+}
+
+function roundedWholeNumber(value: number): string {
+  if (!Number.isFinite(value)) {
+    return '0'
+  }
+
+  const rounded = Math.sign(value) * Math.floor(Math.abs(value) + 0.5)
+  return String(Object.is(rounded, -0) ? 0 : rounded)
+}
+
+/** Parses one entered score (including intermediate decimal forms) into hundredths. */
 function toCenti(value: string): number | null {
   const text = value.trim()
 
-  if (!DECIMAL_PATTERN.test(text)) {
+  if (!SCORE_INPUT_PATTERN.test(text)) {
     return null
   }
 
-  const [wholePart = '0', fractionPart = ''] = text.split('.')
+  const normalized = text.startsWith('.') ? `0${text}` : text
+  const [wholePart = '0', fractionPart = ''] = normalized.split('.')
   const whole = Number(wholePart)
 
-  if (!Number.isSafeInteger(whole)) {
+  if (!Number.isSafeInteger(whole) || whole > Number.MAX_SAFE_INTEGER / 100) {
     return null
   }
 
-  return whole * 100 + Number(fractionPart.padEnd(2, '0') || '0')
+  const centi = whole * 100 + Number(fractionPart.padEnd(2, '0') || '0')
+  return Number.isSafeInteger(centi) ? centi : null
+}
+
+/**
+ * Normalises a valid entered score to its saved whole-number string using
+ * standard half-up rounding (12.5 -> 13, 12.4 -> 12, 15.0 -> 15).
+ * Blanks become null (an omitted score); invalid text is returned trimmed so
+ * the backend can reject it rather than silently changing it.
+ */
+export function normalizeScoreInput(value: string | undefined): string | null {
+  if (value === undefined) {
+    return null
+  }
+
+  const text = value.trim()
+
+  if (text === '') {
+    return null
+  }
+
+  return toCenti(text) === null ? text : roundedWholeText(text)
 }
 
 /**
  * Validates one score cell against the configured maximum.
  *
  * Blank means missing and is never coerced to zero. An explicit "0" is a real
- * score and remains valid.
+ * score and remains valid. Decimals are accepted; the original numeric value
+ * is checked against the maximum before any rounding happens on save.
  */
 export function validateScoreInput(
   raw: string | undefined,
@@ -82,13 +165,15 @@ export function validateScoreInput(
   }
 
   const maximum = toCenti(maximumScore)
-  const value = toCenti(text)
+  const valueCenti = toCenti(text)
 
-  if (value === null) {
+  if (valueCenti === null) {
     return {
       state: 'invalid',
       value: null,
-      message: 'Enter a number with at most two decimal places.',
+      message: /[.,]/.test(text)
+        ? 'Enter a score from 0 upwards with at most two decimal places.'
+        : 'Enter a score from 0 upwards.',
     }
   }
 
@@ -100,15 +185,15 @@ export function validateScoreInput(
     }
   }
 
-  if (value > maximum) {
+  if (valueCenti > maximum) {
     return {
       state: 'invalid',
       value: null,
-      message: `Score cannot exceed the maximum of ${(maximum / 100).toFixed(2)}.`,
+      message: `Score cannot exceed the maximum of ${roundedWholeNumber(maximum / 100)}.`,
     }
   }
 
-  return { state: 'valid', value: value / 100, message: null }
+  return { state: 'valid', value: valueCenti / 100, message: null }
 }
 
 export interface CategoryRawTotal {
@@ -141,7 +226,7 @@ export function categoryRawTotal(
   for (const component of components) {
     const maximum = toCenti(component.maximumScore)
     const weight = toCenti(component.weightPercent)
-    const result = validateScoreInput(values[component.id], component.maximumScore)
+    const raw = values[component.id]?.trim() ?? ''
 
     if (maximum !== null) {
       maximumCenti += maximum
@@ -151,13 +236,21 @@ export function categoryRawTotal(
       weightCenti += weight
     }
 
-    if (result.state === 'missing') {
+    if (raw === '') {
       missingCount += 1
-    } else if (result.state === 'invalid') {
+      continue
+    }
+
+    // Stored marks may contain decimals (legacy or rounded-on-save input).
+    // This read-only preview sums the entered values as-is and rounds only on
+    // display; the backend rounds each valid score half-up when saving.
+    const stored = toCenti(raw)
+
+    if (stored === null || maximum === null || maximum <= 0 || stored > maximum) {
       invalidCount += 1
-    } else if (result.value !== null) {
+    } else {
       entered += 1
-      enteredCenti += Math.round(result.value * 100)
+      enteredCenti += stored
     }
   }
 
@@ -277,7 +370,9 @@ export function scoreNavigationTarget(
   return `score-${targetIndex}-${componentIndex}`
 }
 
-/** Printed values stay literal: a real zero is retained, a blank stays blank. */
+/** Printed values are whole numbers; a real zero stays 0, a blank stays blank. */
 export function printableScore(raw: string | undefined): string {
-  return raw?.trim() ?? ''
+  const text = raw?.trim() ?? ''
+
+  return text === '' ? '' : roundedWholeText(text)
 }

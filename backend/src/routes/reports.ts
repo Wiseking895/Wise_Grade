@@ -30,6 +30,7 @@ import type { ReportPreviewAssetKind } from '../reports/service.js'
 import type { ReportTemplate } from '../reports/pdf.js'
 import type { ReportWorkflowService } from '../reports/workflow-service.js'
 import {
+  classRankingsQuerySchema,
   reportAssetSchema,
   reportClassesQuerySchema,
   reportCollectionQuerySchema,
@@ -450,6 +451,27 @@ export function createReportsRouter(
       next(error)
     }
   })
+
+  // Shared official class rankings read for the dashboard widget and the
+  // Rankings page. Records-reader middleware rejects subject teachers; the
+  // service additionally limits class teachers to their assigned class.
+  router.get(
+    '/:schoolId/reports/class-rankings',
+    recordsReader,
+    async (req, res, next) => {
+      try {
+        const query = parseQuery(classRankingsQuerySchema, req.query)
+        const rankings = await service.getClassRankings(
+          actorFromRequest(req),
+          query,
+        )
+        res.setHeader('Cache-Control', 'private, no-store')
+        res.status(200).json({ data: { rankings } })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
 
   // -----------------------------------------------------------------------
   // School report-generation requests (one term-wide request per term)

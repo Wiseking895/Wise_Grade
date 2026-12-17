@@ -1,4 +1,4 @@
-import {
+﻿import {
   BookOpen,
   CalendarDays,
   ClipboardList,
@@ -28,8 +28,8 @@ import { getAssessmentCompletion } from '../../assessment/api'
 import type { AssessmentCompletionOverview } from '../../assessment/types'
 import { formatDate, statusLabel } from '../../lib/format'
 import { useSchool } from '../../schools/use-school'
+import { useClassRankingsContext } from '../../rankings/class-rankings-context'
 import {
-  getClassDashboard,
   getClassSubjectCounts,
   listAcademicYears,
   listClassSubjectTeacherAssignments,
@@ -42,7 +42,6 @@ import {
 import { useAcademicTerms } from '../../reports/use-academic-terms'
 import type {
   AcademicYear,
-  ClassDashboardClass,
   ClassSubject,
   ClassSubjectCount,
   Pupil,
@@ -1167,69 +1166,53 @@ function GeneralDashboard() {
 function ClassDashboard() {
   const { schoolId, membership, isSubjectSession, subjectSession } = useSchool()
   const { user } = useAuth()
-  const [classes, setClasses] = useState<ClassDashboardClass[]>([])
+  const {
+    teacherClasses: classes,
+    teacherClassesLoading: classesLoading,
+    teacherClassesError: classesError,
+    selectClass,
+    activeClass,
+    reloadTeacherClasses,
+  } = useClassRankingsContext()
   const [years, setYears] = useState<AcademicYear[]>([])
-  const [selectedClassId, setSelectedClassId] = useState('')
   const [selectedSubjectId, setSelectedSubjectId] = useState('')
   const [subjectsOpen, setSubjectsOpen] = useState(false)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  const [yearsLoading, setYearsLoading] = useState(true)
+  const [yearsError, setYearsError] = useState<string | null>(null)
+  const loading = classesLoading || yearsLoading
+  const error = classesError ?? yearsError
 
-  const load = useCallback(async () => {
-    if (!schoolId) return
+  const loadYears = useCallback(async () => {
+    if (!schoolId) {
+      setYearsLoading(false)
+      return
+    }
 
     try {
-      const [dashboardResponse, yearResponse] = await Promise.all([
-        getClassDashboard(schoolId),
-        listAcademicYears(schoolId),
-      ])
-
-      setClasses(dashboardResponse.classes)
-      setYears(yearResponse.academicYears)
-      setSelectedClassId((current) => {
-        if (
-          current &&
-          dashboardResponse.classes.some((item) => item.classId === current)
-        ) {
-          return current
-        }
-
-        return dashboardResponse.classes[0]?.classId ?? ''
-      })
-      setSelectedSubjectId((current) => {
-        const firstClass = dashboardResponse.classes[0]
-
-        if (!firstClass) return ''
-        if (
-          current &&
-          firstClass.subjects.some((item) => item.subjectId === current)
-        ) {
-          return current
-        }
-
-        return firstClass.subjects[0]?.subjectId ?? ''
-      })
-      setError(null)
+      setYearsLoading(true)
+      const response = await listAcademicYears(schoolId)
+      setYears(response.academicYears)
+      setYearsError(null)
     } catch (cause) {
-      setError(
+      setYearsError(
         cause instanceof Error
           ? cause.message
-          : 'Could not load your class dashboard.',
+          : 'Could not load the academic calendar.',
       )
     } finally {
-      setLoading(false)
+      setYearsLoading(false)
     }
   }, [schoolId])
 
+  const load = useCallback(async () => {
+    await Promise.all([reloadTeacherClasses(), loadYears()])
+  }, [loadYears, reloadTeacherClasses])
+
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    void load()
-  }, [load])
+    void loadYears()
+  }, [loadYears])
 
-  const activeClass =
-    classes.find((item) => item.classId === selectedClassId) ??
-    classes[0] ??
-    null
   const subjects = activeClass?.subjects ?? []
   const selectedSubject =
     subjects.find((item) => item.subjectId === selectedSubjectId) ?? null
@@ -1284,8 +1267,6 @@ function ClassDashboard() {
         <ErrorNotice
           message={error}
           onRetry={() => {
-            setLoading(true)
-            setError(null)
             void load()
           }}
         />
@@ -1353,7 +1334,7 @@ function ClassDashboard() {
                   label="Assigned class"
                   value={activeClass.classId}
                   onChange={(event) => {
-                    setSelectedClassId(event.target.value)
+                    selectClass(event.target.value)
                     setSelectedSubjectId('')
                   }}
                 >

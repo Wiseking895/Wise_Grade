@@ -579,4 +579,114 @@ describe('report snapshot generation', () => {
       }),
     ).not.toBeNull()
   })
+
+  it('derives report dates from the academic calendar, not settings', () => {
+    const snapshot = snapshotFor(
+      makeReportData({
+        settings: {
+          closingDate: '2026-01-01',
+          reopeningDate: '2026-12-31',
+        },
+      }),
+    ).snapshot!
+
+    expect(snapshot.document.closingDate).toBe('2026-07-31')
+    expect(snapshot.document.reopeningDate).toBe('2026-09-15')
+  })
+
+  it('blocks generation when the next academic term is not configured', () => {
+    const data = makeReportData({
+      nextTerm: null,
+      pupils: [
+        {
+          ...DEFAULT_PUPILS[0]!,
+          daysOpened: null,
+          daysAttended: null,
+        },
+      ],
+    })
+    const built = buildReportSet(data)
+    const build = built.builds[0]!
+
+    expect(built.eligibleCount).toBe(0)
+    expect(build.eligible).toBe(false)
+    expect(build.snapshot).toBeNull()
+    expect(build.failure?.code).toBe('REPORT_REOPENING_DATE_MISSING')
+    expect(build.failure?.message).toMatch(/School Admin/)
+    expect(build.failure?.message).toMatch(/academic calendar/)
+  })
+
+  it('blocks generation when the closing date is invalid', () => {
+    const data = makeReportData()
+    data.academicTerm.endsOn = '2026-02-30'
+    const built = buildReportSet(data)
+
+    expect(built.eligibleCount).toBe(0)
+    expect(built.builds[0]!.failure?.code).toBe(
+      'REPORT_CLOSING_DATE_INVALID',
+    )
+    expect(built.builds[0]!.failure?.message).toMatch(/School Admin/)
+    expect(built.builds[0]!.failure?.message).toMatch(/academic calendar/)
+  })
+
+  it('blocks generation when the reopening date is invalid or not later than closing', () => {
+    const invalid = makeReportData({
+      nextTerm: {
+        id: 'term-next-1',
+        academicYearId: 'year-2',
+        name: 'Term 1',
+        sequence: 1,
+        startsOn: '2026-02-30',
+        endsOn: '2026-12-18',
+      },
+    })
+    expect(buildReportSet(invalid).builds[0]!.failure?.code).toBe(
+      'REPORT_REOPENING_DATE_INVALID',
+    )
+
+    for (const startsOn of ['2026-07-31', '2026-07-30']) {
+      const reversed = makeReportData({
+        nextTerm: {
+          id: 'term-next-1',
+          academicYearId: 'year-2',
+          name: 'Term 1',
+          sequence: 1,
+          startsOn,
+          endsOn: '2026-12-18',
+        },
+      })
+      const build = buildReportSet(reversed).builds[0]!
+      expect(build.eligible, startsOn).toBe(false)
+      expect(build.failure?.code, startsOn).toBe(
+        'REPORT_REOPENING_DATE_INVALID',
+      )
+      expect(build.failure?.message, startsOn).toMatch(/later than/)
+      expect(build.failure?.message, startsOn).toMatch(/academic calendar/)
+    }
+  })
+
+  it('changes snapshot dates and fingerprint when the calendar changes', () => {
+    const base = snapshotFor(makeReportData()).snapshot!
+    const laterNextTerm = makeReportData({
+      nextTerm: {
+        id: 'term-next-1',
+        academicYearId: 'year-2',
+        name: 'Term 1',
+        sequence: 1,
+        startsOn: '2026-09-16',
+        endsOn: '2026-12-18',
+      },
+    })
+    const changedReopening = snapshotFor(laterNextTerm).snapshot!
+
+    expect(changedReopening.document.reopeningDate).toBe('2026-09-16')
+    expect(changedReopening.fingerprint).not.toBe(base.fingerprint)
+
+    const laterClosing = makeReportData()
+    laterClosing.academicTerm.endsOn = '2026-08-01'
+    const changedClosing = snapshotFor(laterClosing).snapshot!
+
+    expect(changedClosing.document.closingDate).toBe('2026-08-01')
+    expect(changedClosing.fingerprint).not.toBe(base.fingerprint)
+  })
 })

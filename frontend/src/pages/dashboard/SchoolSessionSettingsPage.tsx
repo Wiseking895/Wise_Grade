@@ -87,8 +87,10 @@ export default function SchoolSessionSettingsPage() {
       return
     }
 
-    if (form.closingDate <= form.reopeningDate) {
-      setFormError('The closing date must be later than the reopening date.')
+    if (form.closingDate >= form.reopeningDate) {
+      setFormError(
+        'The school closing date must be earlier than the school reopening date.',
+      )
       return
     }
 
@@ -205,7 +207,7 @@ export default function SchoolSessionSettingsPage() {
       <Modal
         open={editOpen}
         title={settings?.closingDate ? 'Update session dates' : 'Set session dates'}
-        description="The reopening date must be earlier than the closing date. These dates govern subject-teacher access-code expiry."
+        description="The school closing date must be earlier than the reopening date. These dates govern subject-teacher access-code expiry."
         onClose={() => {
           if (!saving) setEditOpen(false)
         }}
@@ -233,7 +235,7 @@ export default function SchoolSessionSettingsPage() {
             value={form.closingDate}
             onChange={(event) => update('closingDate', event.target.value)}
             required
-            hint="Access codes expire at the end of this date in the school's timezone."
+            hint="Subject-teacher access codes expire at the end of this date in the school's timezone."
           />
 
           <div className="flex flex-wrap justify-end gap-2 border-t border-slate-200 pt-4">

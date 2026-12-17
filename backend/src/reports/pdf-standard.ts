@@ -10,6 +10,7 @@ import {
 } from './layout.js'
 import type { ReportSnapshot, SnapshotSubjectRow } from './snapshot.js'
 import {
+  drawCenteredText,
   ReportLayoutOverflowError,
   setFitWidthOpenAction,
   type ReportPdfAssets,
@@ -26,6 +27,7 @@ import {
   safeText,
   schoolAddress,
   schoolContact,
+  summaryValues,
 } from './display.js'
 
 const PAGE = A4_PORTRAIT
@@ -1386,12 +1388,7 @@ function drawSummary(
   const y = startY
   const height = style.summaryHeight
   const width = CONTENT_WIDTH / 4
-  const values = [
-    snapshot.academic.aggregate.display,
-    display(snapshot.academic.average),
-    snapshot.attendance.display,
-    display(snapshot.academic.total),
-  ]
+  const values = summaryValues(snapshot)
 
   doc.save()
   doc.strokeColor(COLORS.border).lineWidth(0.8)
@@ -1417,16 +1414,14 @@ function drawSummary(
         height: 9,
         ellipsis: true,
       })
-    doc
-      .font(state.fontBold)
-      .fontSize(11.5)
-      .fillColor(COLORS.ink)
-      .text(values[index] ?? 'N/A', x + 3, y + 14, {
-        width: width - 6,
-        align: 'center',
-        height: height - 16,
-        ellipsis: true,
-      })
+    drawCenteredText(
+      doc,
+      state.fontBold,
+      11.5,
+      values[index] ?? 'N/A',
+      { x: x + 3, y: y + 14, width: width - 6, height: height - 16 },
+      COLORS.ink,
+    )
   })
 
   return y + height + style.sectionGap

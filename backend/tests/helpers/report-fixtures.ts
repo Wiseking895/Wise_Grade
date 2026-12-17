@@ -6,6 +6,7 @@ import type {
   ReportSettingsRecord,
   ReportSubjectRecord,
   ReportSubmissionRecord,
+  ReportTermRecord,
 } from '../../src/reports/repository.js'
 
 export const GRADING_BANDS = [
@@ -146,6 +147,7 @@ export interface ReportFixtureOptions {
   classLevel?: string
   academicYearName?: string
   academicTermName?: string
+  nextTerm?: ReportTermRecord | null
   submissions?: ReportSubmissionRecord[]
 }
 
@@ -289,6 +291,17 @@ export function makeReportData(
       startsOn: '2026-04-20',
       endsOn: '2026-07-31',
     },
+    nextTerm:
+      options.nextTerm === undefined
+        ? {
+            id: 'term-next-1',
+            academicYearId: 'year-2',
+            name: 'Term 1',
+            sequence: 1,
+            startsOn: '2026-09-15',
+            endsOn: '2026-12-18',
+          }
+        : options.nextTerm,
     class: {
       id: 'class-1',
       name: options.className ?? 'Basic 6',

@@ -4,6 +4,7 @@ import { describe, it } from 'node:test'
 import {
   categoryRawTotal,
   isSubmissionLocked,
+  normalizeScoreInput,
   printableScore,
   registerReadiness,
   scoreNavigationTarget,
@@ -12,6 +13,8 @@ import {
   type RegisterComponentLike,
 } from '../src/assessment/register.ts'
 import {
+  formatPercent,
+  formatScore,
   formatOrdinal,
   positionDisplay,
   previewPupilResult,
@@ -134,22 +137,97 @@ describe('score cell validation', () => {
     assert.equal(zero.value, 0)
   })
 
-  it('accepts scores up to the configured maximum', () => {
+  it('accepts whole-number and decimal scores up to the configured maximum', () => {
     const exact = validateScoreInput('15', '15.00')
     assert.equal(exact.state, 'valid')
     assert.equal(exact.value, 15)
 
-    const decimals = validateScoreInput('14.75', '15.00')
-    assert.equal(decimals.state, 'valid')
-    assert.equal(decimals.value, 14.75)
+    const decimal = validateScoreInput('14.5', '15.00')
+    assert.equal(decimal.state, 'valid')
+    assert.equal(decimal.value, 14.5)
+
+    const exactDecimal = validateScoreInput('15.00', '15.00')
+    assert.equal(exactDecimal.state, 'valid')
+    assert.equal(exactDecimal.value, 15)
   })
 
-  it('rejects negative, above-maximum and malformed values', () => {
-    assert.equal(validateScoreInput('-1', '15.00').state, 'invalid')
-    assert.equal(validateScoreInput('15.01', '15.00').state, 'invalid')
-    assert.equal(validateScoreInput('12.345', '15.00').state, 'invalid')
-    assert.equal(validateScoreInput('ten', '15.00').state, 'invalid')
-    assert.equal(validateScoreInput('1e2', '15.00').state, 'invalid')
+  it('accepts intermediate decimal typing forms without an error', () => {
+    for (const [raw, value] of [
+      ['14.75', 14.75],
+      ['14.0', 14],
+      ['.5', 0.5],
+      ['14.', 14],
+      [' 12.5 ', 12.5],
+    ] as const) {
+      const result = validateScoreInput(raw, '15.00')
+      assert.equal(result.state, 'valid', raw)
+      assert.equal(result.value, value, raw)
+      assert.equal(result.message, null, raw)
+    }
+  })
+
+  it('rejects a decimal above the maximum before any rounding', () => {
+    const over = validateScoreInput('15.4', '15.00')
+    assert.equal(over.state, 'invalid')
+    assert.equal(over.value, null)
+    assert.equal(over.message, 'Score cannot exceed the maximum of 15.')
+
+    const justOver = validateScoreInput('15.01', '15.00')
+    assert.equal(justOver.state, 'invalid')
+    assert.equal(justOver.message, 'Score cannot exceed the maximum of 15.')
+  })
+
+  it('rejects negative, over-precise and non-numeric values', () => {
+    for (const raw of ['-1', '12.345', 'ten', '1e2', 'NaN', 'Infinity']) {
+      const result = validateScoreInput(raw, '15.00')
+      assert.equal(result.state, 'invalid', raw)
+      assert.equal(result.value, null, raw)
+    }
+
+    assert.equal(
+      validateScoreInput('12.345', '15.00').message,
+      'Enter a score from 0 upwards with at most two decimal places.',
+    )
+  })
+})
+
+describe('score input normalisation', () => {
+  it('rounds valid decimal scores half-up to the nearest whole number', () => {
+    for (const [raw, expected] of [
+      ['12.1', '12'],
+      ['12.2', '12'],
+      ['12.4', '12'],
+      ['12.49', '12'],
+      ['12.5', '13'],
+      ['12.6', '13'],
+      ['12.8', '13'],
+      ['12.9', '13'],
+      ['12.99', '13'],
+      ['10.3', '10'],
+      ['10.5', '11'],
+      ['10.7', '11'],
+      ['15', '15'],
+      ['15.0', '15'],
+      ['0', '0'],
+      ['0.5', '1'],
+      [' 12.5 ', '13'],
+    ] as const) {
+      assert.equal(normalizeScoreInput(raw), expected, raw)
+    }
+  })
+
+  it('normalises intermediate decimal forms on blur or save', () => {
+    assert.equal(normalizeScoreInput('12.'), '12')
+    assert.equal(normalizeScoreInput('.5'), '1')
+  })
+
+  it('maps blanks to null and leaves invalid text unchanged', () => {
+    assert.equal(normalizeScoreInput(undefined), null)
+    assert.equal(normalizeScoreInput(''), null)
+    assert.equal(normalizeScoreInput('   '), null)
+    assert.equal(normalizeScoreInput('ten'), 'ten')
+    assert.equal(normalizeScoreInput('-1'), '-1')
+    assert.equal(normalizeScoreInput('12.345'), '12.345')
   })
 })
 
@@ -181,6 +259,35 @@ describe('raw category totals', () => {
     assert.equal(total.enteredTotal, 42)
     assert.equal(total.complete, true)
     assert.equal(total.missingCount, 0)
+  })
+
+  it('keeps legacy stored decimal marks calculable and formats totals whole', () => {
+    const groups = splitComponents(REFERENCE_COMPONENTS)
+    const total = categoryRawTotal(groups.sba, {
+      'individual-test': '12.75',
+      'group-work': '14',
+      'class-test': '13.5',
+      project: '15',
+    })
+
+    assert.equal(total.enteredTotal, 55.25)
+    assert.equal(formatScore(total.enteredTotal), '55')
+    assert.equal(total.invalidCount, 0)
+  })
+})
+
+describe('whole-number score presentation', () => {
+  it('rounds displayed scores and percentages half-up only at the display boundary', () => {
+    assert.equal(formatScore(79.86), '80')
+    assert.equal(formatScore(79.49), '79')
+    assert.equal(formatScore(79.5), '80')
+    assert.equal(formatScore(718.7), '719')
+    assert.equal(formatScore(718.49), '718')
+    assert.equal(formatScore(718.5), '719')
+    assert.equal(formatScore(null), '--')
+    // Weight and grading labels keep their decimal precision.
+    assert.equal(formatPercent('60.00'), '60.00%')
+    assert.equal(formatPercent('40.00'), '40.00%')
   })
 })
 
@@ -309,12 +416,14 @@ describe('keyboard navigation and print values', () => {
     assert.equal(scoreNavigationTarget('a', 0, 0, 5), null)
   })
 
-  it('prints a real zero literally and keeps missing cells blank', () => {
+  it('prints whole numbers and keeps missing cells blank', () => {
     assert.equal(printableScore(undefined), '')
     assert.equal(printableScore('  '), '')
     assert.equal(printableScore('0'), '0')
-    assert.equal(printableScore('0.00'), '0.00')
-    assert.equal(printableScore(' 14.5 '), '14.5')
+    assert.equal(printableScore('0.00'), '0')
+    assert.equal(printableScore(' 14.5 '), '15')
+    assert.equal(printableScore('14.49'), '14')
+    assert.equal(printableScore('N/A'), 'N/A')
   })
 })
 

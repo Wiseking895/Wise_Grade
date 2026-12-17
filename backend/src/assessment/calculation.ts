@@ -113,6 +113,43 @@ export function centiToNumber(centi: number): number {
   return centi / 100
 }
 
+/**
+ * Validates an entered score against its component maximum before rounding,
+ * then rounds it half-up to the nearest whole mark for persistence.
+ *
+ * Decimals are accepted with at most two decimal places. The original value is
+ * checked against the maximum so e.g. 15.4 out of 15 is rejected rather than
+ * rounded down to 15. Half-up means a fractional part of .50 or more rounds
+ * away from zero (12.5 -> 13, 12.49 -> 12).
+ */
+export function normalizeScoreForSaving(
+  score: string,
+  maximumScore: string,
+):
+  | { ok: true; score: string }
+  | { ok: false; reason: 'invalid' | 'maximum' } {
+  const originalCenti = decimalToCenti(score)
+
+  if (originalCenti === null || originalCenti < 0) {
+    return { ok: false, reason: 'invalid' }
+  }
+
+  const maximumCenti = decimalToCenti(maximumScore)
+
+  if (
+    maximumCenti !== null &&
+    maximumCenti > 0 &&
+    originalCenti > maximumCenti
+  ) {
+    return { ok: false, reason: 'maximum' }
+  }
+
+  return {
+    ok: true,
+    score: String(Math.floor((originalCenti + 50) / 100)),
+  }
+}
+
 /** Formats hundredths as a fixed two-decimal string. */
 export function centiToDecimalString(centi: number): string {
   return (centi / 100).toFixed(2)

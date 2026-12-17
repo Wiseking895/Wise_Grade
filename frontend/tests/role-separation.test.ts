@@ -167,6 +167,9 @@ describe('school role separation', () => {
     const overview = await source(
       '../src/pages/dashboard/DashboardOverviewPage.tsx',
     )
+    const rankingsProvider = await source(
+      '../src/rankings/ClassRankingsProvider.tsx',
+    )
     const scores = await source('../src/pages/dashboard/ScoreEntryPage.tsx')
     const pupils = await source('../src/pages/dashboard/PupilsPage.tsx')
     const schoolsRoute = await source('../../backend/src/routes/schools.ts')
@@ -177,7 +180,9 @@ describe('school role separation', () => {
     // The dashboard label is Class Dashboard and the class/pupil roll come from
     // one authoritative backend response, never a hardcoded class name.
     assert.match(overview, /title="Class Dashboard"/)
-    assert.match(overview, /getClassDashboard/)
+    assert.match(rankingsProvider, /getClassDashboard\(schoolId\)/)
+    assert.match(rankingsProvider, /role === 'CLASS_TEACHER' \|\| isSubjectSession/)
+    assert.match(overview, /useClassRankingsContext\(\)/)
     assert.match(overview, /pupilsOnRoll/)
     assert.match(overview, /Responsible Class Teacher/)
     // A class selector is only offered for genuinely multiple assignments.

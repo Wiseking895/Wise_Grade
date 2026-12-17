@@ -36,6 +36,7 @@ import {
   AGGREGATE_POLICY_LABELS,
   TIE_POLICY_LABELS,
 } from '../../reports/labels'
+import { reportDateOrderError } from '../../reports/report-dates'
 import type {
   ReportAsset,
   ReportAssetKind,
@@ -184,13 +185,27 @@ export default function ReportSettingsPage() {
     }
   }, [form, selected])
 
+  const dateError = reportDateOrderError(
+    form.closingDate,
+    form.reopeningDate,
+  )
+
   const autoSave = useAutoSave<ReportSettingsInput | null>({
     value: settingsInput,
     enabled:
       Boolean(schoolId && selected && isAdmin) && !loading && !termsLoading,
-    canSave: settingsInput !== null,
+    canSave: settingsInput !== null && dateError === null,
     save: async (input) => {
       if (!schoolId || !input) return
+
+      const inputDateError = reportDateOrderError(
+        input.closingDate,
+        input.reopeningDate,
+      )
+
+      if (inputDateError) {
+        throw new Error(inputDateError)
+      }
 
       const response = await updateReportSettings(schoolId, input)
       setSettings(response.settings)
@@ -501,6 +516,7 @@ export default function ReportSettingsPage() {
                     patchForm({ reopeningDate: event.target.value })
                   }
                   onBlur={() => void autoSave.flush()}
+                  error={dateError ?? undefined}
                 />
               </div>
 

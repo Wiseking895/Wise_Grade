@@ -12,6 +12,7 @@ import {
   templateQueryValue,
 } from '../src/reports/preview-logic.ts'
 import { CHRISTMAS_FIGURE_KEYS } from '../src/reports/preview-types.ts'
+import { placeSummaryText } from '../src/reports/summary-metrics.ts'
 
 describe('report preview template selection', () => {
   it('lets the deployment default omit the template query', () => {
@@ -71,6 +72,55 @@ describe('report preview API paths', () => {
     assert.ok(CHRISTMAS_FIGURE_KEYS.includes('santaHat'))
     assert.ok(CHRISTMAS_FIGURE_KEYS.includes('bells'))
     assert.ok(CHRISTMAS_FIGURE_KEYS.includes('giftsRight'))
+  })
+})
+
+describe('summary value ink centring', () => {
+  it('places asymmetric glyph ink at the centre of the value body', () => {
+    const metrics = {
+      actualBoundingBoxLeft: -1,
+      actualBoundingBoxRight: 13,
+      actualBoundingBoxAscent: 9,
+      actualBoundingBoxDescent: 1,
+      fontBoundingBoxAscent: 12,
+      fontBoundingBoxDescent: 3,
+    }
+    const placement = placeSummaryText({
+      boxWidth: 100,
+      boxHeight: 40,
+      fontSizePx: 16,
+      lineHeightPx: 18,
+      metrics,
+    })
+
+    const inkLeft = placement.left - metrics.actualBoundingBoxLeft
+    const inkRight = placement.left + metrics.actualBoundingBoxRight
+    assert.equal((inkLeft + inkRight) / 2, 50)
+
+    const baselineFromTop =
+      (18 - (metrics.fontBoundingBoxAscent + metrics.fontBoundingBoxDescent)) /
+        2 +
+      metrics.fontBoundingBoxAscent
+    const baselineY = placement.top + baselineFromTop
+    const inkTop = baselineY - metrics.actualBoundingBoxAscent
+    const inkBottom = baselineY + metrics.actualBoundingBoxDescent
+    assert.equal((inkTop + inkBottom) / 2, 20)
+  })
+
+  it('keeps the preview summary body non-flex and font-metric positioned', () => {
+    const css = readFileSync(
+      new URL('../src/reports/report-preview.css', import.meta.url),
+      'utf8',
+    )
+    const body = css.match(/\.rc-summary-value\s*{([^}]*)}/)
+    const text = css.match(/\.rc-summary-value-text\s*{([^}]*)}/)
+
+    assert.ok(body, 'expected a summary value body rule')
+    assert.match(body[1], /position:\s*relative/)
+    assert.doesNotMatch(body[1], /align-items:\s*center/)
+    assert.ok(text, 'expected a summary value text rule')
+    assert.match(text[1], /position:\s*absolute/)
+    assert.match(text[1], /white-space:\s*nowrap/)
   })
 })
 

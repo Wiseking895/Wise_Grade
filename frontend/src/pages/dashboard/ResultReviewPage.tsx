@@ -43,6 +43,7 @@ import {
   pupilName,
   submissionTone,
 } from '../../assessment/helpers'
+import { printableScore } from '../../assessment/register'
 import type {
   AssessmentCompletionOverview,
   BulkAcceptPreview,
@@ -1487,7 +1488,7 @@ function IndividualReview({
                         >
                           <span className="block">{component.name}</span>
                           <span className="block font-normal normal-case text-[0.65rem]">
-                            max {component.maximumScore}
+                            max {printableScore(component.maximumScore)}
                           </span>
                         </th>
                       ))}
@@ -1527,7 +1528,7 @@ function IndividualReview({
                             key={component.id}
                             className="px-2 py-2 text-center tabular-nums"
                           >
-                            {pupil.scores[component.id] ?? '—'}
+                            {printableScore(pupil.scores[component.id]) || '—'}
                           </td>
                         ))}
                         <td className="px-3 py-2 text-right tabular-nums">

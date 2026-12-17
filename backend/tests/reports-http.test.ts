@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import { createApp } from '../src/app.js'
 import { SESSION_COOKIE_NAME } from '../src/lib/cookies.js'
 import { ReportService } from '../src/reports/service.js'
+import { REPORT_DATE_ORDER_MESSAGE } from '../src/reports/report-dates.js'
 import type { ReportGenerationData } from '../src/reports/repository.js'
 import { MemoryStorageAdapter } from '../src/storage/storage.js'
 import {
@@ -776,5 +777,112 @@ describe('report HTTP routes', () => {
       })
 
     expect(response.status).toBe(403)
+  })
+
+  it('rejects report settings where reopening is not later than closing', async () => {
+    for (const [closingDate, reopeningDate] of [
+      ['2026-09-15', '2026-09-15'],
+      ['2026-09-16', '2026-09-15'],
+    ]) {
+      const rejected = await adminAgent
+        .put(`/api/schools/${schoolA}/reports/settings`)
+        .set('Origin', TEST_ORIGIN)
+        .send({
+          academicYearId: ids.yearId,
+          academicTermId: ids.termId,
+          closingDate,
+          reopeningDate,
+        })
+
+      expect(rejected.status, `${closingDate}/${reopeningDate}`).toBe(400)
+      expect(rejected.body.error.message).toBe(REPORT_DATE_ORDER_MESSAGE)
+    }
+
+    const saved = await adminAgent
+      .put(`/api/schools/${schoolA}/reports/settings`)
+      .set('Origin', TEST_ORIGIN)
+      .send({
+        academicYearId: ids.yearId,
+        academicTermId: ids.termId,
+        closingDate: '2026-07-31',
+        reopeningDate: '2026-09-15',
+      })
+    expect(saved.status).toBe(200)
+
+    const partial = await adminAgent
+      .put(`/api/schools/${schoolA}/reports/settings`)
+      .set('Origin', TEST_ORIGIN)
+      .send({
+        academicYearId: ids.yearId,
+        academicTermId: ids.termId,
+        reopeningDate: '2026-07-31',
+      })
+    expect(partial.status).toBe(400)
+    expect(partial.body.error.message).toBe(REPORT_DATE_ORDER_MESSAGE)
+
+    const fetched = await adminAgent.get(
+      `/api/schools/${schoolA}/reports/settings?academicTermId=${ids.termId}`,
+    )
+    expect(fetched.status).toBe(200)
+    expect(fetched.body.data.settings).toMatchObject({
+      closingDate: '2026-07-31',
+      reopeningDate: '2026-09-15',
+    })
+  })
+
+  it('rejects report inputs where reopening is not later than closing', async () => {
+    const teacher = await issueTeacher('CLASS_TEACHER')
+    reports.classTeacherAssignments.add(
+      `${schoolA}:${teacher.membershipId}:${ids.classId}`,
+    )
+    const base = {
+      academicYearId: ids.yearId,
+      academicTermId: ids.termId,
+      classId: ids.classId,
+      pupilId: ids.pupilIds['pupil-ada'],
+    }
+
+    const rejected = await request(app)
+      .put(`/api/schools/${schoolA}/reports/inputs`)
+      .set('Origin', TEST_ORIGIN)
+      .set('Cookie', `${SESSION_COOKIE_NAME}=${teacher.token}`)
+      .send({
+        ...base,
+        closingDate: '2026-09-15',
+        reopeningDate: '2026-09-15',
+      })
+    expect(rejected.status).toBe(400)
+    expect(rejected.body.error.message).toBe(REPORT_DATE_ORDER_MESSAGE)
+
+    const saved = await request(app)
+      .put(`/api/schools/${schoolA}/reports/inputs`)
+      .set('Origin', TEST_ORIGIN)
+      .set('Cookie', `${SESSION_COOKIE_NAME}=${teacher.token}`)
+      .send({
+        ...base,
+        closingDate: '2026-07-31',
+        reopeningDate: '2026-09-15',
+      })
+    expect(saved.status).toBe(200)
+
+    const partial = await request(app)
+      .put(`/api/schools/${schoolA}/reports/inputs`)
+      .set('Origin', TEST_ORIGIN)
+      .set('Cookie', `${SESSION_COOKIE_NAME}=${teacher.token}`)
+      .send({ ...base, closingDate: '2026-09-16' })
+    expect(partial.status).toBe(400)
+    expect(partial.body.error.message).toBe(REPORT_DATE_ORDER_MESSAGE)
+
+    const listed = await request(app)
+      .get(
+        `/api/schools/${schoolA}/reports/inputs?academicTermId=${ids.termId}&classId=${ids.classId}`,
+      )
+      .set('Cookie', `${SESSION_COOKIE_NAME}=${teacher.token}`)
+    expect(listed.status).toBe(200)
+    expect(listed.body.data.inputs).toHaveLength(1)
+    expect(listed.body.data.inputs[0]).toMatchObject({
+      closingDate: '2026-07-31',
+      reopeningDate: '2026-09-15',
+    })
   })
 })

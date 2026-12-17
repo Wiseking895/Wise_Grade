@@ -27,6 +27,7 @@ import {
 } from '../../components/ui'
 import PupilPhotoField from '../../components/PupilPhotoField'
 import PupilAssessmentModal from '../../components/PupilAssessmentModal'
+import { formatScore } from '../../assessment/helpers'
 import { formatDate, pupilName } from '../../lib/format'
 import type { PreparedPupilPhoto } from '../../lib/images'
 import {
@@ -939,7 +940,7 @@ function PerformancePanel({
                           className="font-semibold text-gradely-navy underline decoration-gradely-blue/30 underline-offset-2 hover:text-gradely-blue"
                           title="View term scores"
                         >
-                          {cell.average.toFixed(1)} — {cell.termCount}{' '}
+                          {formatScore(cell.average)} — {cell.termCount}{' '}
                           {cell.termCount === 1 ? 'term' : 'terms'}
                         </button>
                       ) : (
@@ -973,14 +974,14 @@ function PerformancePanel({
               <div key={term.academicTermId}>
                 <dt className="text-xs text-gradely-muted">{term.termName}</dt>
                 <dd className="font-medium text-gradely-text">
-                  {term.score === null ? '—' : term.score.toFixed(1)}
+                  {term.score === null ? '—' : formatScore(term.score)}
                 </dd>
               </div>
             ))}
             <div>
               <dt className="text-xs text-gradely-muted">Three-term average</dt>
               <dd className="font-bold text-gradely-navy">
-                {detail.average === null ? '—' : detail.average.toFixed(1)} —{' '}
+                {detail.average === null ? '—' : formatScore(detail.average)} —{' '}
                 {detail.termCount}{' '}
                 {detail.termCount === 1 ? 'term' : 'terms'}
               </dd>

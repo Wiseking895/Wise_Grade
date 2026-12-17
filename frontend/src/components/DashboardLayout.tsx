@@ -14,6 +14,7 @@ import {
   MessageSquareText,
   School,
   Table2,
+  Trophy,
   UserRound,
   Users,
   Wallet,
@@ -28,6 +29,8 @@ import LocationIndicator from './LocationIndicator'
 import { apiAssetUrl } from '../lib/api'
 import { schoolLogoSrc } from '../schools/logo'
 import { useSchool } from '../schools/use-school'
+import { ClassRankingsProvider } from '../rankings/ClassRankingsProvider'
+import OverallPositionWidget from '../rankings/OverallPositionWidget'
 
 interface NavItem {
   to: string
@@ -60,12 +63,19 @@ const ALL_SCHOOL_ROLES: SchoolRole[] = [
  * read-only class/subject/pupil visibility, teacher registration and
  * administrative information.
  */
-const NAV_ITEMS: NavItem[] = [  {
+const NAV_ITEMS: NavItem[] = [
+  {
     to: '/dashboard',
     label: 'Overview',
     icon: LayoutDashboard,
     end: true,
     roles: ALL_SCHOOL_ROLES,
+  },
+  {
+    to: '/dashboard/rankings',
+    label: 'Rankings',
+    icon: Trophy,
+    roles: ['SCHOOL_ADMIN', 'CLASS_TEACHER'],
   },
   {
     to: '/dashboard/school',
@@ -386,108 +396,111 @@ export default function DashboardLayout() {
   )
 
   return (
-    <div className="min-h-screen bg-gradely-light print:bg-white">
-      <aside className="fixed inset-y-0 left-0 z-30 hidden w-72 border-r border-slate-200 bg-white lg:block print:hidden">
-        {sidebar}
-      </aside>
+    <ClassRankingsProvider>
+      <div className="min-h-screen bg-gradely-light print:bg-white">
+        <aside className="fixed inset-y-0 left-0 z-30 hidden w-72 border-r border-slate-200 bg-white lg:block print:hidden">
+          {sidebar}
+        </aside>
 
-      {sidebarOpen ? (
-        <div className="fixed inset-0 z-40 lg:hidden print:hidden">
-          <button
-            type="button"
-            aria-label="Close navigation overlay"
-            onClick={() => setSidebarOpen(false)}
-            className="absolute inset-0 bg-slate-900/50"
-          />
-          <aside className="absolute inset-y-0 left-0 w-72 max-w-[85vw] bg-white shadow-2xl">
-            {sidebar}
-          </aside>
-        </div>
-      ) : null}
+        {sidebarOpen ? (
+          <div className="fixed inset-0 z-40 lg:hidden print:hidden">
+            <button
+              type="button"
+              aria-label="Close navigation overlay"
+              onClick={() => setSidebarOpen(false)}
+              className="absolute inset-0 bg-slate-900/50"
+            />
+            <aside className="absolute inset-y-0 left-0 w-72 max-w-[85vw] bg-white shadow-2xl">
+              {sidebar}
+            </aside>
+          </div>
+        ) : null}
 
-      <div className="flex min-h-screen flex-col lg:pl-72 print-reset">
-        <header className="sticky top-0 z-20 border-b border-slate-200 bg-white/95 backdrop-blur print:hidden">
-          <div className="flex items-center justify-between gap-3 px-4 py-3 sm:px-6 lg:px-8">
-            <div className="flex min-w-0 items-center gap-3">
-              <button
-                type="button"
-                onClick={() => setSidebarOpen(true)}
-                aria-label="Open navigation"
-                className="rounded-xl border border-slate-300 p-2 text-gradely-text hover:bg-gradely-light lg:hidden"
-              >
-                <Menu aria-hidden="true" className="size-5" />
-              </button>
-              <SchoolLogo
-                name={membership.schoolName}
-                logoUrl={logoUrl}
-                className="size-9"
-              />
-              <div className="min-w-0">
-                <p className="truncate text-sm font-bold text-gradely-navy">
-                  {membership.schoolName}
-                </p>
-                <p className="text-xs text-gradely-muted">
-                  {ROLE_LABELS[membership.role]}
-                </p>
+        <div className="flex min-h-screen flex-col lg:pl-72 print-reset">
+          <header className="sticky top-0 z-20 border-b border-slate-200 bg-white/95 backdrop-blur print:hidden">
+            <div className="flex items-center justify-between gap-3 px-4 py-3 sm:px-6 lg:px-8">
+              <div className="flex min-w-0 items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setSidebarOpen(true)}
+                  aria-label="Open navigation"
+                  className="rounded-xl border border-slate-300 p-2 text-gradely-text hover:bg-gradely-light lg:hidden"
+                >
+                  <Menu aria-hidden="true" className="size-5" />
+                </button>
+                <SchoolLogo
+                  name={membership.schoolName}
+                  logoUrl={logoUrl}
+                  className="size-9"
+                />
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-bold text-gradely-navy">
+                    {membership.schoolName}
+                  </p>
+                  <p className="text-xs text-gradely-muted">
+                    {ROLE_LABELS[membership.role]}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+                {memberships.length > 1 ? (
+                  <label className="flex min-w-0 items-center gap-2 text-xs font-semibold text-gradely-muted">
+                    <span className="hidden sm:inline">School</span>
+                    <select
+                      aria-label="Switch school"
+                      value={membership.schoolId}
+                      onChange={(event) => selectSchool(event.target.value)}
+                      className="min-w-0 max-w-[8.5rem] rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-gradely-text shadow-sm sm:max-w-48"
+                    >
+                      {memberships.map((item) => (
+                        <option key={item.schoolId} value={item.schoolId}>
+                          {item.schoolName}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
+                <LocationIndicator />
               </div>
             </div>
+          </header>
 
-            <div className="flex min-w-0 items-center gap-2 sm:gap-3">
-              {memberships.length > 1 ? (
-                <label className="flex min-w-0 items-center gap-2 text-xs font-semibold text-gradely-muted">
-                  <span className="hidden sm:inline">School</span>
-                  <select
-                    aria-label="Switch school"
-                    value={membership.schoolId}
-                    onChange={(event) => selectSchool(event.target.value)}
-                    className="min-w-0 max-w-[8.5rem] rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-gradely-text shadow-sm sm:max-w-48"
+          <main className="print-main mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6 sm:py-8 lg:px-8 print:max-w-none print:p-0">
+            {!profileComplete && !isSubjectSession ? (
+              <div
+                role="status"
+                className="mb-5 flex flex-col gap-3 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <p className="flex items-start gap-2">
+                  <School
+                    aria-hidden="true"
+                    className="mt-0.5 size-4 shrink-0"
+                  />
+                  <span>
+                    Complete your school profile — logo, landmark, postal address
+                    and mobile number — before terminal reports can be generated.
+                  </span>
+                </p>
+                {isAdmin ? (
+                  <Link
+                    to="/dashboard/school"
+                    className="shrink-0 rounded-lg bg-amber-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-950"
                   >
-                    {memberships.map((item) => (
-                      <option key={item.schoolId} value={item.schoolId}>
-                        {item.schoolName}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              ) : null}
-              <LocationIndicator />
-            </div>
-          </div>
-        </header>
+                    Complete profile
+                  </Link>
+                ) : null}
+              </div>
+            ) : null}
+            <Outlet />
+          </main>
 
-        <main className="print-main mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6 sm:py-8 lg:px-8 print:max-w-none print:p-0">
-          {!profileComplete && !isSubjectSession ? (
-            <div
-              role="status"
-              className="mb-5 flex flex-col gap-3 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 sm:flex-row sm:items-center sm:justify-between"
-            >
-              <p className="flex items-start gap-2">
-                <School
-                  aria-hidden="true"
-                  className="mt-0.5 size-4 shrink-0"
-                />
-                <span>
-                  Complete your school profile — logo, landmark, postal address
-                  and mobile number — before terminal reports can be generated.
-                </span>
-              </p>
-              {isAdmin ? (
-                <Link
-                  to="/dashboard/school"
-                  className="shrink-0 rounded-lg bg-amber-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-950"
-                >
-                  Complete profile
-                </Link>
-              ) : null}
-            </div>
-          ) : null}
-          <Outlet />
-        </main>
-
-        <footer className="border-t border-slate-200 px-4 py-4 text-center text-xs text-gradely-muted sm:px-6 print:hidden">
-          Wise Grade · Smarter Reports. Better Learning.
-        </footer>
+          <footer className="border-t border-slate-200 px-4 py-4 text-center text-xs text-gradely-muted sm:px-6 print:hidden">
+            Wise Grade · Smarter Reports. Better Learning.
+          </footer>
+        </div>
       </div>
-    </div>
+      <OverallPositionWidget />
+    </ClassRankingsProvider>
   )
 }

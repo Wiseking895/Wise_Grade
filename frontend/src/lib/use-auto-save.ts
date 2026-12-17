@@ -14,6 +14,8 @@ export interface UseAutoSaveOptions<T> {
   enabled?: boolean
   /** When false, debounced edits wait without calling the API (e.g. invalid). */
   canSave?: boolean
+  /** Canonical comparison key for values; defaults to JSON.stringify. */
+  serialize?: (value: T) => string
   delayMs?: number
 }
 
@@ -38,12 +40,14 @@ export function useAutoSave<T>({
   save,
   enabled = true,
   canSave = true,
+  serialize,
   delayMs = 800,
 }: UseAutoSaveOptions<T>): UseAutoSaveResult {
   const [engine] = useState(
     () =>
       new AutoSaveEngine<T>(value, {
         save,
+        serialize,
         delayMs,
       }),
   )
@@ -52,8 +56,8 @@ export function useAutoSave<T>({
   // at the newest one. This effect runs before the effects that enable the
   // engine or publish values on the same commit.
   useEffect(() => {
-    engine.updateOptions({ save, delayMs })
-  }, [engine, save, delayMs])
+    engine.updateOptions({ save, serialize, delayMs })
+  }, [engine, save, serialize, delayMs])
 
   // Publish the newest value before enabling: a screen that finishes loading
   // flips `enabled` in the same commit, and the loaded value must become the

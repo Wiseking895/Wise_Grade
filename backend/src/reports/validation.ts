@@ -186,6 +186,14 @@ export const reportEligibilityQuerySchema = z
   })
   .strict()
 
+export const classRankingsQuerySchema = z
+  .object({
+    academicYearId: uuid,
+    academicTermId: uuid,
+    classId: uuid,
+  })
+  .strict()
+
 export const reportClassesQuerySchema = z
   .object({
     academicYearId: uuid,

@@ -44,6 +44,12 @@ import type {
 import { useAcademicTerms } from '../../reports/use-academic-terms'
 import { useSchool } from '../../schools/use-school'
 
+const CALENDAR_FAILURE_CODES = new Set([
+  'REPORT_CLOSING_DATE_INVALID',
+  'REPORT_REOPENING_DATE_MISSING',
+  'REPORT_REOPENING_DATE_INVALID',
+])
+
 export default function ReportGeneratePage() {
   const { schoolId, isAdmin } = useSchool()
   const {
@@ -193,6 +199,27 @@ export default function ReportGeneratePage() {
   const eligibleCount =
     eligibility?.pupils.filter((item) => item.eligible).length ?? 0
   const ineligible = eligibility?.pupils.filter((item) => !item.eligible) ?? []
+  const eligibilityCalendarFailure =
+    eligibility?.pupils.find(
+      (item) =>
+        item.failure !== null && CALENDAR_FAILURE_CODES.has(item.failure.code),
+    )?.failure ?? null
+  const resultCalendarFailure =
+    result?.results.find(
+      (item) =>
+        item.failureCode !== null &&
+        CALENDAR_FAILURE_CODES.has(item.failureCode),
+    ) ?? null
+  const calendarFailure =
+    eligibilityCalendarFailure ??
+    (resultCalendarFailure
+      ? {
+          code: resultCalendarFailure.failureCode ?? 'REPORT_CALENDAR_INVALID',
+          message:
+            resultCalendarFailure.failureMessage ??
+            'The report dates are unavailable because the next academic term is not configured correctly.',
+        }
+      : null)
 
   return (
     <div className="space-y-6">
@@ -223,6 +250,36 @@ export default function ReportGeneratePage() {
       ) : null}
       {error ? (
         <ErrorNotice message={error} onRetry={() => void loadEligibility()} />
+      ) : null}
+      {calendarFailure ? (
+        <div
+          role="alert"
+          className="rounded-2xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950"
+        >
+          <div className="flex items-start gap-3">
+            <AlertTriangle
+              aria-hidden="true"
+              className="mt-0.5 size-5 shrink-0"
+            />
+            <div>
+              <p className="font-semibold">
+                Report dates unavailable — generation is blocked
+              </p>
+              <p className="mt-1">{calendarFailure.message}</p>
+              <p className="mt-2 text-xs">
+                The closing date is this term&apos;s end date and the reopening
+                date is the next term&apos;s configured start date in the
+                academic calendar. No dates are estimated or invented.
+              </p>
+              <Link
+                to="/dashboard/calendar"
+                className="mt-2 inline-block text-sm font-semibold text-gradely-navy hover:underline"
+              >
+                View academic calendar
+              </Link>
+            </div>
+          </div>
+        </div>
       ) : null}
 
       <form onSubmit={(event) => void handleGenerate(event)} className="space-y-6">
@@ -317,7 +374,8 @@ export default function ReportGeneratePage() {
               disabled={
                 !selected ||
                 (scope !== 'TERM' && !classId) ||
-                (scope === 'INDIVIDUAL' && !pupilId)
+                (scope === 'INDIVIDUAL' && !pupilId) ||
+                Boolean(eligibilityCalendarFailure)
               }
             >
               <Wand2 aria-hidden="true" className="size-4" />

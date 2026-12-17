@@ -1,10 +1,15 @@
 import { BookOpen, Lock } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getScoreEntry, listAuthorizedClassSubjects, saveScoreDraft } from '../assessment/api'
-import { formatScore, previewPupilResult } from '../assessment/helpers'
+import {
+  formatScore,
+  formatWholeNumber,
+  previewPupilResult,
+} from '../assessment/helpers'
 import {
   categoryRawTotal,
   isSubmissionLocked,
+  normalizeScoreInput,
   printableScore,
   splitComponents,
   validateScoreInput,
@@ -26,11 +31,20 @@ import {
 
 type ScoreValues = Record<string, string>
 
-function normalizeScore(value: string | undefined): string | null {
-  if (value === undefined || value.trim() === '') {
-    return null
+/**
+ * Auto-save compares the rounded whole-number value each cell will persist,
+ * so normalising the input on blur does not schedule a redundant save.
+ */
+function serializeScoreValues(values: ScoreValues): string {
+  const normalized: ScoreValues = {}
+
+  for (const [componentId, raw] of Object.entries(values)) {
+    const text = raw?.trim() ?? ''
+    normalized[componentId] =
+      text === '' ? '' : (normalizeScoreInput(text) ?? text)
   }
-  return value.trim()
+
+  return JSON.stringify(normalized)
 }
 
 interface PupilAssessmentModalProps {
@@ -73,6 +87,7 @@ export default function PupilAssessmentModal({
   const classId = pupil.currentClassId
   const viewRef = useRef(view)
   const valuesRef = useRef(values)
+  const focusedComponentRef = useRef<string | null>(null)
   const loadRequestRef = useRef(0)
   const selectionVersionRef = useRef(0)
 
@@ -154,7 +169,16 @@ export default function PupilAssessmentModal({
       const row = scoreEntry.pupils.find((item) => item.pupilId === pupil.id)
 
       setView(scoreEntry)
-      setValues(row ? { ...row.scores } : {})
+      setValues(
+        row
+          ? Object.fromEntries(
+              Object.entries(row.scores).map(([componentId, score]) => [
+                componentId,
+                normalizeScoreInput(score) ?? '',
+              ]),
+            )
+          : {},
+      )
     } catch (cause) {
       if (requestId !== loadRequestRef.current) return
 
@@ -219,15 +243,27 @@ export default function PupilAssessmentModal({
     [components, values, view],
   )
 
+  const hasInvalidInput = useMemo(
+    () =>
+      components.some(
+        (component) =>
+          validateScoreInput(values[component.id], component.maximumScore)
+            .state === 'invalid',
+      ),
+    [components, values],
+  )
+
   const autoSave = useAutoSave<ScoreValues>({
     value: values,
     enabled: Boolean(schoolId && view && !loading && !viewLoading && !editsDisabled),
-    canSave: Boolean(view && !locked && !readOnly),
+    canSave: Boolean(view && !locked && !readOnly && !hasInvalidInput),
+    serialize: serializeScoreValues,
     save: async (snapshot) => {
       const currentView = viewRef.current
 
       if (!schoolId || !classId || !currentView || !currentView.policy) return
 
+      const policy = currentView.policy
       const version = selectionVersionRef.current
 
       const input = {
@@ -238,9 +274,9 @@ export default function PupilAssessmentModal({
         pupils: [
           {
             pupilId: pupil.id,
-            scores: currentView.policy.components.map((component) => ({
+            scores: policy.components.map((component) => ({
               componentId: component.id,
-              score: normalizeScore(snapshot[component.id]),
+              score: normalizeScoreInput(snapshot[component.id]),
             })),
           },
         ],
@@ -254,8 +290,39 @@ export default function PupilAssessmentModal({
 
       // Keep the refreshed sheet (and its bumped version) for any queued
       // follow-up save, without clobbering a newer local edit.
-      viewRef.current = response.scoreEntry
-      setView(response.scoreEntry)
+      const savedView = response.scoreEntry
+      viewRef.current = savedView
+      setView(savedView)
+
+      const savedRow = savedView.pupils.find((item) => item.pupilId === pupil.id)
+      const savedScores = savedRow?.scores ?? {}
+
+      setValues((current) => {
+        let changed = false
+        const next = { ...current }
+
+        for (const component of policy.components) {
+          const sent = snapshot[component.id]
+
+          // Ignore cells edited again while this request was in flight, and
+          // keep the raw text while the teacher is still typing in the cell.
+          if (current[component.id] !== sent) continue
+          if (focusedComponentRef.current === component.id) continue
+
+          const savedValue = savedScores[component.id]
+
+          if (sent === undefined && savedValue === undefined) continue
+
+          const normalized = normalizeScoreInput(savedValue) ?? ''
+
+          if (next[component.id] !== normalized) {
+            next[component.id] = normalized
+            changed = true
+          }
+        }
+
+        return changed ? next : current
+      })
     },
   })
 
@@ -263,6 +330,36 @@ export default function PupilAssessmentModal({
     if (editsDisabled) return
 
     setValues((current) => ({ ...current, [componentId]: raw }))
+  }
+
+  function blurComponent(componentId: string) {
+    focusedComponentRef.current = null
+    const component = components.find((item) => item.id === componentId)
+
+    setValues((current) => {
+      const raw = current[componentId]
+
+      if (raw === undefined) return current
+
+      const validation = component
+        ? validateScoreInput(raw, component.maximumScore)
+        : null
+
+      if (validation && validation.state !== 'valid') {
+        if (raw !== '' && raw.trim() === '') {
+          return { ...current, [componentId]: '' }
+        }
+        return current
+      }
+
+      const normalized = normalizeScoreInput(raw) ?? ''
+
+      if (normalized === raw) return current
+
+      return { ...current, [componentId]: normalized }
+    })
+
+    void autoSave.flush()
   }
 
   function changeSubject(nextSubjectId: string) {
@@ -412,34 +509,54 @@ export default function PupilAssessmentModal({
                               {component.name}
                             </td>
                             <td className="px-3 py-2 text-right text-gradely-muted">
-                              {component.maximumScore}
+                              {formatWholeNumber(Number(component.maximumScore))}
                             </td>
                             <td className="px-3 py-2 text-right">
-                              {editsDisabled ? (
-                                <span className="font-medium text-gradely-text">
-                                  {printableScore(raw) || '—'}
-                                </span>
-                              ) : (
-                                <input
-                                  type="text"
-                                  inputMode="decimal"
-                                  value={raw}
-                                  onChange={(event) =>
-                                    updateComponent(
-                                      component.id,
-                                      event.target.value,
-                                    )
-                                  }
-                                  onBlur={() => void autoSave.flush()}
-                                  aria-label={`${component.name} score`}
-                                  aria-invalid={validation.state === 'invalid'}
-                                  className={`w-24 rounded-lg border px-2 py-1 text-right text-sm focus:outline-none focus:ring-2 ${
-                                    validation.state === 'invalid'
-                                      ? 'border-red-400 bg-red-50 focus:ring-red-300'
-                                      : 'border-slate-300 focus:border-gradely-blue focus:ring-gradely-blue/25'
-                                  }`}
-                                />
-                              )}
+                              <div className="flex flex-col items-end gap-0.5">
+                                {editsDisabled ? (
+                                  <span className="font-medium text-gradely-text">
+                                    {printableScore(raw) || '—'}
+                                  </span>
+                                ) : (
+                                  <input
+                                    type="text"
+                                    inputMode="decimal"
+                                    value={raw}
+                                    onChange={(event) =>
+                                      updateComponent(
+                                        component.id,
+                                        event.target.value,
+                                      )
+                                    }
+                                    onFocus={() => {
+                                      focusedComponentRef.current = component.id
+                                    }}
+                                    onBlur={() => blurComponent(component.id)}
+                                    aria-label={`${component.name} score`}
+                                    aria-invalid={validation.state === 'invalid'}
+                                    aria-describedby={
+                                      validation.state === 'invalid'
+                                        ? `score-error-${component.id}`
+                                        : undefined
+                                    }
+                                    className={`w-24 rounded-lg border px-2 py-1 text-right text-sm focus:outline-none focus:ring-2 ${
+                                      validation.state === 'invalid'
+                                        ? 'border-red-400 bg-red-50 focus:ring-red-300'
+                                        : 'border-slate-300 focus:border-gradely-blue focus:ring-gradely-blue/25'
+                                    }`}
+                                  />
+                                )}
+                                {!editsDisabled &&
+                                validation.state === 'invalid' &&
+                                validation.message ? (
+                                  <p
+                                    id={`score-error-${component.id}`}
+                                    className="max-w-[13rem] text-right text-[0.65rem] font-medium leading-tight text-red-700"
+                                  >
+                                    {validation.message}
+                                  </p>
+                                ) : null}
+                              </div>
                             </td>
                           </tr>
                         )
@@ -451,12 +568,12 @@ export default function PupilAssessmentModal({
                           Class score
                         </td>
                         <td className="px-3 py-2 text-right text-gradely-muted">
-                          / {sbaTotal.maximum.toFixed(2)}
+                          / {formatWholeNumber(sbaTotal.maximum)}
                         </td>
                         <td className="px-3 py-2 text-right font-semibold text-gradely-text">
                           {sbaTotal.enteredTotal === null
                             ? '—'
-                            : sbaTotal.enteredTotal.toFixed(2)}
+                            : formatScore(sbaTotal.enteredTotal)}
                         </td>
                       </tr>
                       <tr>
@@ -479,12 +596,12 @@ export default function PupilAssessmentModal({
                               Examination score
                             </td>
                             <td className="px-3 py-2 text-right text-gradely-muted">
-                              / {examTotal.maximum.toFixed(2)}
+                              / {formatWholeNumber(examTotal.maximum)}
                             </td>
                             <td className="px-3 py-2 text-right font-semibold text-gradely-text">
                               {examTotal.enteredTotal === null
                                 ? '—'
-                                : examTotal.enteredTotal.toFixed(2)}
+                                : formatScore(examTotal.enteredTotal)}
                             </td>
                           </tr>
                           <tr>
@@ -521,8 +638,8 @@ export default function PupilAssessmentModal({
 
                 {examComponents.length > 0 ? (
                   <p className="text-xs text-gradely-muted">
-                    SBA contributes {formatScore(weightSummary.sba)}% and the
-                    examination {formatScore(weightSummary.exam)}% of the final
+                    SBA contributes {weightSummary.sba.toFixed(2)}% and the
+                    examination {weightSummary.exam.toFixed(2)}% of the final
                     score out of 100. Changes save automatically and are kept as
                     a draft until the class teacher submits the sheet.
                   </p>

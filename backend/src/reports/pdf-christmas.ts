@@ -18,6 +18,7 @@ import {
 } from './layout.js'
 import type { ReportSnapshot, SnapshotSubjectRow } from './snapshot.js'
 import {
+  drawCenteredText,
   ReportLayoutOverflowError,
   setFitWidthOpenAction,
   type ReportPdfAssets,
@@ -36,6 +37,7 @@ import {
   safeText,
   schoolAddress,
   schoolContact,
+  summaryValues,
 } from './display.js'
 
 const PAGE = A4_PORTRAIT
@@ -2366,12 +2368,7 @@ function drawSummary(
   // bar from the label keeps AGGREGATE/AVERAGE fully visible instead of
   // clipping their ascenders.
   const headerHeight = Math.max(labelSize + 0.6, Math.min(14, height * 0.42))
-  const values = [
-    snapshot.academic.aggregate.display,
-    display(snapshot.academic.average),
-    snapshot.attendance.display,
-    display(snapshot.academic.total),
-  ]
+  const values = summaryValues(snapshot)
 
   SUMMARY_CELLS.forEach((label, index) => {
     const x = LEFT + index * (width + SUMMARY_GAP)
@@ -2405,20 +2402,16 @@ function drawSummary(
       Math.max(9.5, (height - headerHeight - 1.2) * 0.9),
     )
     const bodyTop = y + 1.2 + headerHeight
-    const bodyHeight = Math.max(valueSize + 0.5, height - 1.2 - headerHeight)
-    const valueTop = bodyTop + Math.max(0, (bodyHeight - valueSize) / 2)
+    const bodyHeight = Math.max(0, height - 2.4 - headerHeight)
 
-    doc
-      .font(state.fontBold)
-      .fontSize(valueSize)
-      .fillColor(COLORS.ink)
-      .text(values[index] ?? 'N/A', x + 3, valueTop, {
-        width: width - 6,
-        align: 'center',
-        height: valueSize + 1,
-        lineBreak: false,
-        ellipsis: true,
-      })
+    drawCenteredText(
+      doc,
+      state.fontBold,
+      valueSize,
+      values[index] ?? 'N/A',
+      { x: x + 3, y: bodyTop, width: width - 6, height: bodyHeight },
+      COLORS.ink,
+    )
   })
 
   return y + height + style.sectionGap

@@ -164,6 +164,20 @@ export function ClassTeacherRoute({ children }: { children: ReactNode }) {
   return <>{children}</>
 }
 
+/** Official class rankings are readable by school administrators and class teachers. */
+export function RankingsRoute({ children }: { children: ReactNode }) {
+  const { role, isSubjectSession } = useSchool()
+
+  if (
+    isSubjectSession ||
+    (role !== 'SCHOOL_ADMIN' && role !== 'CLASS_TEACHER')
+  ) {
+    return <Navigate to="/dashboard" replace />
+  }
+
+  return <>{children}</>
+}
+
 /**
  * The pupil directory and Pupil Session are shared by the assigned class
  * teacher, school administrators and subject teachers. Subject teachers only

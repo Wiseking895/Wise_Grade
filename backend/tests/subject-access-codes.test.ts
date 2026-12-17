@@ -2,17 +2,28 @@ import request from 'supertest'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { createApp } from '../src/app.js'
 import { hashToken } from '../src/auth/tokens.js'
+import { schoolLocalDate } from '../src/lib/school-time.js'
 import { registrationBody, TEST_ORIGIN } from './helpers/auth-fixtures.js'
 import { CaptureEmailService } from './helpers/capture-email-service.js'
 import { FakeAuthRepository } from './helpers/fake-auth-repository.js'
 import { FakeSchoolRepository } from './helpers/fake-school-repository.js'
 
 const TEACHER_PASSWORD = 'InitialPass123'
+const SCHOOL_TIMEZONE = 'Africa/Accra'
 
 function daysFromNow(days: number): string {
   return new Date(Date.now() + days * 24 * 60 * 60 * 1000)
     .toISOString()
     .slice(0, 10)
+}
+
+/** School-local calendar date relative to today (avoids UTC day shifts). */
+function schoolDateOffset(days: number): string {
+  const today = new Date(
+    `${schoolLocalDate(new Date(), SCHOOL_TIMEZONE)}T00:00:00.000Z`,
+  )
+  today.setUTCDate(today.getUTCDate() + days)
+  return today.toISOString().slice(0, 10)
 }
 
 interface IssuedInvitation {
@@ -86,7 +97,8 @@ describe('subject teacher access codes', () => {
     })
     schools.seedDefaults(schoolId, registration.body.data.user.id as string)
     // A configured, still-open session is required before codes can be issued.
-    schools.setSessionDates(schoolId, daysFromNow(-30), daysFromNow(30))
+    // The closing date must be earlier than the reopening date.
+    schools.setSessionDates(schoolId, daysFromNow(60), daysFromNow(30))
 
     const classRegistration = await admin
       .post(`/api/schools/${schoolId}/classes/register`)
@@ -207,12 +219,36 @@ describe('subject teacher access codes', () => {
     expect(entered.status).toBe(200)
 
     // Bringing the closing date forward invalidates existing non-revoked codes.
-    schools.setSessionDates(schoolId, daysFromNow(-30), daysFromNow(-1))
+    schools.setSessionDates(schoolId, daysFromNow(60), daysFromNow(-1))
     const expired = await enterCode(request.agent(app), invitation.code)
     expect(expired.status).toBe(401)
 
     // Extending the closing date again restores validity without regenerating.
-    schools.setSessionDates(schoolId, daysFromNow(-30), daysFromNow(30))
+    schools.setSessionDates(schoolId, daysFromNow(60), daysFromNow(30))
+    const restored = await enterCode(request.agent(app), invitation.code)
+    expect(restored.status).toBe(200)
+  })
+
+  it('accepts a code throughout the closing day in the school timezone and expires it the next day', async () => {
+    const closingToday = schoolDateOffset(0)
+    const tomorrow = schoolDateOffset(1)
+    const yesterday = schoolDateOffset(-1)
+    schools.setSessionDates(schoolId, tomorrow, closingToday)
+
+    const invitation = await assignSubject(classTeacher)
+
+    // Still valid on the closing date itself.
+    const onClosingDay = await enterCode(request.agent(app), invitation.code)
+    expect(onClosingDay.status).toBe(200)
+
+    // The next school-local day is closed. The reopening date stays later than
+    // the closing date so the stored dates satisfy the session-date rule.
+    schools.setSessionDates(schoolId, tomorrow, yesterday)
+    const nextDay = await enterCode(request.agent(app), invitation.code)
+    expect(nextDay.status).toBe(401)
+
+    // Restoring a current closing date re-enables the same non-revoked code.
+    schools.setSessionDates(schoolId, tomorrow, closingToday)
     const restored = await enterCode(request.agent(app), invitation.code)
     expect(restored.status).toBe(200)
   })

@@ -6,6 +6,7 @@ import {
   calculatePupilResult,
   centiToDecimalString,
   findGradeBand,
+  normalizeScoreForSaving,
   validateComponents,
   validateGradeBands,
   type ComponentDefinition,
@@ -1220,7 +1221,9 @@ function preparePupils(
     const entries: Array<{ componentId: string; score: string }> = []
 
     for (const score of pupil.scores) {
-      if (!componentById.has(score.componentId)) {
+      const component = componentById.get(score.componentId)
+
+      if (!component) {
         throw new HttpError(400, 'Score validation failed', [
           {
             field: `pupils.${pupil.pupilId}.${score.componentId}`,
@@ -1238,11 +1241,37 @@ function preparePupils(
         ])
       }
       seenComponents.add(score.componentId)
-      values.set(score.componentId, score.score)
 
-      if (score.score !== null) {
-        entries.push({ componentId: score.componentId, score: score.score })
+      if (score.score === null) {
+        values.set(score.componentId, null)
+        continue
       }
+
+      // Validate the score the teacher actually entered against the component
+      // maximum before rounding, then persist the half-up whole number. All
+      // calculations and persistence use this same rounded mark.
+      const normalized = normalizeScoreForSaving(
+        score.score,
+        component.maximumScore,
+      )
+
+      if (!normalized.ok) {
+        throw new HttpError(400, 'Score validation failed', [
+          {
+            field: `pupils.${pupil.pupilId}.${score.componentId}`,
+            message:
+              normalized.reason === 'maximum'
+                ? `${rosterEntry.name}: ${component.name} cannot exceed its maximum of ${component.maximumScore}.`
+                : `${rosterEntry.name}: ${component.name} must be a numeric score with at most two decimal places.`,
+          },
+        ])
+      }
+
+      values.set(score.componentId, normalized.score)
+      entries.push({
+        componentId: score.componentId,
+        score: normalized.score,
+      })
     }
 
     const calculation = calculatePupilResult(

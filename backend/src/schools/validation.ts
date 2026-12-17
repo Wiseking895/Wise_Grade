@@ -82,8 +82,9 @@ export const schoolSessionSettingsSchema = z
     closingDate: dateString,
   })
   .strict()
-  .refine((value) => value.closingDate > value.reopeningDate, {
-    message: 'The closing date must be later than the reopening date',
+  .refine((value) => value.closingDate < value.reopeningDate, {
+    message:
+      'The school closing date must be earlier than the school reopening date.',
     path: ['closingDate'],
   })
 

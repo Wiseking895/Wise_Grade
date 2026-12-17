@@ -524,15 +524,23 @@
 }
 
 .rc-summary-value {
+  position: relative;
   flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  min-width: 0;
+  min-height: 0;
   color: var(--rc-ink);
   font-weight: 700;
   font-size: 11.5pt;
   line-height: 1.15;
   overflow-wrap: anywhere;
+}
+
+.rc-summary-value-text {
+  position: absolute;
+  display: block;
+  white-space: nowrap;
+  color: var(--rc-ink);
+  font-weight: 700;
 }
 
 .rc-remarks {

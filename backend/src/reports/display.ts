@@ -29,12 +29,56 @@ export function formatDate(value: string | null): string {
   return `${match[3]}/${match[2]}/${match[1]}`
 }
 
+function wholeNumberString(value: string): string {
+  const match = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(value)
+
+  if (!match) {
+    return value
+  }
+
+  const [, sign = '', integerPart = '', fractionPart = ''] = match
+  let rounded = integerPart.replace(/^0+(?=\d)/, '') || '0'
+
+  if ((fractionPart.charAt(0) ?? '') >= '5') {
+    const digits = rounded.split('')
+    let carry = 1
+
+    for (let index = digits.length - 1; index >= 0 && carry === 1; index -= 1) {
+      const digit = Number(digits[index]) + carry
+
+      if (digit >= 10) {
+        digits[index] = '0'
+      } else {
+        digits[index] = String(digit)
+        carry = 0
+      }
+    }
+
+    if (carry === 1) {
+      digits.unshift('1')
+    }
+
+    rounded = digits.join('')
+  }
+
+  const isZero = /^0+$/.test(rounded)
+  return `${sign === '-' && !isZero ? '-' : ''}${rounded}`
+}
+
 export function display(value: string | number | null | undefined): string {
   if (value === null || value === undefined || value === '') {
     return 'N/A'
   }
 
-  return String(value)
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      return String(value)
+    }
+
+    return wholeNumberString(String(value))
+  }
+
+  return wholeNumberString(value)
 }
 
 export function safeText(value: string | null): string {
@@ -114,7 +158,9 @@ export function academicRowValues(
 /** Values of the four summary cells, in SUMMARY_CELLS order. */
 export function summaryValues(snapshot: ReportSnapshot): string[] {
   return [
-    snapshot.academic.aggregate.display,
+    snapshot.academic.aggregate.policy === 'NONE'
+      ? 'N/A'
+      : display(snapshot.academic.aggregate.display),
     display(snapshot.academic.average),
     snapshot.attendance.display,
     display(snapshot.academic.total),

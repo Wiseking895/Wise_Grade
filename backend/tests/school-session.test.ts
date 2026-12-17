@@ -85,37 +85,92 @@ describe('school session settings', () => {
     expect(before.body.data.settings.closingDate).toBeNull()
 
     const updated = await patch(ctx.admin, ctx.schoolId, {
-      reopeningDate: '2026-09-07',
+      reopeningDate: '2027-01-05',
       closingDate: '2026-12-18',
     })
     expect(updated.status).toBe(200)
     expect(updated.body.data.settings).toMatchObject({
       schoolId: ctx.schoolId,
-      reopeningDate: '2026-09-07',
+      reopeningDate: '2027-01-05',
       closingDate: '2026-12-18',
     })
 
     const after = await ctx.admin.get(
       `/api/schools/${ctx.schoolId}/session-settings`,
     )
-    expect(after.body.data.settings.reopeningDate).toBe('2026-09-07')
+    expect(after.body.data.settings.reopeningDate).toBe('2027-01-05')
     expect(after.body.data.settings.closingDate).toBe('2026-12-18')
 
     expect(schools.auditActions()).toContain('SCHOOL_SESSION_UPDATED')
   })
 
-  it('rejects a closing date that is not later than the reopening date', async () => {
-    const same = await patch(ctx.admin, ctx.schoolId, {
+  it('accepts closing before reopening across day and year boundaries', async () => {
+    const dayApart = await patch(ctx.admin, ctx.schoolId, {
+      reopeningDate: '2027-01-01',
+      closingDate: '2026-12-31',
+    })
+    expect(dayApart.status).toBe(200)
+    expect(dayApart.body.data.settings).toMatchObject({
+      reopeningDate: '2027-01-01',
+      closingDate: '2026-12-31',
+    })
+
+    const weeksApart = await patch(ctx.admin, ctx.schoolId, {
+      reopeningDate: '2027-01-05',
+      closingDate: '2026-12-18',
+    })
+    expect(weeksApart.status).toBe(200)
+    expect(weeksApart.body.data.settings).toMatchObject({
+      reopeningDate: '2027-01-05',
+      closingDate: '2026-12-18',
+    })
+  })
+
+  it('rejects equal or reversed closing and reopening dates with the exact message', async () => {
+    const equal = await patch(ctx.admin, ctx.schoolId, {
       reopeningDate: '2026-12-18',
       closingDate: '2026-12-18',
     })
-    expect(same.status).toBe(400)
+    expect(equal.status).toBe(400)
+    expect(equal.body.error.details).toEqual([
+      {
+        field: 'closingDate',
+        message:
+          'The school closing date must be earlier than the school reopening date.',
+      },
+    ])
 
     const reversed = await patch(ctx.admin, ctx.schoolId, {
       reopeningDate: '2026-12-18',
-      closingDate: '2026-09-07',
+      closingDate: '2027-01-05',
     })
     expect(reversed.status).toBe(400)
+    expect(reversed.body.error.details).toEqual([
+      {
+        field: 'closingDate',
+        message:
+          'The school closing date must be earlier than the school reopening date.',
+      },
+    ])
+
+    // Invalid updates must not overwrite the stored dates.
+    const before = await ctx.admin.get(
+      `/api/schools/${ctx.schoolId}/session-settings`,
+    )
+    expect(before.body.data.settings.closingDate).toBeNull()
+    expect(before.body.data.settings.reopeningDate).toBeNull()
+  })
+
+  it('requires both dates when updating the session', async () => {
+    const missingReopening = await patch(ctx.admin, ctx.schoolId, {
+      closingDate: '2026-12-18',
+    })
+    expect(missingReopening.status).toBe(400)
+
+    const missingClosing = await patch(ctx.admin, ctx.schoolId, {
+      reopeningDate: '2027-01-05',
+    })
+    expect(missingClosing.status).toBe(400)
   })
 
   it('keeps class teachers and other schools from editing the dates', async () => {
@@ -141,7 +196,7 @@ describe('school session settings', () => {
     expect(login.status).toBe(200)
 
     const teacherUpdate = await patch(teacherAgent, ctx.schoolId, {
-      reopeningDate: '2026-09-07',
+      reopeningDate: '2027-01-05',
       closingDate: '2026-12-18',
     })
     expect(teacherUpdate.status).toBe(403)
@@ -152,7 +207,7 @@ describe('school session settings', () => {
       email: 'admin@other.test',
     })
     const crossSchool = await patch(other.admin, ctx.schoolId, {
-      reopeningDate: '2026-09-07',
+      reopeningDate: '2027-01-05',
       closingDate: '2026-12-18',
     })
     expect(crossSchool.status).toBe(403)

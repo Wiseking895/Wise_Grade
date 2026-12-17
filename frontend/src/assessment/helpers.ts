@@ -31,8 +31,17 @@ export function pupilName(pupil: ScoreEntryPupil): string {
     .join(' ')
 }
 
+export function formatWholeNumber(value: number): string {
+  if (!Number.isFinite(value)) {
+    return '--'
+  }
+
+  const rounded = Math.sign(value) * Math.floor(Math.abs(value) + 0.5)
+  return String(Object.is(rounded, -0) ? 0 : rounded)
+}
+
 export function formatScore(value: number | null): string {
-  return value === null ? '--' : value.toFixed(2)
+  return value === null ? '--' : formatWholeNumber(value)
 }
 
 /**
@@ -120,6 +129,20 @@ function decimalToCenti(value: string): number | null {
   return Number(whole) * 100 + Number(fraction.padEnd(2, '0') || '0')
 }
 
+/** Parses an entered score, including intermediate decimal forms. */
+function scoreToCenti(value: string): number | null {
+  const text = value.trim()
+
+  if (!/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(text)) {
+    return null
+  }
+
+  const normalized = text.startsWith('.') ? `0${text}` : text
+  const [whole = '0', fraction = ''] = normalized.split('.')
+  const centi = Number(whole) * 100 + Number(fraction.padEnd(2, '0') || '0')
+  return Number.isSafeInteger(centi) ? centi : null
+}
+
 function roundHalfUp(numerator: number, denominator: number): number {
   return Math.floor((2 * numerator + denominator) / (2 * denominator))
 }
@@ -160,7 +183,7 @@ export function previewPupilResult(
       continue
     }
 
-    const score = decimalToCenti(raw)
+    const score = scoreToCenti(raw)
     const maximum = decimalToCenti(component.maximumScore)
     const weight = decimalToCenti(component.weightPercent)
 
@@ -237,7 +260,7 @@ function previewGroupedPupilResult(
       continue
     }
 
-    const score = decimalToCenti(raw)
+    const score = scoreToCenti(raw)
 
     if (score === null || score > maximum) {
       invalidComponentIds.push(component.id)

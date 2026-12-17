@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { PDFDocument } from 'pdf-lib'
+import { centiToNumber } from '../assessment/calculation.js'
 import { HttpError } from '../errors/http-error.js'
 import {
   sha256,
@@ -28,6 +29,7 @@ import type {
   ReportRepository,
   ReportSettingsInput,
   ReportSettingsRecord,
+  ReportTiePolicy,
   PublicReportSettings,
   ReportVersionSummary,
   StoredObject,
@@ -38,6 +40,7 @@ import {
   type ReportSnapshot,
 } from './snapshot.js'
 import { buildZipArchive, safeZipName } from './zip.js'
+import { averageCenti } from './ranking.js'
 import {
   CHRISTMAS_FIGURE_KEYS,
   buildReportPreview,
@@ -45,6 +48,7 @@ import {
   type ReportPreviewData,
 } from './preview-model.js'
 import { loadChristmasFigures } from './christmas.js'
+import { reportDateOrderError } from './report-dates.js'
 
 export interface UploadReportAssetInput {
   kind: 'EMBLEM' | 'CREST' | 'SIGNATURE'
@@ -91,6 +95,40 @@ export interface ReportEligibilityResult {
   onRoll: number
   eligibleCount: number
   pupils: ReportEligibilityItem[]
+}
+
+export interface ClassRankingPupil {
+  pupilId: string
+  fullName: string
+  admissionNumber: string
+  /** Existing authenticated pupil-photo endpoint, or null for a default avatar. */
+  photoUrl: string | null
+  /** Official class position from `buildReportSet`; null when not ranked. */
+  position: number | null
+  /** Official accepted-result total; null when ineligible. */
+  total: string | null
+  /** Official accepted-result average; null when ineligible. */
+  average: string | null
+  eligible: boolean
+  failure: EligibilityFailure | null
+}
+
+export interface ClassRankingsResult {
+  school: { id: string; name: string }
+  academicYear: { id: string; name: string }
+  academicTerm: { id: string; name: string; sequence: number }
+  class: { id: string; name: string; level: string | null }
+  rankingEnabled: boolean
+  tiePolicy: ReportTiePolicy
+  onRoll: number
+  eligibleCount: number
+  rankedCount: number
+  ineligibleCount: number
+  /** Mean of official eligible totals across all accepted subject results. */
+  classAverage: string | null
+  /** Latest known report-record update for this class and term, if any. */
+  lastUpdated: string | null
+  pupils: ClassRankingPupil[]
 }
 
 export type ReportRequestClassStatus =
@@ -339,6 +377,23 @@ export class ReportService {
       }
     }
 
+    const existing = await this.repository.getSettings(
+      actor,
+      input.academicTermId,
+    )
+    const dateError = reportDateOrderError(
+      input.closingDate !== undefined
+        ? input.closingDate
+        : existing?.closingDate,
+      input.reopeningDate !== undefined
+        ? input.reopeningDate
+        : existing?.reopeningDate,
+    )
+
+    if (dateError) {
+      throw new HttpError(400, dateError)
+    }
+
     const saved = await this.repository.updateSettings(actor, resolved, audit)
 
     return this.publicSettings(actor, saved)
@@ -493,6 +548,25 @@ export class ReportService {
       )
     }
 
+    const existing = (
+      await this.repository.listInputs(actor, {
+        academicTermId: input.academicTermId,
+        classId: input.classId,
+      })
+    ).find((item) => item.pupilId === input.pupilId)
+    const dateError = reportDateOrderError(
+      input.closingDate !== undefined
+        ? input.closingDate
+        : existing?.closingDate,
+      input.reopeningDate !== undefined
+        ? input.reopeningDate
+        : existing?.reopeningDate,
+    )
+
+    if (dateError) {
+      throw new HttpError(400, dateError)
+    }
+
     return this.repository.upsertInput(actor, input, audit)
   }
 
@@ -536,6 +610,121 @@ export class ReportService {
         acceptedResultCount: build.snapshot?.source.acceptedSubmissions ?? 0,
         failure: build.failure,
       })),
+    }
+  }
+
+  /**
+   * Complete official class ranking for one class, academic year and term.
+   *
+   * Positions, totals and averages come from the academic ranking entries in
+   * `buildReportSet`; this method only presents them. Ranking eligibility uses
+   * accepted subject results and valid scores only, so report-card calendar,
+   * reopening-date, attendance and print constraints never block rankings.
+   * Ineligible pupils are returned with null position/score values rather than
+   * invented results. Ranking-disabled terms keep the neutral roster order and
+   * no positions. The same records-reader and class-assignment checks as report
+   * eligibility protect this read.
+   */
+  async getClassRankings(
+    actor: ReportActor,
+    input: { academicYearId: string; academicTermId: string; classId: string },
+  ): Promise<ClassRankingsResult> {
+    this.assertRecordsReader(actor)
+    await this.assertRecordsClassReadable(actor, input.classId)
+    const data = await this.repository.loadGenerationData(actor, input)
+    const built = buildReportSet(data)
+    const entriesById = new Map(
+      built.rankingEntries.map((entry) => [entry.pupil.id, entry]),
+    )
+    const ordered: typeof built.rankingEntries = []
+    const included = new Set<string>()
+
+    if (built.settings.rankingEnabled) {
+      for (const ranking of built.rankingPositions) {
+        const entry = entriesById.get(ranking.pupilId)
+
+        if (entry && !included.has(entry.pupil.id)) {
+          ordered.push(entry)
+          included.add(entry.pupil.id)
+        }
+      }
+    }
+
+    for (const entry of built.rankingEntries) {
+      if (!included.has(entry.pupil.id)) {
+        ordered.push(entry)
+        included.add(entry.pupil.id)
+      }
+    }
+
+    let totalCenti = 0
+    let subjectResults = 0
+    const timestamps: Date[] = []
+    const considerDate = (value: Date | null | undefined): void => {
+      if (!value) return
+      if (!Number.isFinite(value.getTime())) return
+      timestamps.push(value)
+    }
+
+    considerDate(data.settings?.updatedAt)
+    for (const row of data.inputs) considerDate(row.updatedAt)
+    for (const row of data.submissions) considerDate(row.reviewedAt)
+    const latest = timestamps.reduce<Date | null>((newest, value) => {
+      if (!newest || value.getTime() > newest.getTime()) return value
+      return newest
+    }, null)
+
+    const pupils: ClassRankingPupil[] = ordered.map((entry) => {
+      if (
+        entry.eligible &&
+        entry.totalCenti !== null &&
+        entry.subjectCount > 0
+      ) {
+        totalCenti += entry.totalCenti
+        subjectResults += entry.subjectCount
+      }
+
+      return {
+        pupilId: entry.pupil.id,
+        fullName: fullName(entry.pupil),
+        admissionNumber: entry.pupil.admissionNumber,
+        photoUrl:
+          entry.pupil.photoReference && entry.pupil.photoUpdatedAt
+            ? `/api/schools/${encodeURIComponent(actor.schoolId)}/pupils/${encodeURIComponent(entry.pupil.id)}/photo?v=${entry.pupil.photoUpdatedAt.getTime()}`
+            : null,
+        position: entry.position,
+        total: entry.total,
+        average: entry.average,
+        eligible: entry.eligible,
+        failure: entry.failure,
+      }
+    })
+
+    return {
+      school: { id: data.school.id, name: data.school.name },
+      academicYear: { id: data.academicYear.id, name: data.academicYear.name },
+      academicTerm: {
+        id: data.academicTerm.id,
+        name: data.academicTerm.name,
+        sequence: data.academicTerm.sequence,
+      },
+      class: {
+        id: data.class.id,
+        name: data.class.name,
+        level: data.class.level,
+      },
+      rankingEnabled: built.settings.rankingEnabled,
+      tiePolicy: built.settings.tiePolicy,
+      onRoll: data.onRoll,
+      eligibleCount: built.rankingEligibleCount,
+      rankedCount: pupils.filter((pupil) => pupil.position !== null).length,
+      ineligibleCount: pupils.filter((pupil) => !pupil.eligible).length,
+      classAverage:
+        subjectResults > 0
+          ? centiToNumber(averageCenti(totalCenti, subjectResults)).toFixed(2)
+          : null,
+      lastUpdated: latest?.toISOString() ?? null,
+      pupils,
     }
   }
 

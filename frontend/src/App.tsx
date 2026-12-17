@@ -13,6 +13,7 @@ import ProtectedRoute, {
   FullSchoolMemberRoute,
   PupilRecordsRoute,
   PlatformProtectedRoute,
+  RankingsRoute,
   SchoolAdminRoute,
   SubjectTeacherRoute,
   TeacherRoute,
@@ -31,6 +32,7 @@ import PupilDuplicatesPage from './pages/dashboard/PupilDuplicatesPage'
 import TeacherRemarksPage from './pages/dashboard/TeacherRemarksPage'
 import ReportCardPage from './pages/dashboard/ReportCardPage'
 import ReportsPage from './pages/dashboard/ReportsPage'
+import RankingsPage from './pages/dashboard/RankingsPage'
 import ResultReviewPage from './pages/dashboard/ResultReviewPage'
 import SchoolProfilePage from './pages/dashboard/SchoolProfilePage'
 import ScoreEntryPage from './pages/dashboard/ScoreEntryPage'
@@ -109,6 +111,14 @@ function AppContent() {
             }
           >
             <Route index element={<DashboardOverviewPage />} />
+            <Route
+              path="rankings"
+              element={
+                <RankingsRoute>
+                  <RankingsPage />
+                </RankingsRoute>
+              }
+            />
             <Route
               path="school"
               element={

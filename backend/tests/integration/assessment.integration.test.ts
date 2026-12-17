@@ -359,7 +359,7 @@ describe.skipIf(!runIntegration)('Phase 4 assessment integration', () => {
     await prisma.school.update({
       where: { id: schoolId },
       data: {
-        reopeningDate: new Date('2020-01-01T00:00:00.000Z'),
+        reopeningDate: new Date('2100-01-01T00:00:00.000Z'),
         closingDate: new Date('2099-12-31T00:00:00.000Z'),
       },
     })
@@ -2490,5 +2490,180 @@ describe.skipIf(!runIntegration)('Phase 4 assessment integration', () => {
     expect(
       (await subjectTeacher.get('/api/auth/subject-teacher/me')).status,
     ).toBe(401)
+  }, 30_000)
+
+  it('rounds decimal entry to whole marks for individual saves and bulk submission', async () => {
+    const subjectTeacher = await enterAccessCode(
+      fixture.replacementSubjectTeacherAccessCode,
+    )
+    const years = await subjectTeacher.get(
+      `/api/schools/${fixture.schoolId}/academic-years`,
+    )
+    expect(years.status).toBe(200)
+    const year = data<{
+      academicYears: Array<{
+        id: string
+        terms: Array<{ id: string; sequence: number }>
+      }>
+    }>(years).academicYears.find((item) => item.id === fixture.yearId)
+    const term = year?.terms.find((item) => item.sequence === 2)
+    expect(term).toBeDefined()
+
+    const url = `/api/schools/${fixture.schoolId}/assessments/score-entry`
+    const query = {
+      academicTermId: term!.id,
+      classId: fixture.classId,
+      subjectId: fixture.mathId,
+    }
+    const initial = await subjectTeacher.get(url).query(query)
+    expect(initial.status).toBe(200)
+    const initialEntry = data<{
+      scoreEntry: {
+        submission: { version: number } | null
+        policy: {
+          components: Array<{
+            id: string
+            category: 'SBA' | 'EXAM'
+            maximumScore: string
+          }>
+        } | null
+        pupils: Array<{ pupilId: string }>
+      }
+    }>(initial).scoreEntry
+    const components = initialEntry.policy?.components ?? []
+    expect(components.length).toBeGreaterThan(0)
+    expect(components[0]?.category).toBe('SBA')
+    const pupilIds = initialEntry.pupils.map((pupil) => pupil.pupilId)
+    expect(pupilIds.length).toBeGreaterThan(0)
+
+    // Component maxima are whole numbers. Maximum - 0.5 rounds half-up back
+    // to the maximum, while maximum + 0.4 must be rejected before rounding.
+    const maxima = components.map((component) =>
+      Math.floor(Number(component.maximumScore)),
+    )
+    expect(maxima.every((value) => value > 1)).toBe(true)
+    const decimalScores = (offset: number) =>
+      pupilIds.map((pupilId) => ({
+        pupilId,
+        scores: components.map((component, index) => ({
+          componentId: component.id,
+          score: (maxima[index]! + offset).toFixed(1),
+        })),
+      }))
+
+    const invalidDraft = await subjectTeacher
+      .put(url)
+      .set('Origin', TEST_ORIGIN)
+      .send({
+        ...query,
+        expectedVersion: initialEntry.submission?.version ?? 0,
+        pupils: decimalScores(0.4),
+      })
+    expect(invalidDraft.status).toBe(400)
+    expect(JSON.stringify(invalidDraft.body)).toContain(
+      'cannot exceed its maximum',
+    )
+
+    const saved = await subjectTeacher
+      .put(url)
+      .set('Origin', TEST_ORIGIN)
+      .send({
+        ...query,
+        expectedVersion: initialEntry.submission?.version ?? 0,
+        pupils: decimalScores(-0.5),
+      })
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200)
+    const savedEntry = data<{
+      scoreEntry: {
+        submission: { version: number }
+        pupils: Array<{ pupilId: string; scores: Record<string, string> }>
+      }
+    }>(saved).scoreEntry
+    for (const row of savedEntry.pupils) {
+      components.forEach((component, index) => {
+        expect(row.scores[component.id]).toBe(maxima[index]!.toFixed(2))
+      })
+    }
+
+    const stored = await prisma.assessmentScore.findMany({
+      where: {
+        schoolId: fixture.schoolId,
+        academicYearId: fixture.yearId,
+        academicTermId: term!.id,
+        classId: fixture.classId,
+        subjectId: fixture.mathId,
+        pupilId: pupilIds[0]!,
+      },
+      select: { componentId: true, score: true },
+    })
+    expect(stored).toHaveLength(components.length)
+    for (const row of stored) {
+      const index = components.findIndex(
+        (component) => component.id === row.componentId,
+      )
+      expect(index).toBeGreaterThanOrEqual(0)
+      expect(Number(row.score)).toBe(maxima[index]!)
+    }
+
+    const invalidSubmit = await subjectTeacher
+      .post(`${url}/submit`)
+      .set('Origin', TEST_ORIGIN)
+      .send({
+        ...query,
+        expectedVersion: savedEntry.submission.version,
+        pupils: decimalScores(0.4),
+      })
+    expect(invalidSubmit.status).toBe(400)
+    expect(JSON.stringify(invalidSubmit.body)).toContain(
+      'cannot exceed its maximum',
+    )
+
+    // Maximum - 0.6 rounds down to maximum - 1 (e.g. 14.4 -> 14).
+    const submitted = await subjectTeacher
+      .post(`${url}/submit`)
+      .set('Origin', TEST_ORIGIN)
+      .send({
+        ...query,
+        expectedVersion: savedEntry.submission.version,
+        pupils: decimalScores(-0.6),
+      })
+    expect(submitted.status, JSON.stringify(submitted.body)).toBe(200)
+    expect(
+      data<{ submission: { status: string } }>(submitted).submission.status,
+    ).toBe('SUBMITTED')
+
+    const storedAfterSubmit = await prisma.assessmentScore.findMany({
+      where: {
+        schoolId: fixture.schoolId,
+        academicYearId: fixture.yearId,
+        academicTermId: term!.id,
+        classId: fixture.classId,
+        subjectId: fixture.mathId,
+        pupilId: pupilIds[0]!,
+      },
+      select: { componentId: true, score: true },
+    })
+    expect(storedAfterSubmit).toHaveLength(components.length)
+    for (const row of storedAfterSubmit) {
+      const index = components.findIndex(
+        (component) => component.id === row.componentId,
+      )
+      expect(Number(row.score)).toBe(maxima[index]! - 1)
+    }
+
+    const reread = await subjectTeacher.get(url).query(query)
+    expect(reread.status).toBe(200)
+    const rereadRow = data<{
+      scoreEntry: {
+        pupils: Array<{ pupilId: string; scores: Record<string, string> }>
+      }
+    }>(reread).scoreEntry.pupils.find(
+      (pupil) => pupil.pupilId === pupilIds[0],
+    )
+    components.forEach((component, index) => {
+      expect(rereadRow?.scores[component.id]).toBe(
+        (maxima[index]! - 1).toFixed(2),
+      )
+    })
   }, 30_000)
 })

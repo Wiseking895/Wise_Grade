@@ -24,6 +24,7 @@ import {
   rankClassPositions,
   rankSubjectScores,
 } from './ranking.js'
+import { isValidIsoDate } from './report-dates.js'
 
 export const DRAFT_LABEL = 'INTERNAL DRAFT — NOT RELEASED'
 export const SNAPSHOT_SCHEMA_VERSION = 2
@@ -196,11 +197,52 @@ export interface PupilReportBuild {
   snapshot: ReportSnapshot | null
 }
 
+export interface ClassRankingPosition {
+  pupilId: string
+  rank: number
+}
+
+/**
+ * One pupil's official academic ranking result. Eligibility here depends only
+ * on complete accepted subject results and valid scores; report-card calendar,
+ * attendance and print constraints are deliberately excluded.
+ */
+export interface RankingPupilBuild {
+  pupil: ReportPupilRecord
+  eligible: boolean
+  failure: EligibilityFailure | null
+  position: number | null
+  total: string | null
+  average: string | null
+  /** Total in hundredths, used only for the class average. */
+  totalCenti: number | null
+  subjectCount: number
+}
+
 export interface BuiltReportSet {
   settings: ReportSettingsRecord
   subjects: ReportSubjectRecord[]
   builds: PupilReportBuild[]
   eligibleCount: number
+  /**
+   * Official class order produced by `rankClassPositions` using the school's
+   * configured tie policy. Empty when ranking is disabled. Retained for
+   * report-card generation/eligibility and independent of the ranking view.
+   */
+  classRankings: ClassRankingPosition[]
+  /**
+   * Academic ranking entries used by the Ranking page and floating widget.
+   * They include every pupil on roll with real positions, totals and averages
+   * only when all active subjects have valid accepted assessment scores.
+   */
+  rankingEntries: RankingPupilBuild[]
+  rankingEligibleCount: number
+  /**
+   * Official academic class order produced by `rankClassPositions`. Empty when
+   * ranking is disabled, and independent of report-card calendar/attendance
+   * eligibility so missing next-term dates never block rankings.
+   */
+  rankingPositions: ClassRankingPosition[]
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -391,8 +433,44 @@ function fullName(pupil: ReportPupilRecord): string {
     .trim()
 }
 
-function dateString(value: string | null | undefined): string | null {
-  return value && value.trim() !== '' ? value : null
+function calendarFailuresFor(
+  data: ReportGenerationData,
+): EligibilityFailure[] {
+  const failures: EligibilityFailure[] = []
+  const closingDate = data.academicTerm.endsOn?.trim() ?? ''
+  const closingValid = isValidIsoDate(closingDate)
+
+  if (!closingValid) {
+    failures.push({
+      code: 'REPORT_CLOSING_DATE_INVALID',
+      message:
+        'The report closing date is unavailable because this term does not have a valid end date in the academic calendar. Ask the School Admin to correct the academic calendar configuration.',
+    })
+  }
+
+  const reopeningDate = data.nextTerm?.startsOn?.trim() ?? ''
+
+  if (!data.nextTerm) {
+    failures.push({
+      code: 'REPORT_REOPENING_DATE_MISSING',
+      message:
+        'The report reopening date is unavailable because the next academic term is not configured. Ask the School Admin to correct the academic calendar configuration.',
+    })
+  } else if (!isValidIsoDate(reopeningDate)) {
+    failures.push({
+      code: 'REPORT_REOPENING_DATE_INVALID',
+      message:
+        'The report reopening date is invalid because the next academic term does not have a valid start date. Ask the School Admin to correct the academic calendar configuration.',
+    })
+  } else if (closingValid && reopeningDate <= closingDate) {
+    failures.push({
+      code: 'REPORT_REOPENING_DATE_INVALID',
+      message:
+        'The report reopening date must be later than this term closing date. Ask the School Admin to correct the next term start date in the academic calendar.',
+    })
+  }
+
+  return failures
 }
 
 function attendanceFailure(
@@ -505,6 +583,13 @@ function fingerprintFor(
     },
     year: data.academicYear.id,
     term: data.academicTerm.id,
+    calendar: {
+      termStartsOn: data.academicTerm.startsOn,
+      termEndsOn: data.academicTerm.endsOn,
+      nextTermId: data.nextTerm?.id ?? null,
+      nextTermStartsOn: data.nextTerm?.startsOn ?? null,
+      nextTermEndsOn: data.nextTerm?.endsOn ?? null,
+    },
     class: data.class.id,
     pupil: pupil.id,
     name: fullName(pupil),
@@ -633,6 +718,7 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
   const subjectFailures = preparedSubjects
     .map((item) => item.failure)
     .filter((failure): failure is EligibilityFailure => failure !== null)
+  const calendarFailures = calendarFailuresFor(data)
 
   const gradingSchemeIds = [
     ...new Set(
@@ -674,6 +760,8 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
     {
       prepared: Map<string, PreparedScore>
       failures: EligibilityFailure[]
+      /** Academic-only failures used for class ranking eligibility. */
+      rankingFailures: EligibilityFailure[]
       totalCenti: number
     }
   >()
@@ -681,7 +769,11 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
   for (const pupil of data.pupils) {
     const scoreMap = scoresByPupil.get(pupil.id) ?? new Map()
     const prepared = new Map<string, PreparedScore>()
-    const failures: EligibilityFailure[] = [...subjectFailures]
+    const failures: EligibilityFailure[] = [
+      ...calendarFailures,
+      ...subjectFailures,
+    ]
+    const rankingFailures: EligibilityFailure[] = [...subjectFailures]
 
     if (mixedGrading) {
       failures.push(mixedGrading)
@@ -695,20 +787,24 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
       const score = scoreMap.get(item.subject.id)
 
       if (!score || score.finalScore === null) {
-        failures.push({
+        const failure: EligibilityFailure = {
           code: 'RESULT_MISSING',
           message: `${pupil.firstName} ${pupil.lastName} has no complete accepted score for ${item.subject.name}.`,
-        })
+        }
+        failures.push(failure)
+        rankingFailures.push(failure)
         continue
       }
 
       const centi = decimalToCenti(score.finalScore)
 
       if (centi === null) {
-        failures.push({
+        const failure: EligibilityFailure = {
           code: 'SCORE_INVALID',
           message: `${item.subject.name} has a non-numeric accepted score.`,
-        })
+        }
+        failures.push(failure)
+        rankingFailures.push(failure)
         continue
       }
 
@@ -719,14 +815,16 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
         : findGradeBand(grading.bands, score.finalScore)
 
       if (!band) {
-        failures.push({
+        const failure: EligibilityFailure = {
           code: earlyYears
             ? 'EARLY_YEARS_CLASSIFICATION_MISSING'
             : 'GRADE_NOT_FOUND',
           message: earlyYears
             ? `${item.subject.name} has no early-years performance classification.`
             : `${item.subject.name} score does not fall inside the stored grading scale.`,
-        })
+        }
+        failures.push(failure)
+        rankingFailures.push(failure)
         continue
       }
 
@@ -735,10 +833,12 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
         score.gradeLabel &&
         score.gradeLabel !== band.gradeLabel
       ) {
-        failures.push({
+        const failure: EligibilityFailure = {
           code: 'GRADE_SNAPSHOT_MISMATCH',
           message: `${item.subject.name} stored grade ${score.gradeLabel} does not match the stored grading scale (${band.gradeLabel}).`,
-        })
+        }
+        failures.push(failure)
+        rankingFailures.push(failure)
         continue
       }
 
@@ -783,9 +883,80 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
     preparedByPupil.set(pupil.id, {
       prepared,
       failures,
+      rankingFailures,
       totalCenti,
     })
   }
+
+  // Academic ranking eligibility is intentionally independent from report-card
+  // calendar dates, attendance inputs and print-scheme constraints. A pupil
+  // needs every active class subject to have an accepted result with a valid
+  // score; those are the same completeness rules used by the report snapshot.
+  const noAcademicResultsFailure: EligibilityFailure = {
+    code: 'RESULTS_INCOMPLETE',
+    message:
+      'No active class subjects with accepted assessment results are available for ranking.',
+  }
+
+  const rankingCandidates = data.pupils
+    .map((pupil) => {
+      const entry = preparedByPupil.get(pupil.id)
+      const academicallyComplete =
+        entry !== undefined &&
+        entry.rankingFailures.length === 0 &&
+        entry.prepared.size === preparedSubjects.length &&
+        preparedSubjects.length > 0
+
+      if (!academicallyComplete || !entry) {
+        return null
+      }
+
+      return {
+        pupilId: pupil.id,
+        name: fullName(pupil),
+        totalCenti: entry.totalCenti,
+        subjectCount: entry.prepared.size,
+      }
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null)
+
+  const rankingPositions = settings.rankingEnabled
+    ? rankClassPositions(rankingCandidates, settings.tiePolicy)
+    : []
+  const rankingRankById = new Map(
+    rankingPositions.map((item) => [item.pupilId, item.rank]),
+  )
+
+  const rankingEntries: RankingPupilBuild[] = data.pupils.map((pupil) => {
+    const entry = preparedByPupil.get(pupil.id)!
+    const eligible =
+      entry.rankingFailures.length === 0 &&
+      entry.prepared.size === preparedSubjects.length &&
+      preparedSubjects.length > 0
+    const subjectCount = entry.prepared.size
+    const failure = eligible
+      ? null
+      : (entry.rankingFailures[0] ??
+        (preparedSubjects.length === 0
+          ? noAcademicResultsFailure
+          : {
+              code: 'RESULTS_INCOMPLETE',
+              message: `${fullName(pupil)} does not have complete accepted assessment results for ranking.`,
+            }))
+
+    return {
+      pupil,
+      eligible,
+      failure,
+      position: eligible ? (rankingRankById.get(pupil.id) ?? null) : null,
+      total: eligible ? centiToNumber(entry.totalCenti).toFixed(2) : null,
+      average: eligible
+        ? centiToNumber(averageCenti(entry.totalCenti, subjectCount)).toFixed(2)
+        : null,
+      totalCenti: eligible ? entry.totalCenti : null,
+      subjectCount: eligible ? subjectCount : 0,
+    }
+  })
 
   const classRankCandidates = data.pupils
     .map((pupil) => {
@@ -811,13 +982,12 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
       (item): item is NonNullable<typeof item> => item !== null,
     )
 
-  const classRanks = settings.rankingEnabled
-    ? new Map(
-        rankClassPositions(classRankCandidates, settings.tiePolicy).map(
-          (item) => [item.pupilId, item.rank],
-        ),
-      )
-    : new Map<string, number>()
+  const classRankings = settings.rankingEnabled
+    ? rankClassPositions(classRankCandidates, settings.tiePolicy)
+    : []
+  const classRanks = new Map(
+    classRankings.map((item) => [item.pupilId, item.rank]),
+  )
 
   const subjectRanks = new Map<string, Map<string, number>>()
 
@@ -1018,10 +1188,8 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
           sequence: data.academicTerm.sequence,
         },
         document: {
-          closingDate: dateString(input?.closingDate ?? settings.closingDate),
-          reopeningDate: dateString(
-            input?.reopeningDate ?? settings.reopeningDate,
-          ),
+          closingDate: data.academicTerm.endsOn.trim(),
+          reopeningDate: data.nextTerm?.startsOn.trim() ?? null,
           headteacherLabel: settings.headteacherLabel,
           signatureObjectKey:
             data.school.signatureObjectKey ?? settings.signatureObjectKey,
@@ -1122,5 +1290,10 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
     subjects,
     builds,
     eligibleCount: builds.filter((build) => build.eligible).length,
+    classRankings,
+    rankingEntries,
+    rankingEligibleCount: rankingEntries.filter((entry) => entry.eligible)
+      .length,
+    rankingPositions,
   }
 }

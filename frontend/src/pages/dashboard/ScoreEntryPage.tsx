@@ -35,6 +35,7 @@ import {
   findPreviewBand,
   formatPercent,
   formatScore,
+  formatWholeNumber,
   positionDisplay,
   previewPupilResult,
   pupilName,
@@ -48,6 +49,7 @@ import { rankProvisionalPositions } from '../../assessment/positions'
 import {
   categoryRawTotal,
   isSubmissionLocked,
+  normalizeScoreInput,
   printableScore,
   registerReadiness,
   splitComponents,
@@ -82,16 +84,8 @@ function valuesFromView(view: ScoreEntryView): ScoreValues {
   return next
 }
 
-function normalizeScore(value: string | undefined): string | null {
-  if (value === undefined || value.trim() === '') {
-    return null
-  }
-
-  return value.trim()
-}
-
 function formatMark(value: number): string {
-  return Number.isInteger(value) ? String(value) : value.toFixed(2)
+  return formatWholeNumber(value)
 }
 
 function rowBackground(index: number, invalid: boolean): string {
@@ -490,7 +484,7 @@ export default function ScoreEntryPage() {
         pupilId: pupil.pupilId,
         scores: nextView.policy!.components.map((component) => ({
           componentId: component.id,
-          score: normalizeScore(pupil.scores[component.id]),
+          score: normalizeScoreInput(pupil.scores[component.id]),
         })),
       })),
     }
@@ -1175,7 +1169,7 @@ export default function ScoreEntryPage() {
                                   {invalid && check.message ? (
                                     <span
                                       id={errorId}
-                                      className="sr-only"
+                                      className="mt-0.5 block text-right text-[0.62rem] font-medium leading-tight text-red-700"
                                     >
                                       {check.message}
                                     </span>
@@ -1237,7 +1231,7 @@ export default function ScoreEntryPage() {
                                   {invalid && check.message ? (
                                     <span
                                       id={errorId}
-                                      className="sr-only"
+                                      className="mt-0.5 block text-right text-[0.62rem] font-medium leading-tight text-red-700"
                                     >
                                       {check.message}
                                     </span>

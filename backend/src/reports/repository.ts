@@ -221,6 +221,11 @@ export interface ReportPupilRecord {
   admissionNumber: string
   gender: string | null
   photoReference: string | null
+  /**
+   * Time the current profile photograph was stored. Used only to build the
+   * existing cache-busted private photo URL; the storage key is never exposed.
+   */
+  photoUpdatedAt?: Date | null
   status: string
   /**
    * When the pupil joined this class for the academic year. Used to reconstruct
@@ -267,6 +272,12 @@ export interface ReportGenerationData {
   school: ReportSchoolRecord
   academicYear: ReportYearRecord
   academicTerm: ReportTermRecord
+  /**
+   * The immediately following term in the school calendar. Its configured
+   * start date supplies the report reopening date; it is never invented from
+   * an offset or assumed to be a fourth term.
+   */
+  nextTerm?: ReportTermRecord | null
   class: ReportClassRecord
   settings: ReportSettingsRecord | null
   subjects: ReportSubjectRecord[]

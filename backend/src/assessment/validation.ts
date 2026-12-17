@@ -16,10 +16,39 @@ const decimalString = z
       ),
   )
 
-const optionalDecimalString = z
-  .union([decimalString, z.null()])
-  .optional()
-  .transform((value) => value ?? null)
+const scoreError =
+  'Enter a score from 0 upwards with at most two decimal places.'
+
+const optionalScoreString = z
+  .unknown()
+  .transform((value, ctx) => {
+    if (value === null || value === undefined) {
+      return null
+    }
+
+    if (typeof value !== 'string' && typeof value !== 'number') {
+      ctx.addIssue({ code: 'custom', message: scoreError })
+      return z.NEVER
+    }
+
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      ctx.addIssue({ code: 'custom', message: scoreError })
+      return z.NEVER
+    }
+
+    const text = (typeof value === 'number' ? String(value) : value).trim()
+
+    if (text === '') {
+      return null
+    }
+
+    if (!/^\d+(?:\.\d{1,2})?$/.test(text)) {
+      ctx.addIssue({ code: 'custom', message: scoreError })
+      return z.NEVER
+    }
+
+    return text
+  })
 
 const shortText = (max: number) =>
   z.string().trim().min(1, 'This field is required').max(max, `Must be ${max} characters or fewer`)
@@ -163,7 +192,7 @@ export const scoreEntryQuerySchema = z.object({
 const scoreSchema = z
   .object({
     componentId: uuid,
-    score: optionalDecimalString,
+    score: optionalScoreString,
   })
   .strict()
 

@@ -7,7 +7,7 @@ import type { ReportGenerationData } from '../src/reports/repository.js'
 import { buildReportPreview } from '../src/reports/preview-model.js'
 import { buildReportSet } from '../src/reports/snapshot.js'
 import { christmasPageDecorations, christmasPhotoHat } from '../src/reports/christmas.js'
-import { FOOTER_TEXT } from '../src/reports/display.js'
+import { FOOTER_TEXT, display } from '../src/reports/display.js'
 import { christmasPreviewPlan } from '../src/reports/pdf-christmas.js'
 import { standardPresentationMetrics } from '../src/reports/pdf-standard.js'
 import { MemoryStorageAdapter } from '../src/storage/storage.js'
@@ -90,8 +90,11 @@ describe('report preview model', () => {
       'TOTAL',
     ])
     expect(preview.summary[0]!.value).toBe(
-      snapshot.academic.aggregate.display,
+      display(snapshot.academic.aggregate.display),
     )
+    // The raw snapshot keeps its stored precision; only the display rounds.
+    expect(snapshot.academic.aggregate.display).toBe('264.00')
+    expect(preview.summary[0]!.value).toBe('264')
 
     expect(preview.remarks.map((box) => box.label)).toEqual([
       "TEACHER'S REMARKS",

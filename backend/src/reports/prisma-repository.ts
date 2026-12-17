@@ -842,58 +842,111 @@ export function createPrismaReportRepository(): ReportRepository {
         throw new HttpError(400, 'The selected class does not belong to this school')
       }
 
-      const [classSubjects, enrollments, settings] = await Promise.all([
-        prisma.classSubject.findMany({
-          where: {
-            schoolId: actor.schoolId,
-            classId: classroom.id,
-            isActive: true,
-            subject: { isArchived: false },
-          },
-          include: {
-            subject: { select: { id: true, name: true, code: true } },
-          },
-          orderBy: [
-            { sortOrder: 'asc' },
-            { subject: { name: 'asc' } },
-          ],
-        }),
-        prisma.pupilEnrollment.findMany({
-          where: {
-            schoolId: actor.schoolId,
-            academicYearId: year.id,
-            classId: classroom.id,
-            status: 'ACTIVE',
-            pupil: { status: 'ACTIVE' },
-          },
-          include: {
-            pupil: {
-              select: {
-                id: true,
-                firstName: true,
-                lastName: true,
-                otherNames: true,
-                admissionNumber: true,
-                gender: true,
-                photoReference: true,
-                status: true,
+      const [classSubjects, enrollments, settings, nextTermRow] =
+        await Promise.all([
+          prisma.classSubject.findMany({
+            where: {
+              schoolId: actor.schoolId,
+              classId: classroom.id,
+              isActive: true,
+              subject: { isArchived: false },
+            },
+            include: {
+              subject: { select: { id: true, name: true, code: true } },
+            },
+            orderBy: [
+              { sortOrder: 'asc' },
+              { subject: { name: 'asc' } },
+            ],
+          }),
+          prisma.pupilEnrollment.findMany({
+            where: {
+              schoolId: actor.schoolId,
+              academicYearId: year.id,
+              classId: classroom.id,
+              status: 'ACTIVE',
+              pupil: { status: 'ACTIVE' },
+            },
+            include: {
+              pupil: {
+                select: {
+                  id: true,
+                  firstName: true,
+                  lastName: true,
+                  otherNames: true,
+                  admissionNumber: true,
+                  gender: true,
+                  photoReference: true,
+                  photoUpdatedAt: true,
+                  status: true,
+                },
               },
             },
-          },
-          orderBy: [
-            { pupil: { lastName: 'asc' } },
-            { pupil: { firstName: 'asc' } },
-          ],
-        }),
-        prisma.reportSettings.findUnique({
-          where: {
-            schoolId_academicTermId: {
-              schoolId: actor.schoolId,
-              academicTermId: term.id,
+            orderBy: [
+              { pupil: { lastName: 'asc' } },
+              { pupil: { firstName: 'asc' } },
+            ],
+          }),
+          prisma.reportSettings.findUnique({
+            where: {
+              schoolId_academicTermId: {
+                schoolId: actor.schoolId,
+                academicTermId: term.id,
+              },
             },
-          },
-        }),
-      ])
+          }),
+          // The report reopening date comes from the configured next term:
+          // the next sequence within the same academic year, or Term 1 of the
+          // next academic year after a terminal term (never an assumed Term 4).
+          term.sequence < 3
+            ? prisma.academicTerm.findFirst({
+                where: {
+                  schoolId: actor.schoolId,
+                  academicYearId: year.id,
+                  sequence: term.sequence + 1,
+                },
+                orderBy: { startsOn: 'asc' },
+                select: {
+                  id: true,
+                  academicYearId: true,
+                  name: true,
+                  sequence: true,
+                  startsOn: true,
+                  endsOn: true,
+                },
+              })
+            : (async () => {
+                const nextYear = await prisma.academicYear.findFirst({
+                  where: {
+                    schoolId: actor.schoolId,
+                    startsOn: { gt: year.startsOn },
+                  },
+                  orderBy: [{ startsOn: 'asc' }, { id: 'asc' }],
+                  select: { id: true },
+                })
+
+                if (!nextYear) {
+                  return null
+                }
+
+                return prisma.academicTerm.findFirst({
+                  where: {
+                    schoolId: actor.schoolId,
+                    academicYearId: nextYear.id,
+                    sequence: 1,
+                  },
+                  orderBy: { startsOn: 'asc' },
+                  select: {
+                    id: true,
+                    academicYearId: true,
+                    name: true,
+                    sequence: true,
+                    startsOn: true,
+                    endsOn: true,
+                  },
+                })
+              })(),
+        ])
 
       const pupilIds = enrollments.map((enrollment) => enrollment.pupilId)
 
@@ -962,6 +1015,16 @@ export function createPrismaReportRepository(): ReportRepository {
           startsOn: dateOnly(term.startsOn) ?? '',
           endsOn: dateOnly(term.endsOn) ?? '',
         },
+        nextTerm: nextTermRow
+          ? {
+              id: nextTermRow.id,
+              academicYearId: nextTermRow.academicYearId,
+              name: nextTermRow.name,
+              sequence: nextTermRow.sequence,
+              startsOn: dateOnly(nextTermRow.startsOn) ?? '',
+              endsOn: dateOnly(nextTermRow.endsOn) ?? '',
+            }
+          : null,
         class: classroom,
         settings: settings ? mapSettings(settings) : null,
         subjects: classSubjects.map((classSubject) => ({
@@ -978,6 +1041,7 @@ export function createPrismaReportRepository(): ReportRepository {
           admissionNumber: enrollment.pupil.admissionNumber,
           gender: enrollment.pupil.gender,
           photoReference: enrollment.pupil.photoReference,
+          photoUpdatedAt: enrollment.pupil.photoUpdatedAt,
           status: enrollment.pupil.status,
           enrolledAt: enrollment.createdAt,
         })),

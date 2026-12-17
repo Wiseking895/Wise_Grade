@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { HttpError } from '../src/errors/http-error.js'
 import { ReportService } from '../src/reports/service.js'
 import { FOOTER_TEXT } from '../src/reports/display.js'
+import { REPORT_DATE_ORDER_MESSAGE } from '../src/reports/report-dates.js'
 import { MemoryStorageAdapter } from '../src/storage/storage.js'
 import type { ReportActor } from '../src/reports/repository.js'
 import { FakeReportRepository } from './helpers/fake-report-repository.js'
@@ -712,5 +713,246 @@ describe('bulk report collections', () => {
         audit,
       ),
     ).rejects.toMatchObject({ statusCode: 404 })
+  })
+})
+
+describe('report date order validation', () => {
+  const settingsBase = {
+    academicYearId: 'year-1',
+    academicTermId: 'term-1',
+  }
+  const inputBase = {
+    academicYearId: 'year-1',
+    academicTermId: 'term-1',
+    classId: 'class-1',
+    pupilId: 'pupil-ada',
+  }
+
+  it('rejects equal or earlier reopening dates when updating settings', async () => {
+    const { service } = setup()
+
+    await expect(
+      service.updateSettings(
+        admin,
+        {
+          ...settingsBase,
+          closingDate: '2026-09-15',
+          reopeningDate: '2026-09-15',
+        },
+        audit,
+      ),
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      message: REPORT_DATE_ORDER_MESSAGE,
+    })
+
+    await expect(
+      service.updateSettings(
+        admin,
+        {
+          ...settingsBase,
+          closingDate: '2026-09-16',
+          reopeningDate: '2026-09-15',
+        },
+        audit,
+      ),
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      message: REPORT_DATE_ORDER_MESSAGE,
+    })
+  })
+
+  it('merges omitted date fields with stored settings before validating', async () => {
+    const { service } = setup()
+
+    const saved = await service.updateSettings(
+      admin,
+      {
+        ...settingsBase,
+        closingDate: '2026-07-31',
+        reopeningDate: '2026-09-15',
+      },
+      audit,
+    )
+    expect(saved).toMatchObject({
+      closingDate: '2026-07-31',
+      reopeningDate: '2026-09-15',
+    })
+
+    await expect(
+      service.updateSettings(
+        admin,
+        { ...settingsBase, reopeningDate: '2026-07-31' },
+        audit,
+      ),
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      message: REPORT_DATE_ORDER_MESSAGE,
+    })
+
+    await expect(
+      service.updateSettings(
+        admin,
+        { ...settingsBase, closingDate: '2026-09-16' },
+        audit,
+      ),
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      message: REPORT_DATE_ORDER_MESSAGE,
+    })
+
+    const unchanged = await service.getSettings(admin, 'term-1')
+    expect(unchanged).toMatchObject({
+      closingDate: '2026-07-31',
+      reopeningDate: '2026-09-15',
+    })
+
+    const otherField = await service.updateSettings(
+      admin,
+      { ...settingsBase, headteacherLabel: 'HEAD TEACHER' },
+      audit,
+    )
+    expect(otherField).toMatchObject({
+      headteacherLabel: 'HEAD TEACHER',
+      closingDate: '2026-07-31',
+      reopeningDate: '2026-09-15',
+    })
+  })
+
+  it('rejects invalid date order when saving report inputs and respects stored dates', async () => {
+    const { service, repository } = setup()
+    repository.classTeacherAssignments.add(
+      'school-1:membership-teacher:class-1',
+    )
+
+    await expect(
+      service.upsertInput(
+        classTeacher,
+        {
+          ...inputBase,
+          closingDate: '2026-09-15',
+          reopeningDate: '2026-09-15',
+        },
+        audit,
+      ),
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      message: REPORT_DATE_ORDER_MESSAGE,
+    })
+
+    await expect(
+      service.upsertInput(
+        classTeacher,
+        {
+          ...inputBase,
+          closingDate: '2026-09-16',
+          reopeningDate: '2026-09-15',
+        },
+        audit,
+      ),
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      message: REPORT_DATE_ORDER_MESSAGE,
+    })
+    expect(repository.inputs.size).toBe(0)
+
+    const saved = await service.upsertInput(
+      classTeacher,
+      {
+        ...inputBase,
+        closingDate: '2026-07-31',
+        reopeningDate: '2026-09-15',
+      },
+      audit,
+    )
+    expect(saved).toMatchObject({
+      closingDate: '2026-07-31',
+      reopeningDate: '2026-09-15',
+    })
+
+    const remarks = await service.upsertInput(
+      classTeacher,
+      { ...inputBase, teacherRemarks: 'Updated remark.' },
+      audit,
+    )
+    expect(remarks).toMatchObject({
+      teacherRemarks: 'Updated remark.',
+      closingDate: '2026-07-31',
+      reopeningDate: '2026-09-15',
+    })
+
+    await expect(
+      service.upsertInput(
+        classTeacher,
+        { ...inputBase, reopeningDate: '2026-07-31' },
+        audit,
+      ),
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      message: REPORT_DATE_ORDER_MESSAGE,
+    })
+
+    await expect(
+      service.upsertInput(
+        classTeacher,
+        { ...inputBase, closingDate: '2026-09-16' },
+        audit,
+      ),
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      message: REPORT_DATE_ORDER_MESSAGE,
+    })
+
+    const [stored] = await repository.listInputs(admin, {
+      academicTermId: 'term-1',
+      classId: 'class-1',
+    })
+    expect(stored).toMatchObject({
+      closingDate: '2026-07-31',
+      reopeningDate: '2026-09-15',
+      teacherRemarks: 'Updated remark.',
+    })
+  })
+
+  it('surfaces missing calendar dates through eligibility and generation', async () => {
+    const { service, repository } = setup(
+      makeReportData({ nextTerm: null }),
+    )
+
+    const eligibility = await service.checkEligibility(admin, {
+      academicYearId: 'year-1',
+      academicTermId: 'term-1',
+      classId: 'class-1',
+    })
+
+    expect(eligibility.eligibleCount).toBe(0)
+    expect(eligibility.pupils).toHaveLength(3)
+    for (const pupil of eligibility.pupils) {
+      expect(pupil.eligible).toBe(false)
+      expect(pupil.failure?.code).toBe('REPORT_REOPENING_DATE_MISSING')
+    }
+
+    const generated = await service.generate(
+      admin,
+      {
+        academicYearId: 'year-1',
+        academicTermId: 'term-1',
+        classId: 'class-1',
+        scope: 'CLASS',
+      },
+      audit,
+    )
+
+    expect(generated.batch.status).toBe('FAILED')
+    expect(generated.batch.generatedCount).toBe(0)
+    expect(generated.results).toHaveLength(3)
+    expect(
+      generated.results.every(
+        (item) =>
+          item.status === 'FAILED' &&
+          item.failureCode === 'REPORT_REOPENING_DATE_MISSING',
+      ),
+    ).toBe(true)
+    expect(repository.versions.size).toBe(0)
   })
 })

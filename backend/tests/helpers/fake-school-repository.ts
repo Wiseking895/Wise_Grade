@@ -1038,10 +1038,10 @@ export class FakeSchoolRepository implements SchoolRepository {
   ): Promise<SchoolSessionSettings> {
     const profile = this.requireProfile(schoolId)
 
-    if (input.closingDate <= input.reopeningDate) {
+    if (input.closingDate >= input.reopeningDate) {
       throw new HttpError(
         400,
-        'The closing date must be later than the reopening date',
+        'The school closing date must be earlier than the school reopening date.',
       )
     }
 

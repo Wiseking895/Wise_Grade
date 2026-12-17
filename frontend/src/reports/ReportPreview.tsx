@@ -6,6 +6,10 @@ import {
   type ReactNode,
 } from 'react'
 import { createPortal } from 'react-dom'
+import {
+  placeSummaryText,
+  type SummaryTextMetrics,
+} from './summary-metrics'
 import type {
   ChristmasFigureKey,
   ReportPreviewAssetUrls,
@@ -559,6 +563,180 @@ function AcademicSection({
   )
 }
 
+function measureSummaryValueMetrics(
+  fontSizePt: number,
+  text: string,
+): SummaryTextMetrics | null {
+  if (typeof document === 'undefined') {
+    return null
+  }
+
+  const canvas = document.createElement('canvas')
+  const context = canvas.getContext('2d')
+  if (!context) {
+    return null
+  }
+
+  const fontSizePx = fontSizePt * PX_PER_PT
+  context.font = `700 ${fontSizePx}px "Report Noto Sans", "Noto Sans", "Segoe UI", sans-serif`
+  const measured = context.measureText(text)
+
+  if (
+    !Number.isFinite(measured.actualBoundingBoxLeft) ||
+    !Number.isFinite(measured.actualBoundingBoxRight) ||
+    !Number.isFinite(measured.actualBoundingBoxAscent) ||
+    !Number.isFinite(measured.actualBoundingBoxDescent)
+  ) {
+    return null
+  }
+
+  return {
+    actualBoundingBoxLeft: measured.actualBoundingBoxLeft,
+    actualBoundingBoxRight: measured.actualBoundingBoxRight,
+    actualBoundingBoxAscent: measured.actualBoundingBoxAscent,
+    actualBoundingBoxDescent: measured.actualBoundingBoxDescent,
+    fontBoundingBoxAscent: measured.fontBoundingBoxAscent,
+    fontBoundingBoxDescent: measured.fontBoundingBoxDescent,
+  }
+}
+
+function SummaryValue({
+  text,
+  fontSize,
+}: {
+  text: string
+  fontSize: number
+}) {
+  const valueRef = useRef<HTMLDivElement>(null)
+  const [box, setBox] = useState<{ width: number; height: number } | null>(null)
+  const [metrics, setMetrics] = useState<SummaryTextMetrics | null>(null)
+
+  useEffect(() => {
+    const element = valueRef.current
+    if (!element) {
+      return
+    }
+
+    const applyBox = (width: number, height: number) => {
+      if (!Number.isFinite(width) || !Number.isFinite(height)) {
+        return
+      }
+
+      setBox((current) =>
+        current &&
+        Math.abs(current.width - width) < 0.01 &&
+        Math.abs(current.height - height) < 0.01
+          ? current
+          : { width, height },
+      )
+    }
+
+    applyBox(element.clientWidth, element.clientHeight)
+
+    if (typeof ResizeObserver === 'undefined') {
+      const measure = () => applyBox(element.clientWidth, element.clientHeight)
+      window.addEventListener('resize', measure)
+      return () => window.removeEventListener('resize', measure)
+    }
+
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0]
+      if (!entry) {
+        return
+      }
+
+      applyBox(entry.contentRect.width, entry.contentRect.height)
+    })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    const measure = () => {
+      if (!cancelled) {
+        setMetrics(measureSummaryValueMetrics(fontSize, text))
+      }
+    }
+    const fonts =
+      typeof document !== 'undefined' && 'fonts' in document
+        ? document.fonts
+        : undefined
+    const fontSpec = `700 ${fontSize * PX_PER_PT}px "Report Noto Sans"`
+
+    measure()
+
+    if (!fonts) {
+      return () => {
+        cancelled = true
+      }
+    }
+
+    let fontsReady = false
+    void Promise.resolve(fonts.load(fontSpec, text))
+      .then(() => {
+        fontsReady = true
+        measure()
+      })
+      .catch(() => {
+        fontsReady = true
+        measure()
+      })
+    void fonts.ready.then(() => {
+      if (fontsReady) {
+        measure()
+      }
+    })
+    const onLoadingDone = () => measure()
+    fonts.addEventListener('loadingdone', onLoadingDone)
+
+    return () => {
+      cancelled = true
+      fonts.removeEventListener('loadingdone', onLoadingDone)
+    }
+  }, [fontSize, text])
+
+  const lineHeightPx = (fontSize + 1) * PX_PER_PT
+  const placement =
+    box && metrics
+      ? placeSummaryText({
+          boxWidth: box.width,
+          boxHeight: box.height,
+          fontSizePx: fontSize * PX_PER_PT,
+          lineHeightPx,
+          metrics,
+        })
+      : null
+
+  return (
+    <div
+      className="rc-summary-value"
+      ref={valueRef}
+      style={{ fontSize: pt(fontSize), lineHeight: pt(fontSize + 1) }}
+    >
+      <span
+        className="rc-summary-value-text"
+        style={
+          placement
+            ? {
+                left: `${placement.left}px`,
+                top: `${placement.top}px`,
+                lineHeight: `${placement.lineHeightPx}px`,
+              }
+            : {
+                left: '50%',
+                top: '50%',
+                transform: 'translate(-50%, -50%)',
+                lineHeight: `${lineHeightPx}px`,
+              }
+        }
+      >
+        {text}
+      </span>
+    </div>
+  )
+}
+
 function SummarySection({ data }: { data: ReportPreviewData }) {
   const { summary, metrics, theme } = data
   // Keep the navy title bar at least as tall as its label so AGGREGATE and
@@ -595,12 +773,7 @@ function SummarySection({ data }: { data: ReportPreviewData }) {
           >
             {cell.label}
           </div>
-          <div
-            className="rc-summary-value"
-            style={{ fontSize: pt(valueSize), lineHeight: pt(valueSize + 1) }}
-          >
-            {cell.value}
-          </div>
+          <SummaryValue text={cell.value} fontSize={valueSize} />
         </div>
       ))}
     </section>

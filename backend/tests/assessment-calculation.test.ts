@@ -3,6 +3,7 @@ import {
   calculatePupilResult,
   decimalToCenti,
   findGradeBand,
+  normalizeScoreForSaving,
   validateComponents,
   validateGradeBands,
   type ComponentDefinition,
@@ -13,6 +14,7 @@ import {
   earlyYearsPerformance,
   isEarlyYearsClass,
 } from '../src/assessment/early-years.js'
+import { saveDraftSchema } from '../src/assessment/validation.js'
 
 const EXAMPLE_COMPONENTS: ComponentDefinition[] = [
   {
@@ -662,5 +664,171 @@ describe('early-years performance classification', () => {
     expect(isEarlyYearsClass({ level: 'KINDERGARTEN' })).toBe(true)
     expect(isEarlyYearsClass({ level: 'BASIC' })).toBe(false)
     expect(isEarlyYearsClass({})).toBe(false)
+  })
+})
+
+describe('decimal score entry validation and rounding', () => {
+  const draft = (score: unknown) => ({
+    academicTermId: '11111111-1111-4111-8111-111111111111',
+    classId: '22222222-2222-4222-8222-222222222222',
+    subjectId: '33333333-3333-4333-8333-333333333333',
+    pupils: [
+      {
+        pupilId: '44444444-4444-4444-8444-444444444444',
+        scores: [
+          {
+            componentId: '55555555-5555-4555-8555-555555555555',
+            score,
+          },
+        ],
+      },
+    ],
+  })
+
+  it('accepts whole numbers, decimals, numeric input and blank optional scores', () => {
+    for (const score of [
+      '0',
+      '15',
+      ' 15 ',
+      15,
+      '12.5',
+      '12.49',
+      '14.0',
+      '0.01',
+      14.5,
+      null,
+      '',
+      '   ',
+    ]) {
+      expect(
+        saveDraftSchema.safeParse(draft(score)).success,
+        String(score),
+      ).toBe(true)
+    }
+
+    const decimal = saveDraftSchema.safeParse(draft(' 12.5 '))
+    expect(decimal.success).toBe(true)
+    if (decimal.success) {
+      expect(decimal.data.pupils[0]?.scores[0]?.score).toBe('12.5')
+    }
+
+    for (const blank of [null, '', '   ']) {
+      const parsed = saveDraftSchema.safeParse(draft(blank))
+      expect(parsed.success, String(blank)).toBe(true)
+      if (parsed.success) {
+        expect(parsed.data.pupils[0]?.scores[0]?.score).toBeNull()
+      }
+    }
+  })
+
+  it('rejects negative, non-finite, malformed and over-precise scores', () => {
+    for (const score of [
+      '-1',
+      -1,
+      'NaN',
+      NaN,
+      'Infinity',
+      Infinity,
+      -Infinity,
+      'abc',
+      '1e2',
+      '+5',
+      '14.755',
+      '12.',
+      '.5',
+    ]) {
+      const parsed = saveDraftSchema.safeParse(draft(score))
+
+      expect(parsed.success, String(score)).toBe(false)
+      if (!parsed.success) {
+        expect(parsed.error.issues[0]).toMatchObject({
+          path: ['pupils', 0, 'scores', 0, 'score'],
+          message:
+            'Enter a score from 0 upwards with at most two decimal places.',
+        })
+      }
+    }
+  })
+
+  it('rounds scores half-up to the nearest whole number for saving', () => {
+    const cases: Array<[string, string]> = [
+      ['12.1', '12'],
+      ['12.2', '12'],
+      ['12.4', '12'],
+      ['12.49', '12'],
+      ['12.5', '13'],
+      ['12.6', '13'],
+      ['12.8', '13'],
+      ['12.9', '13'],
+      ['12.99', '13'],
+      ['10.3', '10'],
+      ['10.5', '11'],
+      ['10.7', '11'],
+      ['15', '15'],
+      ['0', '0'],
+      ['0.5', '1'],
+    ]
+
+    for (const [input, expected] of cases) {
+      expect(normalizeScoreForSaving(input, '15.00'), input).toEqual({
+        ok: true,
+        score: expected,
+      })
+    }
+  })
+
+  it('validates the original score against the maximum before rounding', () => {
+    expect(normalizeScoreForSaving('15.4', '15.00')).toEqual({
+      ok: false,
+      reason: 'maximum',
+    })
+    expect(normalizeScoreForSaving('15.01', '15.00')).toEqual({
+      ok: false,
+      reason: 'maximum',
+    })
+    expect(normalizeScoreForSaving('14.5', '15.00')).toEqual({
+      ok: true,
+      score: '15',
+    })
+    expect(normalizeScoreForSaving('15', '15.00')).toEqual({
+      ok: true,
+      score: '15',
+    })
+    expect(normalizeScoreForSaving('-1', '15.00')).toEqual({
+      ok: false,
+      reason: 'invalid',
+    })
+  })
+
+  it('keeps legacy stored decimal marks calculable without rewriting them', () => {
+    const result = calculatePupilResult(
+      [
+        {
+          id: 'sba',
+          key: 'sba',
+          name: 'SBA',
+          category: 'SBA',
+          maximumScore: '100.00',
+          weightPercent: '30.00',
+        },
+        {
+          id: 'exam',
+          key: 'exam',
+          name: 'Exam',
+          category: 'EXAM',
+          maximumScore: '100.00',
+          weightPercent: '70.00',
+        },
+      ],
+      [
+        { componentId: 'sba', score: '79.86' },
+        { componentId: 'exam', score: '80.25' },
+      ],
+    )
+
+    expect(result.issues).toEqual([])
+    expect(result.sbaContribution).toBe(23.96)
+    expect(result.examContribution).toBe(56.18)
+    expect(result.finalScore).toBe(80.14)
   })
 })
