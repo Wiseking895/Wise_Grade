@@ -23,6 +23,7 @@ import {
   SelectField,
 } from '../../components/ui'
 import {
+  advancePlatformReportBatch,
   fetchPlatformReportPreview,
   generatePlatformReportBatch,
   getPlatformReportBatch,
@@ -41,6 +42,7 @@ import type {
   ReportReleaseOverview,
   ReportReleaseStatus,
   ReportReleaseVersionSummary,
+  ReportRequestAdvanceResult,
   ReportRequestClassSummary,
   ReportRequestDetail,
 } from '../../reports/types'
@@ -144,6 +146,17 @@ function isActiveProgress(status: ReportReleaseBatchSummary['progress']['status'
   return status === 'PENDING' || status === 'RUNNING'
 }
 
+function isRunnableRunningBatch(
+  batch: ReportReleaseBatchSummary,
+): boolean {
+  return (
+    batch.generationStatus === 'RUNNING' &&
+    batch.releaseStatus !== 'RELEASED' &&
+    batch.releaseStatus !== 'ON_HOLD' &&
+    batch.releaseStatus !== 'RETURNED'
+  )
+}
+
 function StatCard({
   label,
   value,
@@ -222,6 +235,9 @@ export default function PlatformReportsPage() {
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewError, setPreviewError] = useState<string | null>(null)
   const previewUrlRef = useRef<string | null>(null)
+  const advanceTimerRef = useRef<number | null>(null)
+  const advanceInFlightRef = useRef(false)
+  const runnableBatchesRef = useRef<ReportReleaseBatchSummary[]>([])
 
   const selectedSchool =
     schools.find((school) => school.id === schoolFilter) ?? null
@@ -321,6 +337,24 @@ export default function PlatformReportsPage() {
   // Poll persisted progress while any background generation job is active.
   // Polling is silent so the page keeps showing the last confirmed progress
   // instead of flashing a loading panel on every refresh.
+  const runnableBatches: ReportReleaseBatchSummary[] = []
+  const runnableIds = new Set<string>()
+
+  for (const batch of batches) {
+    if (isRunnableRunningBatch(batch) && !runnableIds.has(batch.id)) {
+      runnableBatches.push(batch)
+      runnableIds.add(batch.id)
+    }
+  }
+
+  if (detail && isRunnableRunningBatch(detail) && !runnableIds.has(detail.id)) {
+    runnableBatches.push(detail)
+  }
+
+  const runnableBatchIdsKey = runnableBatches
+    .map((batch) => batch.id)
+    .sort()
+    .join('|')
   const hasActiveRun =
     batches.some((batch) => isActiveProgress(batch.progress.status)) ||
     (detail ? isActiveProgress(detail.progress.status) : false)
@@ -334,6 +368,130 @@ export default function PlatformReportsPage() {
     }, 4000)
     return () => window.clearInterval(timer)
   }, [hasActiveRun, selectedBatchId, loadReference, loadBatches, loadDetail])
+
+  const applyAdvanceOutcome = useCallback(
+    (outcome: ReportRequestAdvanceResult) => {
+      setBatches((current) =>
+        current.map((batch) =>
+          batch.id === outcome.batch.id ? outcome.batch : batch,
+        ),
+      )
+      setDetail((current) =>
+        current && current.id === outcome.batch.id ? outcome.batch : current,
+      )
+    },
+    [],
+  )
+
+  // Keep the loop's latest candidate list fresh without restarting its timer
+  // on every progress refresh.
+  useEffect(() => {
+    runnableBatchesRef.current = runnableBatches
+  })
+
+  // Automatically continue an already-running batch by one bounded worker
+  // chunk per request. Chunks run sequentially (never overlapping), back off
+  // when a chunk makes no progress or a request fails, and stop as soon as no
+  // runnable RUNNING batch remains. Initial Generate/Retry still require the
+  // interactive reauthentication confirmation.
+  useEffect(() => {
+    if (!runnableBatchIdsKey) return
+    let cancelled = false
+    let attemptsWithoutProgress = 0
+
+    function schedule(delay: number) {
+      if (cancelled) return
+      advanceTimerRef.current = window.setTimeout(() => {
+        advanceTimerRef.current = null
+        void tick()
+      }, delay)
+    }
+
+    async function tick() {
+      if (cancelled) return
+      const target = runnableBatchesRef.current[0]
+      if (!target) return
+
+      if (advanceInFlightRef.current) {
+        schedule(250)
+        return
+      }
+
+      advanceInFlightRef.current = true
+      let outcome: ReportRequestAdvanceResult | null
+      try {
+        outcome = await advancePlatformReportBatch(target.id)
+      } catch (cause) {
+        outcome = null
+        if (!cancelled) {
+          setError(
+            cause instanceof Error
+              ? cause.message
+              : 'Could not continue report generation automatically.',
+          )
+        }
+      } finally {
+        advanceInFlightRef.current = false
+      }
+
+      if (cancelled) return
+
+      if (!outcome) {
+        attemptsWithoutProgress += 1
+        schedule(
+          Math.min(
+            30_000,
+            3_000 * 2 ** Math.min(4, attemptsWithoutProgress - 1),
+          ),
+        )
+        return
+      }
+
+      applyAdvanceOutcome(outcome)
+      const stillRunnable = isRunnableRunningBatch(outcome.batch)
+
+      if (outcome.processed > 0 || !stillRunnable) {
+        setError(null)
+      }
+
+      if (!stillRunnable || outcome.completed) {
+        void loadReference(true)
+      }
+
+      if (!stillRunnable) {
+        return
+      }
+
+      if (outcome.processed > 0 && outcome.hasMore) {
+        attemptsWithoutProgress = 0
+        schedule(200)
+        return
+      }
+
+      attemptsWithoutProgress += 1
+      if (attemptsWithoutProgress >= 3) {
+        setError(
+          'Report generation is not making progress. It will keep retrying automatically; try refreshing if this persists.',
+        )
+      }
+      schedule(
+        Math.min(
+          30_000,
+          3_000 * 2 ** Math.min(4, attemptsWithoutProgress - 1),
+        ),
+      )
+    }
+
+    void tick()
+
+    return () => {
+      cancelled = true
+      if (advanceTimerRef.current !== null) {
+        window.clearTimeout(advanceTimerRef.current)
+        advanceTimerRef.current = null
+      }
+    }
+  }, [applyAdvanceOutcome, loadReference, runnableBatchIdsKey])
 
   useEffect(
     () => () => {
@@ -962,9 +1120,9 @@ export default function PlatformReportsPage() {
           ) : detail.progress.status === 'RUNNING' ? (
             <p className="mt-4 flex items-center gap-2 text-sm font-semibold text-gradely-navy">
               <Clock3 aria-hidden="true" className="size-4" />
-              Generation is running in the background. Progress is persisted
-              after every pupil; this page refreshes automatically until the
-              request finishes.
+              Generation is running in the background. This page automatically
+              continues it in bounded chunks and refreshes after progress is
+              persisted until the request finishes.
             </p>
           ) : detail.failedCount > 0 ||
             detail.progress.status === 'PARTIALLY_FAILED' ||

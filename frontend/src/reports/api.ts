@@ -25,6 +25,7 @@ import type {
   ReportReleaseOverview,
   ReportReleaseStatus,
   ReportRequestActionResult,
+  ReportRequestAdvanceResult,
   ReportRequestClassSummary,
   ReportRequestDetail,
   ReportRequestResult,
@@ -622,6 +623,21 @@ export function generatePlatformReportBatch(
       method: 'POST',
       body: {},
       headers: reauthToken ? { 'X-Platform-Reauth': reauthToken } : undefined,
+    },
+  )
+}
+
+/**
+ * Advances an already-running background batch by one bounded worker chunk.
+ * This is the automatic continuation call; initial Generate/Retry still confirm
+ * identity, while chunk continuation needs no additional prompt.
+ */
+export function advancePlatformReportBatch(batchId: string) {
+  return apiRequest<ReportRequestAdvanceResult>(
+    `/api/platform/reports/batches/${batchId}/advance`,
+    {
+      method: 'POST',
+      body: {},
     },
   )
 }

@@ -396,6 +396,14 @@ export interface ReportRequestActionResult {
   results: GenerationItemResult[]
 }
 
+export interface ReportRequestAdvanceResult {
+  batch: ReportRequestDetail
+  results: GenerationItemResult[]
+  processed: number
+  hasMore: boolean
+  completed: boolean
+}
+
 export interface ReportReleaseOverview {
   totalGenerated: number
   generated: number

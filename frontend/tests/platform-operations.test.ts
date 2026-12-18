@@ -104,6 +104,26 @@ describe('platform operations privacy and honesty', () => {
     assert.match(page, /excluded/i)
   })
 
+  it('automatically continues RUNNING report batches in sequential chunks', async () => {
+    const page = await source(
+      '../src/pages/platform/PlatformReportsPage.tsx',
+    )
+    const api = await source('../src/reports/api.ts')
+
+    assert.match(api, /export function advancePlatformReportBatch/)
+    assert.match(
+      api,
+      /\/api\/platform\/reports\/batches\/\$\{batchId\}\/advance/,
+    )
+    assert.match(page, /advancePlatformReportBatch/)
+    assert.match(page, /advanceInFlightRef/)
+    assert.match(page, /attemptsWithoutProgress/)
+    assert.match(page, /generationStatus === 'RUNNING'/)
+    for (const blocked of ['RELEASED', 'ON_HOLD', 'RETURNED']) {
+      assert.match(page, new RegExp(`releaseStatus !== '${blocked}'`))
+    }
+  })
+
   it('keeps the Wise Grade branding and responsive shell', async () => {
     const layout = await source('../src/components/PlatformLayout.tsx')
 

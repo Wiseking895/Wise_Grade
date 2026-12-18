@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import type { RequestHandler } from 'express'
 import request from 'supertest'
 import { describe, expect, it, vi } from 'vitest'
 import { createApp } from '../src/app.js'
@@ -1518,6 +1519,357 @@ describe('durable report generation worker', () => {
     // The workflow service instance is unrelated to the app's internal worker
     // route; neither exposes an unauthenticated generation shortcut.
     expect(workflow).toBeInstanceOf(ReportWorkflowService)
+  })
+
+  it('advances a stalled RUNNING batch through the platform route without reauthentication or duplicate claims', async () => {
+    const calls: string[] = []
+    const runtime = createReportRuntime({
+      data: makeReportData({ pupils: makePupils(5) }),
+      renderPdf: async (snapshot, assets, options) => {
+        calls.push(snapshot.pupil.id)
+        return stubRenderPdf()(snapshot, assets, options)
+      },
+      worker: { concurrency: 1, batchSize: 2, timeBudgetMs: 60_000 },
+    })
+    const created = await runtime.createRequest()
+    const reportActor: ReportActor = {
+      schoolId: runtime.schoolId,
+      userId: PLATFORM_USER_ID,
+      membershipId: null,
+      role: 'PLATFORM_SUPER_ADMIN',
+    }
+    const claim = await runtime.reportService.claimBatchGeneration(
+      reportActor,
+      created.batch.id,
+      runtime.platformReleaseAudit,
+      'generate',
+    )
+    expect(claim.outcome).toBe('CLAIMED')
+
+    // Reproduce the production stalled row: RUNNING with zero progress and an
+    // old last-progress timestamp. No replacement batch exists.
+    const oldProgress = new Date('2020-01-01T00:00:00.000Z')
+    runtime.repository.batches.get(created.batch.id)!.updatedAt = oldProgress
+    for (const audit of runtime.repository.audits) {
+      if (audit.entityId === created.batch.id) {
+        audit.createdAt = oldProgress
+      }
+    }
+    const before = await runtime.releaseService.getPlatformBatch(
+      created.batch.id,
+    )
+    expect(before).toMatchObject({
+      generationStatus: 'RUNNING',
+      releaseStatus: 'APPROVED',
+      progress: {
+        status: 'RUNNING',
+        totalEligible: 5,
+        generated: 0,
+        remaining: 5,
+      },
+    })
+    expect(before.progress.lastProgressUpdate).toEqual(oldProgress)
+
+    const auth = new FakeAuthRepository()
+    const platformUser = await auth.createUser({
+      email: `report-advance-${Date.now()}@example.com`,
+      password: 'PlatformPassw0rd!',
+      firstName: 'Platform',
+      lastName: 'Supervisor',
+      isPlatformAdmin: true,
+    })
+    const platformToken = await auth.issueSessionFor(platformUser.id)
+    const schoolUser = await auth.createUser({
+      email: `report-advance-school-${Date.now()}@example.com`,
+      password: 'SchoolPassw0rd!',
+      firstName: 'School',
+      lastName: 'Admin',
+    })
+    await auth.addMembership(schoolUser.id, runtime.schoolId, 'SCHOOL_ADMIN')
+    const schoolToken = await auth.issueSessionFor(schoolUser.id)
+    let reauthChecks = 0
+    const requireReauth: RequestHandler = (_req, _res, next) => {
+      reauthChecks += 1
+      next(new Error('Advance must not require interactive reauthentication'))
+    }
+    const app = createApp({
+      authRepository: auth,
+      reportRepository: runtime.repository,
+      reportStorage: runtime.storage,
+      reportService: runtime.reportService,
+      reportReleaseRepository: runtime.releaseRepository,
+      reportReleaseService: runtime.releaseService,
+      reportWorkflowService: runtime.workflow,
+      reportWorkerService: runtime.workerService,
+      reportBatchLeaseStore: runtime.leaseStore,
+      allowedOrigins: [FRONTEND_ORIGIN],
+      platformReportRateLimits: {
+        requireReauth,
+        // Confirm continuation has its own budget and is not blocked by the
+        // single interactive Generate/Retry write allowance.
+        writeRateLimit: { windowMs: 60_000, max: 1 },
+        advanceRateLimit: { windowMs: 60_000, max: 10 },
+      },
+      calendarScheduler: {
+        async run() {
+          return { executed: false, reason: 'DISABLED' }
+        },
+      },
+      paymentProvider: new MockPaymentProvider({
+        webhookSecret: 'test-report-worker-webhook-secret',
+        maxSkewSeconds: 300,
+      }),
+    })
+    const advance = () =>
+      request(app)
+        .post(`/api/platform/reports/batches/${created.batch.id}/advance`)
+        .set('Origin', FRONTEND_ORIGIN)
+
+    const anonymous = await advance()
+    expect(anonymous.status).toBe(401)
+    const schoolAdmin = await advance().set(
+      'Cookie',
+      `${SESSION_COOKIE_NAME}=${schoolToken}`,
+    )
+    expect(schoolAdmin.status).toBe(403)
+    expect(calls).toHaveLength(0)
+
+    let response = await advance().set(
+      'Cookie',
+      `${SESSION_COOKIE_NAME}=${platformToken}`,
+    )
+    expect(response.status).toBe(200)
+    expect(response.body.data).toMatchObject({
+      results: [],
+      processed: 2,
+      hasMore: true,
+      completed: false,
+      batch: {
+        id: created.batch.id,
+        generationStatus: 'RUNNING',
+        releaseStatus: 'APPROVED',
+        progress: {
+          status: 'RUNNING',
+          totalEligible: 5,
+          generated: 2,
+          processing: 0,
+          remaining: 3,
+          failed: 0,
+          percentage: 40,
+        },
+      },
+    })
+    expect(
+      new Date(
+        response.body.data.batch.progress.lastProgressUpdate as string,
+      ).getTime(),
+    ).toBeGreaterThan(oldProgress.getTime())
+    expect(calls).toEqual(['pupil-0001', 'pupil-0002'])
+    expect(runtime.repository.versions.size).toBe(2)
+
+    for (let attempt = 0; attempt < 5 && response.body.data.hasMore; attempt += 1) {
+      response = await advance().set(
+        'Cookie',
+        `${SESSION_COOKIE_NAME}=${platformToken}`,
+      )
+      expect(response.status).toBe(200)
+    }
+
+    expect(response.body.data).toMatchObject({
+      results: [],
+      processed: 1,
+      hasMore: false,
+      completed: true,
+      batch: {
+        id: created.batch.id,
+        generationStatus: 'COMPLETED',
+        releaseStatus: 'RELEASED',
+        progress: {
+          status: 'COMPLETED',
+          totalEligible: 5,
+          generated: 5,
+          remaining: 0,
+          failed: 0,
+          percentage: 100,
+        },
+      },
+    })
+    expect(reauthChecks).toBe(0)
+    expect(calls).toEqual([
+      'pupil-0001',
+      'pupil-0002',
+      'pupil-0003',
+      'pupil-0004',
+      'pupil-0005',
+    ])
+    expect(runtime.repository.versions.size).toBe(5)
+    expect(
+      new Set([...runtime.repository.versions.values()].map((v) => v.id))
+        .size,
+    ).toBe(5)
+    expect(runtime.repository.batches.size).toBe(1)
+    expect(runtime.repository.batches.get(created.batch.id)).toMatchObject({
+      status: 'COMPLETED',
+      generatedCount: 5,
+      failedCount: 0,
+      releaseStatus: 'RELEASED',
+    })
+    expect(
+      runtime.repository.audits.filter(
+        (audit) =>
+          audit.entityId === created.batch.id &&
+          audit.action === 'REPORT_GENERATION_QUEUED',
+      ),
+    ).toHaveLength(1)
+
+    const terminal = await advance().set(
+      'Cookie',
+      `${SESSION_COOKIE_NAME}=${platformToken}`,
+    )
+    expect(terminal.status).toBe(200)
+    expect(terminal.body.data).toMatchObject({
+      results: [],
+      processed: 0,
+      hasMore: false,
+      completed: false,
+      batch: {
+        id: created.batch.id,
+        generationStatus: 'COMPLETED',
+        releaseStatus: 'RELEASED',
+      },
+    })
+    expect(calls).toHaveLength(5)
+  })
+
+  it('skips RELEASED, ON_HOLD and RETURNED batches even when a worker batchId is explicit', async () => {
+    for (const releaseStatus of ['RELEASED', 'ON_HOLD', 'RETURNED'] as const) {
+      const calls: string[] = []
+      const runtime = createReportRuntime({
+        data: makeReportData({ pupils: makePupils(2) }),
+        renderPdf: async (snapshot, assets, options) => {
+          calls.push(snapshot.pupil.id)
+          return stubRenderPdf()(snapshot, assets, options)
+        },
+        worker: { concurrency: 1, batchSize: 10, timeBudgetMs: 60_000 },
+      })
+      const created = await runtime.createRequest()
+      const reportActor: ReportActor = {
+        schoolId: runtime.schoolId,
+        userId: PLATFORM_USER_ID,
+        membershipId: null,
+        role: 'PLATFORM_SUPER_ADMIN',
+      }
+      await runtime.reportService.claimBatchGeneration(
+        reportActor,
+        created.batch.id,
+        runtime.platformReleaseAudit,
+        'generate',
+      )
+      runtime.repository.batches.get(created.batch.id)!.releaseStatus =
+        releaseStatus
+
+      const workerOutcome = await runtime.workerService.run({
+        batchId: created.batch.id,
+      })
+      expect(workerOutcome.results[0]).toMatchObject({
+        batchId: created.batch.id,
+        claimed: true,
+        processed: 0,
+        completed: false,
+        hasMore: false,
+        released: false,
+        status: 'RUNNING',
+      })
+
+      const advanceOutcome = await runtime.workflow.advance(
+        runtime.platformActor,
+        created.batch.id,
+        runtime.platformReleaseAudit,
+      )
+      expect(advanceOutcome).toMatchObject({
+        results: [],
+        processed: 0,
+        hasMore: false,
+        completed: false,
+        batch: {
+          id: created.batch.id,
+          generationStatus: 'RUNNING',
+          releaseStatus,
+        },
+      })
+      expect(calls).toHaveLength(0)
+      expect(runtime.repository.versions.size).toBe(0)
+      expect(runtime.releaseRepository.transitions).toHaveLength(0)
+      expect(
+        runtime.repository.batches.get(created.batch.id)!.status,
+      ).toBe('RUNNING')
+    }
+  })
+
+  it('normalises a legacy PENDING_PLATFORM_REVIEW running batch before advancing it', async () => {
+    const runtime = createReportRuntime({
+      data: makeReportData({ pupils: makePupils(2) }),
+      worker: { concurrency: 1, batchSize: 1, timeBudgetMs: 60_000 },
+    })
+    const created = await runtime.createRequest()
+    const reportActor: ReportActor = {
+      schoolId: runtime.schoolId,
+      userId: PLATFORM_USER_ID,
+      membershipId: null,
+      role: 'PLATFORM_SUPER_ADMIN',
+    }
+    await runtime.reportService.claimBatchGeneration(
+      reportActor,
+      created.batch.id,
+      runtime.platformReleaseAudit,
+      'generate',
+    )
+    runtime.repository.batches.get(created.batch.id)!.releaseStatus =
+      'PENDING_PLATFORM_REVIEW'
+
+    const outcome = await runtime.workflow.advance(
+      runtime.platformActor,
+      created.batch.id,
+      runtime.platformReleaseAudit,
+    )
+    expect(outcome).toMatchObject({
+      results: [],
+      processed: 1,
+      hasMore: true,
+      completed: false,
+      batch: {
+        id: created.batch.id,
+        generationStatus: 'RUNNING',
+        releaseStatus: 'APPROVED',
+        progress: {
+          status: 'RUNNING',
+          generated: 1,
+          remaining: 1,
+        },
+      },
+    })
+    expect(runtime.releaseRepository.transitions).toEqual([
+      expect.objectContaining({
+        action: 'REPORT_RELEASE_APPROVED',
+        next: 'APPROVED',
+      }),
+    ])
+    expect(runtime.repository.versions.size).toBe(1)
+
+    const finished = await runtime.workflow.advance(
+      runtime.platformActor,
+      created.batch.id,
+      runtime.platformReleaseAudit,
+    )
+    expect(finished).toMatchObject({
+      processed: 1,
+      hasMore: false,
+      completed: true,
+      batch: {
+        generationStatus: 'COMPLETED',
+        releaseStatus: 'RELEASED',
+      },
+    })
   })
 
   it('configures dedicated worker serverless routing and maxDuration before the catch-all', () => {

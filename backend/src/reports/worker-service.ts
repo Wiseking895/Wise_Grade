@@ -152,13 +152,17 @@ export class ReportWorkerService {
 
     try {
       const batch = await this.reports.getWorkerBatch(batchId)
+      const blockedRelease =
+        batch?.releaseStatus === 'RELEASED' ||
+        batch?.releaseStatus === 'ON_HOLD' ||
+        batch?.releaseStatus === 'RETURNED'
 
-      if (!batch || batch.status !== 'RUNNING') {
+      if (!batch || batch.status !== 'RUNNING' || blockedRelease) {
         result = {
           ...result,
           schoolId: batch?.schoolId ?? null,
           status: batch?.status ?? null,
-          hasMore: batch?.status === 'RUNNING',
+          hasMore: false,
         }
         return result
       }

@@ -32,6 +32,14 @@ export interface ReportRequestActionResult {
   results: GenerationItemResult[]
 }
 
+export interface ReportRequestAdvanceResult {
+  batch: ReportRequestDetail
+  results: GenerationItemResult[]
+  processed: number
+  hasMore: boolean
+  completed: boolean
+}
+
 export interface ReportRequestWorkflowOptions {
   reports: ReportService
   releases: ReportReleaseService
@@ -177,6 +185,79 @@ export class ReportWorkflowService {
     }
 
     return this.claimAndRun(actor, detail, audit, false)
+  }
+
+  /**
+   * Advances an already-RUNNING durable batch by one bounded worker chunk.
+   *
+   * This is the automatic continuation path for a batch whose previous worker
+   * invocation ended at the serverless time budget or was interrupted. It never
+   * creates a replacement batch, never re-claims a completed batch and never
+   * duplicates successful report versions. Legacy requests still queued for
+   * platform review are normalised exactly like Generate; terminal or blocked
+   * release states are a safe no-op.
+   */
+  async advance(
+    actor: PlatformReportActor,
+    batchId: string,
+    audit: ReportReleaseAuditContext,
+  ): Promise<ReportRequestAdvanceResult> {
+    let detail = await this.releases.getPlatformBatch(batchId)
+    const blocked =
+      detail.releaseStatus === 'RELEASED' ||
+      detail.releaseStatus === 'ON_HOLD' ||
+      detail.releaseStatus === 'RETURNED'
+
+    if (detail.generationStatus !== 'RUNNING' || blocked) {
+      return {
+        batch: await this.withClasses(detail),
+        results: [],
+        processed: 0,
+        hasMore: false,
+        completed: false,
+      }
+    }
+
+    if (detail.releaseStatus === 'PENDING_PLATFORM_REVIEW') {
+      detail = await this.releases.approveRequest(actor, batchId, audit)
+    }
+
+    if (!this.worker) {
+      return {
+        batch: await this.withClasses(detail),
+        results: [],
+        processed: 0,
+        hasMore: false,
+        completed: false,
+      }
+    }
+
+    const run = await this.worker.run({ batchId: detail.id, maxBatches: 1 })
+    const outcome =
+      run.results.find((item) => item.batchId === detail.id) ?? run.results[0]
+    let current = await this.releases.getPlatformBatch(detail.id)
+
+    if (
+      current.generationStatus === 'COMPLETED' &&
+      current.releaseStatus === 'APPROVED' &&
+      current.reportCount > 0
+    ) {
+      current = await this.releases.autoRelease(detail.id, audit)
+    }
+
+    const stillRunnable =
+      current.generationStatus === 'RUNNING' &&
+      current.releaseStatus !== 'RELEASED' &&
+      current.releaseStatus !== 'ON_HOLD' &&
+      current.releaseStatus !== 'RETURNED'
+
+    return {
+      batch: await this.withClasses(current),
+      results: [],
+      processed: outcome?.processed ?? 0,
+      hasMore: stillRunnable && Boolean(outcome?.hasMore),
+      completed: Boolean(outcome?.completed),
+    }
   }
 
   /**

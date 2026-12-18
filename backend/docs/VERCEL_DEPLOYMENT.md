@@ -383,6 +383,37 @@ curl --fail --silent --show-error \
 No permanent process is required. If a deployment deliberately disables the
 scheduler, set `CALENDAR_SCHEDULER_ENABLED=false` and remove the Cron entry.
 
+### Durable report-generation worker
+
+Platform Generate/Retry enters the lease-owned worker and processes one bounded
+chunk per request. The protected `GET|POST /api/internal/reports` endpoint uses
+the same fail-closed `Authorization: Bearer $CRON_SECRET` authentication as the
+other internal endpoints.
+
+While a platform super administrator keeps the Report requests page open, the
+dashboard automatically calls `POST /api/platform/reports/batches/:batchId/advance`
+sequentially for each runnable `RUNNING` batch, so an existing stalled batch
+resumes in place without creating a replacement batch or requiring another
+interactive confirmation.
+
+For unattended continuation after deploying the backend, an external poller can
+drive the protected endpoint until `hasMore` is false (never add a Vercel Cron
+more frequent than the project's plan allows):
+
+```bash
+BATCH_ID='<report-batch-id>'
+while true; do
+  RESPONSE=$(curl --fail --silent --show-error \
+    -X POST "https://<backend-origin>/api/internal/reports" \
+    -H "Authorization: Bearer $CRON_SECRET" \
+    -H "Content-Type: application/json" \
+    -d "{\"batchId\":\"$BATCH_ID\",\"maxBatches\":1}")
+  echo "$RESPONSE"
+  echo "$RESPONSE" | grep -q '"hasMore":true' || break
+  sleep 3
+done
+```
+
 ## 6. Deployment sequence
 
 1. Set the Neon pooled URL and all production variables in the existing

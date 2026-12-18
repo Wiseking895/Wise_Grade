@@ -29,6 +29,12 @@ import {
 
 export interface PlatformReportsRouterOptions {
   writeRateLimit?: { windowMs: number; max: number }
+  /**
+   * Separate budget for automatic continuation of RUNNING batches. A 473-pupil
+   * batch needs dozens of bounded chunks, so it must not be throttled by the
+   * interactive Generate/Retry write limit.
+   */
+  advanceRateLimit?: { windowMs: number; max: number }
   /** Best-effort platform notification sink. */
   notifier?: PlatformNotifier
   /** Reauthentication gate for release decisions. */
@@ -146,6 +152,13 @@ export function createPlatformReportsRouter(
     windowMs: options.writeRateLimit?.windowMs ?? 15 * 60 * 1000,
     max: options.writeRateLimit?.max ?? 60,
     scope: 'platform-report-release',
+    keyGenerator: actorKey,
+  }).middleware
+
+  const advanceLimiter = createRateLimiter({
+    windowMs: options.advanceRateLimit?.windowMs ?? 15 * 60 * 1000,
+    max: options.advanceRateLimit?.max ?? 600,
+    scope: 'platform-report-advance',
     keyGenerator: actorKey,
   }).middleware
 
@@ -281,6 +294,27 @@ export function createPlatformReportsRouter(
             `${outcome.batch.generatedCount}:${outcome.batch.failedCount}`,
           )
         }
+        res.status(200).json({ data: outcome })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  // Bounded automatic continuation for an already-RUNNING durable batch. The
+  // initial Generate/Retry confirm reauthentication with the interactive write
+  // limiter; subsequent chunks do not require another user confirmation and use
+  // their own generous limiter so a large batch can finish.
+  router.post(
+    '/batches/:batchId/advance',
+    advanceLimiter,
+    async (req, res, next) => {
+      try {
+        const outcome = await workflow.advance(
+          { userId: requireAuth(req).user.id },
+          routeParam(req, 'batchId'),
+          auditFromRequest(req),
+        )
         res.status(200).json({ data: outcome })
       } catch (error) {
         next(error)
