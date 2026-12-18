@@ -4,22 +4,21 @@
  * The value comes from `VITE_API_URL`, which Vite inlines into the bundle at
  * build time.
  *
- * Three deployment shapes are supported:
+ * Two deployment shapes are supported:
  *
- * - A direct backend origin (for example `https://api.example.com`). Requests
- *   are cross-site, so the API must allow the web origin through CORS and its
- *   session cookie must survive third-party-cookie blocking. This is why iOS
- *   Safari can reject the session even though login appeared to succeed.
- * - Same-origin proxy mode (`same-origin`, or no value in a production build).
- *   Requests go to `/api/...` on the page's own origin and the host rewrites
- *   them to the backend. The session cookie is then first-party and is not
- *   subject to Safari's cross-site cookie blocking.
- * - Localhost during development when no value is configured.
+ * - Production always uses same-origin proxy mode (`/api/...` on the page's own
+ *   origin, rewritten by `vercel.json` to the deployed backend). The session
+ *   cookie is first-party, so third-party-cookie blocking cannot drop it, and
+ *   the strict `connect-src 'self'` CSP remains intact. A legacy explicit
+ *   remote `VITE_API_URL` is validated but not allowed to override this.
+ * - Localhost during development uses `VITE_API_URL` when configured, or
+ *   `http://localhost:4000` by default, with Vite proxying `/api` when
+ *   same-origin mode is selected.
  *
  * Silently falling back to localhost in production would ship a client that can
- * never reach the API, so that case is impossible: production defaults to
- * same-origin, which either works through the configured host rewrite or fails
- * with a normal network error.
+ * never reach the API, so that case is impossible: production always resolves
+ * to the same-origin proxy, which either works through the configured host
+ * rewrite or fails with a normal network error.
  */
 
 export const LOCAL_API_URL = 'http://localhost:4000'
@@ -45,14 +44,14 @@ export interface ApiBaseUrlResolution {
 }
 
 /**
- * Validates and normalizes a configured API base URL.
+ * Validation and normalization of a configured API base URL.
  *
  * Development keeps a localhost default so `npm run dev` works with no
- * configuration. A production build with no value uses same-origin proxy mode:
- * every call is a relative `/api/...` request that the host must rewrite to the
- * backend. An explicit production origin must be HTTPS and not a loopback
- * address; those values are still validated as before so a direct-origin
- * deployment cannot silently point at a developer machine.
+ * configuration and accepts an explicit backend origin. Production always
+ * resolves to the same-origin `/api` proxy so the session cookie is first-party;
+ * an explicit production origin is only validated (HTTPS, non-loopback, origin
+ * only) and then ignored so an outdated `VITE_API_URL` cannot reintroduce
+ * cross-site auth or violate `connect-src 'self'`.
  */
 export function resolveApiBaseUrl(
   rawValue: string | undefined,
@@ -114,9 +113,14 @@ export function resolveApiBaseUrl(
     if (LOOPBACK_HOSTNAMES.has(url.hostname.toLowerCase())) {
       return {
         baseUrl: '',
-        error: `VITE_API_URL points at ${url.origin}, which is a local address and cannot be reached by deployed browsers. Configure the deployed backend origin.`,
+        error: `VITE_API_URL points at ${url.origin}, which is a local address and cannot be reached by deployed browsers.`,
       }
     }
+
+    // Never let a cross-origin build split the session cookie from the page.
+    // The frontend host rewrites /api to the backend, keeping cookies
+    // first-party and respecting the existing `connect-src 'self'` CSP.
+    return { baseUrl: SAME_ORIGIN_BASE_URL, error: null }
   }
 
   return { baseUrl: url.origin, error: null }
@@ -165,10 +169,14 @@ export function checkDeployableApiUrl(
       error: null,
       warning:
         `VITE_API_URL is ${url.origin}. This build can only reach a local ` +
-        'backend; set VITE_API_URL to the deployed HTTPS API origin before ' +
-        'deploying it.',
+        'backend; production builds always use the deployed same-origin /api proxy.',
     }
   }
 
-  return { error: null, warning: null }
+  return {
+    error: null,
+    warning:
+      `VITE_API_URL is ${url.origin}; production builds use the same-origin ` +
+      '/api proxy instead so session cookies stay first-party.',
+  }
 }

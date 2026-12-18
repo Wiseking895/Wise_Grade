@@ -1,6 +1,7 @@
 import { PrismaPg } from '@prisma/adapter-pg'
 import { env } from '../config/env.js'
 import { PrismaClient } from '../generated/prisma/client.js'
+import { normalizeDatabaseUrl } from './database-url.js'
 
 let prismaClient: PrismaClient | undefined
 
@@ -32,7 +33,7 @@ export function getPrismaClient(): PrismaClient {
 
   if (!prismaClient) {
     const adapter = new PrismaPg({
-      connectionString: env.DATABASE_URL,
+      connectionString: normalizeDatabaseUrl(env.DATABASE_URL),
       // Serverless instances are short-lived and Neon already multiplexes
       // connections. A small pool avoids exhausting the database while still
       // reusing connections across warm invocations of the same instance.

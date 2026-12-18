@@ -71,11 +71,11 @@ describe('API base URL resolution', () => {
     assert.match(resolved.error ?? '', /https/i)
   })
 
-  it('accepts a deployed HTTPS origin and strips a trailing slash', () => {
+  it('keeps production on the same-origin proxy even if a remote origin is configured', () => {
     const resolved = resolveApiBaseUrl('https://api.wise-grade.example/', true)
 
     assert.equal(resolved.error, null)
-    assert.equal(resolved.baseUrl, 'https://api.wise-grade.example')
+    assert.equal(resolved.baseUrl, '')
   })
 
   it('rejects paths, credentials and malformed values', () => {
@@ -151,11 +151,11 @@ describe('build-time API URL check', () => {
     assert.match(check.warning ?? '', /local backend/)
   })
 
-  it('accepts a deployed HTTPS API origin silently', () => {
+  it('warns but still selects same-origin for a legacy remote API origin', () => {
     const check = checkDeployableApiUrl('https://api.wise-grade.example')
 
     assert.equal(check.error, null)
-    assert.equal(check.warning, null)
+    assert.match(check.warning ?? '', /same-origin/i)
   })
 })
 

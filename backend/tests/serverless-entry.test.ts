@@ -180,22 +180,22 @@ describe('Vercel serverless entry point', () => {
 describe('session cookie attributes by environment', () => {
   const expiresAt = new Date('2026-11-17T12:00:00.000Z')
 
-  it('uses HttpOnly, Secure and SameSite=None in production for cross-site auth', () => {
+  it('uses HttpOnly, Secure and SameSite=Lax in production for same-origin auth', () => {
     expect(sessionCookieOptions(expiresAt, 'production')).toMatchObject({
       httpOnly: true,
       secure: true,
-      sameSite: 'none',
+      sameSite: 'lax',
       path: '/',
     })
     expect(subjectSessionCookieOptions(expiresAt, 'production')).toMatchObject({
       httpOnly: true,
       secure: true,
-      sameSite: 'none',
+      sameSite: 'lax',
     })
     expect(clearSessionCookieOptions('production')).toMatchObject({
       httpOnly: true,
       secure: true,
-      sameSite: 'none',
+      sameSite: 'lax',
     })
   })
 

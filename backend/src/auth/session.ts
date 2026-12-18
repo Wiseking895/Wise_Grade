@@ -33,15 +33,16 @@ export function printerSessionCookieOptions(
 }
 
 function sameSiteFor(nodeEnv: string): CookieOptions['sameSite'] {
-  // The explicit override exists so production can be tightened to `lax`
-  // after the same-origin `/api` deployment is verified. It is ignored only
-  // for local development when it would prevent an http://localhost cookie
-  // from being stored.
+  // Production uses the same-origin /api rewrite, so the session cookie is
+  // first-party and Lax is both sufficient and stricter than None. A legacy
+  // cross-origin deployment can opt into `none` explicitly via
+  // AUTH_COOKIE_SAMESITE. Local development uses http://localhost and therefore
+  // also uses Lax (Secure is disabled outside production).
   if (nodeEnv === 'production' && env.AUTH_COOKIE_SAMESITE) {
     return env.AUTH_COOKIE_SAMESITE
   }
 
-  return nodeEnv === 'production' ? 'none' : 'lax'
+  return 'lax'
 }
 
 function cookieOptions(expiresAt: Date, nodeEnv: string): CookieOptions {
@@ -50,11 +51,11 @@ function cookieOptions(expiresAt: Date, nodeEnv: string): CookieOptions {
   return {
     httpOnly: true,
     secure: isProduction,
-    // Production frontends often live on a different site than the API, which
-    // requires SameSite=None (and therefore Secure). Local development uses
-    // Lax because http://localhost is not a secure context. A host-only
-    // cookie (no Domain) is always used so the same-origin rewrite keeps the
-    // cookie first-party.
+    // Same-origin proxy deployments keep the session cookie first-party, so
+    // production defaults to SameSite=Lax. A legacy cross-site deployment must
+    // explicitly opt into SameSite=None (with Secure) via AUTH_COOKIE_SAMESITE.
+    // A host-only cookie (no Domain) is always used so both modes stay pinned
+    // to their own host.
     sameSite: sameSiteFor(nodeEnv),
     path: '/',
     expires: expiresAt,

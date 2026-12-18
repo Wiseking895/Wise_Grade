@@ -1,5 +1,6 @@
 import { defineConfig } from 'prisma/config'
 import { loadEnvFile, resolveEnvFile } from './src/config/env-file.js'
+import { normalizeDatabaseUrl } from './src/lib/database-url.js'
 
 // Explicit profile selection: .env (local) by default, or
 // GRADELY_ENV_FILE=.env.production.local for owner-approved production tooling.
@@ -37,7 +38,9 @@ function withConnectTimeout(url: string): string {
   return `${url}${url.includes('?') ? '&' : '?'}connect_timeout=30`
 }
 
-const resolvedDatabaseUrl = withConnectTimeout(selectedDatabaseUrl)
+const resolvedDatabaseUrl = withConnectTimeout(
+  normalizeDatabaseUrl(selectedDatabaseUrl),
+)
 
 // Refuse to let database-mutating Prisma commands silently fall back to the
 // placeholder. `migrate diff` is intentionally excluded because it is

@@ -37,12 +37,13 @@ Copy `.env.example` to `.env` for local development. `.env` is git-ignored.
 | -------------- | ----------------------- | -------------------------- |
 | `VITE_API_URL` | `http://localhost:4000` | Public (bundled in client) |
 
-`VITE_API_URL` is the backend origin only: scheme, host and optional port, with
-no trailing slash and no `/api` path. It is inlined at build time, so a deployed
-build must be created with the deployed API origin.
+`VITE_API_URL` is the local backend origin only: scheme + host + optional port,
+with no trailing slash and no `/api` path. Production builds always use the
+same-origin `/api` rewrite (first-party session cookies and strict CSP), ignoring
+any legacy remote value after validating it.
 
 - Local development falls back to `http://localhost:4000` when the variable is
-  absent.
+  absent, or proxies `/api` to the development backend with `same-origin`.
 - `npm run build` fails when `VITE_API_URL` is missing or malformed, and warns
   when it points at a local address.
 - A production bundle refuses to call a loopback API URL and renders a
@@ -53,8 +54,9 @@ On Vercel, set the variable in **Project → Settings → Environment Variables*
 the Production (and Preview) environments, then redeploy; environment variable
 changes are only applied by a new build.
 
-The production frontend at `https://wisegrade.app` is built with
-`VITE_API_URL=https://wisegradebackend.vercel.app`. After changing the value,
+The production frontend at `https://wisegrade.app` uses its `/api` rewrite to
+`https://wisegradebackend.vercel.app` (`vercel.json`), so the session cookie is
+first-party and works with the strict CSP. After changing the deployment,
 redeploy the frontend and make sure the backend's `CORS_ORIGINS`/`FRONTEND_URL`
 contain this exact frontend origin. See
 [`../backend/docs/VERCEL_DEPLOYMENT.md`](../backend/docs/VERCEL_DEPLOYMENT.md)

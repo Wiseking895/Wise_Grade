@@ -506,29 +506,29 @@ Expected: `200` with `data.executed` and, when it ran, a run summary.
 
 Sign in through the frontend and confirm:
 
-- The browser stores an `HttpOnly` cookie.
-- Production cookies are `Secure` and `SameSite=None`, which cross-site
-  credential auth requires.
-- `/api/auth/me` returns the signed-in user.
+- The browser stores a first-party `HttpOnly` cookie through the `/api` rewrite.
+- Production cookies are `Secure` and default to `SameSite=Lax` (first-party).
+  A legacy cross-site deployment can explicitly set `AUTH_COOKIE_SAMESITE=none`.
+- `/api/auth/me` returns the signed-in user after refresh.
 - A mutating request succeeds only with the frontend `Origin`.
 - Platform → Health shows scheduler history after the first Cron run.
 
 ## 8. Point the frontend at the backend
 
-The production frontend is `https://wisegrade.app` and is built with
-`VITE_API_URL=https://wisegradebackend.vercel.app`. To change or verify it:
+The production frontend is `https://wisegrade.app` and uses the same-origin
+`/api` rewrite in `frontend/vercel.json` to `https://wisegradebackend.vercel.app`.
+Production builds always use that same-origin proxy so session cookies are
+first-party and the strict `connect-src 'self'` CSP stays enabled; a legacy
+remote `VITE_API_URL` value is validated and ignored. To verify deployment:
 
-1. Copy the backend production URL. Use the origin only, no trailing slash,
-   no `/api`.
-2. In the frontend Vercel project, open **Settings → Environment Variables** and
-   set `VITE_API_URL` for **Production** (and each Preview that needs the API).
-3. Redeploy the frontend. Vite inlines the value at build time, so an existing
-   deployment will not pick it up.
-4. Confirm the backend `CORS_ORIGINS`/`FRONTEND_URL` still contain the exact
+1. Confirm `frontend/vercel.json` still rewrites `/api/:path*` to the backend
+   origin before the SPA fallback.
+2. Redeploy the frontend after any rewrite or backend URL change.
+3. Confirm the backend `CORS_ORIGINS`/`FRONTEND_URL` still contain the exact
    frontend origin. The current production origin is `https://wisegrade.app`;
    `https://www.wisegrade.app` is not allowed unless it is separately added.
-5. Open `https://wisegrade.app`, sign in and load a DB-backed page.
-6. If the frontend preview URL differs, add that exact origin to the backend
+4. Open `https://wisegrade.app`, sign in and load a DB-backed page.
+5. If the frontend preview URL differs, add that exact origin to the backend
    preview `CORS_ORIGINS`; wildcards are rejected.
 
 ## 9. Local production verification
