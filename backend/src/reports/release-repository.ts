@@ -16,7 +16,8 @@ export interface PlatformReportActor {
 }
 
 export interface ReportReleaseAuditContext {
-  actorUserId: string
+  /** Real platform user UUID, or null for background/system work. */
+  actorUserId: string | null
   actorMembershipId: string | null
   actorRole: string
   ipAddress?: string | null
@@ -92,6 +93,10 @@ export interface ReportReleaseBatchRecord {
   invoice: ReportReleaseInvoiceRecord | null
   versions: ReportReleaseVersionRecord[]
   failures: ReportReleaseFailureRecord[]
+  /** Latest persisted progress metadata, when available. */
+  processingCount?: number
+  totalEligible?: number
+  lastProgressUpdate?: Date | null
 }
 
 export interface ReportReleaseBatchFilter {

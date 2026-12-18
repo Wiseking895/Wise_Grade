@@ -13,6 +13,24 @@ export type ReportBatchStatus =
   | 'COMPLETED_WITH_FAILURES'
   | 'FAILED'
 export type GenerationOutcome = 'GENERATED' | 'SKIPPED' | 'FAILED'
+export type ReportProgressStatus =
+  | 'PENDING'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'PARTIALLY_FAILED'
+  | 'FAILED'
+
+export interface ReportReleaseProgress {
+  status: ReportProgressStatus
+  totalEligible: number
+  generated: number
+  processing: number
+  remaining: number
+  failed: number
+  skipped: number
+  percentage: number
+  lastProgressUpdate: string | null
+}
 export type ReportReleaseStatus =
   | 'GENERATED'
   | 'PENDING_PLATFORM_REVIEW'
@@ -314,6 +332,7 @@ export interface ReportReleaseBatchSummary {
   className: string | null
   scope: ReportGenerationScope
   generationStatus: ReportBatchStatus
+  progress: ReportReleaseProgress
   requestedPupilCount: number
   generatedCount: number
   skippedCount: number

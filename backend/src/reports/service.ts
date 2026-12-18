@@ -18,7 +18,9 @@ import type {
   ReportActor,
   ReportAssetRecord,
   ReportAuditContext,
+  ReportBatchClaimResult,
   ReportBatchDetail,
+  ReportBatchProgressUpdate,
   ReportBatchRecord,
   ReportCardRecord,
   ReportClassRecord,
@@ -27,6 +29,7 @@ import type {
   ReportInputRecord,
   ReportInputUpsert,
   ReportRepository,
+  ReportRunnableBatch,
   ReportSettingsInput,
   ReportSettingsRecord,
   ReportTiePolicy,
@@ -81,6 +84,21 @@ export interface GenerationItemResult {
 export interface GenerateReportsResult {
   batch: ReportBatchRecord
   results: GenerationItemResult[]
+}
+
+type ReportSetBuild = ReturnType<typeof buildReportSet>['builds'][number]
+
+export interface ReportWorkerTarget {
+  data: ReportGenerationData
+  build: ReportSetBuild
+}
+
+export interface ReportWorkerPlan {
+  totalEligible: number
+  targets: ReportWorkerTarget[]
+  generatedPupilIds: Set<string>
+  failedPupilIds: Set<string>
+  skippedPupilIds: Set<string>
 }
 
 export interface ReportEligibilityItem {
@@ -289,6 +307,11 @@ export class ReportService {
   private readonly storage: StorageAdapter
   private readonly renderPdf: NonNullable<ReportServiceOptions['renderPdf']>
   private readonly template: ReportTemplate
+  /**
+   * Static school mark/signature bytes reused across pupils in one warm worker
+   * invocation. Pupil photos are deliberately never cached.
+   */
+  private readonly workerStaticAssetCache = new Map<string, Buffer | null>()
 
   constructor(options: ReportServiceOptions) {
     this.repository = options.repository
@@ -1348,6 +1371,349 @@ export class ReportService {
   }
 
   /**
+   * Loads the durable worker plan for a claimed request. Versions, failure rows
+   * and skip audits are authoritative; creation-time enrollment timestamps
+   * reconstruct pupils not yet attempted, so an interrupted invocation resumes
+   * without dropping original pupils or adding later enrollments.
+   */
+  async loadWorkerPlan(
+    actor: ReportActor,
+    batch: ReportBatchDetail,
+  ): Promise<ReportWorkerPlan> {
+    const datasets = batch.classId
+      ? await this.loadClassDatasets(
+          actor,
+          batch.academicYearId,
+          batch.academicTermId,
+          [batch.classId],
+        )
+      : await this.loadTermDatasets(
+          actor,
+          batch.academicYearId,
+          batch.academicTermId,
+        )
+
+    this.assertSchoolIdentityComplete(datasets[0]!.school)
+
+    const builds = datasets.flatMap((data) =>
+      buildReportSet(data).builds.map((build) => ({ data, build })),
+    )
+    const skipEvents = await this.repository.listSkippedPupils(actor, batch.id)
+    const latestSkips = new Map<string, (typeof skipEvents)[number]>()
+    for (const event of skipEvents) {
+      const existing = latestSkips.get(event.pupilId)
+      if (!existing || event.recordedAt >= existing.recordedAt) {
+        latestSkips.set(event.pupilId, event)
+      }
+    }
+
+    const snapshot = this.requestPupilSnapshot(
+      batch,
+      builds,
+      new Set(skipEvents.map((event) => event.pupilId)),
+    )
+    const generatedPupilIds = new Set(
+      batch.versions.map((version) => version.pupilId),
+    )
+    const failedPupilIds = new Set(
+      batch.failures
+        .map((failure) => failure.pupilId)
+        .filter(
+          (pupilId): pupilId is string =>
+            Boolean(pupilId) && !generatedPupilIds.has(pupilId!),
+        ),
+    )
+    const skippedPupilIds = new Set<string>()
+
+    for (const { build } of builds) {
+      const pupilId = build.pupil.id
+      if (
+        !snapshot.has(pupilId) ||
+        generatedPupilIds.has(pupilId) ||
+        failedPupilIds.has(pupilId)
+      ) {
+        continue
+      }
+
+      const event = latestSkips.get(pupilId)
+      if (
+        event?.fingerprint &&
+        build.snapshot &&
+        event.fingerprint === build.snapshot.fingerprint
+      ) {
+        skippedPupilIds.add(pupilId)
+      }
+    }
+
+    const targets = builds.filter(({ build }) => {
+      const pupilId = build.pupil.id
+      return (
+        snapshot.has(pupilId) &&
+        !generatedPupilIds.has(pupilId) &&
+        !failedPupilIds.has(pupilId) &&
+        !skippedPupilIds.has(pupilId)
+      )
+    })
+
+    return {
+      totalEligible: snapshot.size,
+      targets,
+      generatedPupilIds,
+      failedPupilIds,
+      skippedPupilIds,
+    }
+  }
+
+  /**
+   * Processes one pupil inside a lease-owned worker invocation. Per-pupil
+   * rendering/storage failures become GENERATION_FAILED rows and do not abort
+   * the remaining pupils. Failure-row persistence itself propagates so the
+   * invocation stops with a resumable RUNNING batch instead of silently losing
+   * work.
+   */
+  async processWorkerPupil(
+    actor: ReportActor,
+    batch: ReportBatchDetail,
+    audit: ReportAuditContext,
+    target: ReportWorkerTarget,
+  ): Promise<GenerationItemResult> {
+    const { data, build } = target
+    const pupilName = fullName(build.pupil)
+
+    if (!build.eligible || !build.snapshot) {
+      const failure = build.failure ?? {
+        code: 'RESULTS_INCOMPLETE',
+        message: 'Required accepted results are incomplete.',
+      }
+
+      await this.repository.recordFailure(actor, {
+        batchId: batch.id,
+        academicYearId: batch.academicYearId,
+        academicTermId: batch.academicTermId,
+        classId: data.class.id,
+        pupilId: build.pupil.id,
+        code: failure.code,
+        message: failure.message,
+      })
+
+      return {
+        pupilId: build.pupil.id,
+        pupilName,
+        classId: data.class.id,
+        status: 'FAILED',
+        version: null,
+        failureCode: failure.code,
+        failureMessage: failure.message,
+      }
+    }
+
+    try {
+      const reusable = await this.findReusableFinalReport(
+        actor,
+        batch.academicTermId,
+        build.snapshot,
+        build.pupil.id,
+      )
+
+      if (reusable !== null) {
+        await this.repository.recordBatchEvent(
+          actor,
+          batch.id,
+          'REPORT_PUPIL_SKIPPED',
+          {
+            pupilId: build.pupil.id,
+            fingerprint: build.snapshot.fingerprint,
+            version: reusable,
+          },
+          audit,
+        )
+
+        return {
+          pupilId: build.pupil.id,
+          pupilName,
+          classId: data.class.id,
+          status: 'SKIPPED',
+          version: reusable,
+          failureCode: null,
+          failureMessage: null,
+        }
+      }
+
+      const versionId = randomUUID()
+      const assets = await this.loadAssets(build.snapshot, true)
+      const pdf = await this.render(build.snapshot, assets)
+      const storageKey = `schools/${actor.schoolId}/reports/${batch.academicTermId}/${build.pupil.id}/${versionId}.pdf`
+
+      await this.storage.putObject(storageKey, pdf.data, 'application/pdf')
+
+      try {
+        const saved = await this.repository.saveGeneratedReport(
+          actor,
+          {
+            versionId,
+            batchId: batch.id,
+            academicYearId: batch.academicYearId,
+            academicTermId: batch.academicTermId,
+            classId: data.class.id,
+            pupilId: build.pupil.id,
+            snapshot: build.snapshot,
+            storageKey,
+            checksum: pdf.checksum,
+            byteSize: pdf.byteSize,
+            pageCount: pdf.pageCount,
+          },
+          audit,
+        )
+
+        if (saved.id !== versionId) {
+          await this.storage.deleteObject(storageKey).catch(() => undefined)
+        }
+
+        return {
+          pupilId: build.pupil.id,
+          pupilName,
+          classId: data.class.id,
+          status: 'GENERATED',
+          version: saved.version,
+          failureCode: null,
+          failureMessage: null,
+        }
+      } catch (error) {
+        await this.storage.deleteObject(storageKey).catch(() => undefined)
+        throw error
+      }
+    } catch (error) {
+      const message = safeFailureMessage(error)
+
+      await this.repository.recordFailure(actor, {
+        batchId: batch.id,
+        academicYearId: batch.academicYearId,
+        academicTermId: batch.academicTermId,
+        classId: data.class.id,
+        pupilId: build.pupil.id,
+        code: 'GENERATION_FAILED',
+        message,
+      })
+
+      return {
+        pupilId: build.pupil.id,
+        pupilName,
+        classId: data.class.id,
+        status: 'FAILED',
+        version: null,
+        failureCode: 'GENERATION_FAILED',
+        failureMessage: message,
+      }
+    }
+  }
+
+  async claimBatchGeneration(
+    actor: ReportActor,
+    batchId: string,
+    audit: ReportAuditContext,
+    mode: 'generate' | 'retry',
+    requestedPupilCount?: number,
+  ): Promise<ReportBatchClaimResult> {
+    return this.repository.claimBatchGeneration(actor, batchId, {
+      mode,
+      audit,
+      requestedPupilCount,
+    })
+  }
+
+  async listRunnableBatches(limit = 10): Promise<ReportRunnableBatch[]> {
+    return this.repository.listRunnableBatches(limit)
+  }
+
+  async getWorkerBatch(batchId: string): Promise<ReportBatchDetail | null> {
+    return this.repository.getBatchForWorker(batchId)
+  }
+
+  async getWorkerAuditActor(batchId: string): Promise<string | null> {
+    return this.repository.getGenerationActor(batchId)
+  }
+
+  async updateWorkerProgress(
+    actor: ReportActor,
+    batchId: string,
+    progress: ReportBatchProgressUpdate,
+    audit: ReportAuditContext,
+  ): Promise<ReportBatchRecord> {
+    return this.repository.updateBatchProgress(
+      actor,
+      batchId,
+      progress,
+      audit,
+    )
+  }
+
+  async recordWorkerEvent(
+    actor: ReportActor,
+    batchId: string,
+    action: string,
+    metadata: Record<string, unknown> | undefined,
+    audit: ReportAuditContext,
+  ): Promise<void> {
+    return this.repository.recordBatchEvent(
+      actor,
+      batchId,
+      action,
+      metadata,
+      audit,
+    )
+  }
+
+  async completeWorkerBatch(
+    actor: ReportActor,
+    batchId: string,
+    audit: ReportAuditContext,
+    counts: {
+      generatedCount: number
+      skippedCount: number
+      failedCount: number
+      fatalError?: string | null
+    },
+  ): Promise<ReportBatchRecord> {
+    const fatalError = counts.fatalError ?? null
+    const status = fatalError
+      ? 'FAILED'
+      : counts.generatedCount + counts.skippedCount === 0 &&
+          counts.failedCount > 0
+        ? 'FAILED'
+        : counts.failedCount > 0
+          ? 'COMPLETED_WITH_FAILURES'
+          : 'COMPLETED'
+    const completed = await this.repository.completeBatch(actor, batchId, {
+      status,
+      generatedCount: counts.generatedCount,
+      skippedCount: counts.skippedCount,
+      failedCount: counts.failedCount,
+      fatalError,
+    })
+
+    await this.repository.recordBatchEvent(
+      actor,
+      batchId,
+      fatalError
+        ? 'REPORT_GENERATION_FAILED'
+        : status === 'FAILED'
+          ? 'REPORT_GENERATION_FAILED'
+          : status === 'COMPLETED_WITH_FAILURES'
+            ? 'REPORT_GENERATION_PARTIAL_FAILURE'
+            : 'REPORT_GENERATION_COMPLETED',
+      {
+        generatedCount: counts.generatedCount,
+        failedCount: counts.failedCount,
+        skippedCount: counts.skippedCount,
+        ...(fatalError ? { fatalError } : {}),
+      },
+      audit,
+    )
+
+    return completed
+  }
+
+  /**
    * Generates an existing request into the pupil snapshot it was created with.
    *
    * A pupil whose identical final report has already been released is counted
@@ -1573,26 +1939,11 @@ export class ReportService {
   private requestPupilSnapshot(
     batch: ReportBatchDetail,
     builds: Array<{
-      build: ReturnType<typeof buildReportSet>['builds'][number]
+      build: ReportSetBuild
     }>,
+    extraPupilIds: Set<string> = new Set(),
   ): Set<string> {
-    const recorded = new Set<string>()
-
-    for (const version of batch.versions) {
-      recorded.add(version.pupilId)
-    }
-
-    for (const failure of batch.failures) {
-      if (failure.pupilId) {
-        recorded.add(failure.pupilId)
-      }
-    }
-
-    if (recorded.size > 0) {
-      return recorded
-    }
-
-    const atCreation = new Set<string>()
+    const snapshot = new Set<string>()
 
     for (const { build } of builds) {
       const enrolledAt = build.pupil.enrolledAt
@@ -1601,11 +1952,25 @@ export class ReportService {
         !enrolledAt ||
         enrolledAt.getTime() <= batch.createdAt.getTime()
       ) {
-        atCreation.add(build.pupil.id)
+        snapshot.add(build.pupil.id)
       }
     }
 
-    return atCreation
+    for (const version of batch.versions) {
+      snapshot.add(version.pupilId)
+    }
+
+    for (const failure of batch.failures) {
+      if (failure.pupilId) {
+        snapshot.add(failure.pupilId)
+      }
+    }
+
+    for (const pupilId of extraPupilIds) {
+      snapshot.add(pupilId)
+    }
+
+    return snapshot
   }
 
   private async runIntoBatch(
@@ -2820,17 +3185,34 @@ export class ReportService {
 
   private async loadAssets(
     snapshot: ReportSnapshot,
+    cacheStatic = false,
   ): Promise<ReportPdfAssets> {
+    const readStatic = (key: string | null) =>
+      cacheStatic ? this.readCachedOptional(key) : this.readOptional(key)
     const [schoolLogo, emblem, crest, pupilPhoto, signature] =
       await Promise.all([
-        this.readOptional(snapshot.school.logoObjectKey ?? null),
-        this.readOptional(snapshot.school.emblemObjectKey ?? null),
-        this.readOptional(snapshot.school.crestObjectKey ?? null),
+        readStatic(snapshot.school.logoObjectKey ?? null),
+        readStatic(snapshot.school.emblemObjectKey ?? null),
+        readStatic(snapshot.school.crestObjectKey ?? null),
         this.readOptional(snapshot.pupil.photoObjectKey),
-        this.readOptional(snapshot.document.signatureObjectKey),
+        readStatic(snapshot.document.signatureObjectKey),
       ])
 
     return { schoolLogo, emblem, crest, pupilPhoto, signature }
+  }
+
+  private async readCachedOptional(key: string | null): Promise<Buffer | null> {
+    if (!key) {
+      return null
+    }
+
+    if (this.workerStaticAssetCache.has(key)) {
+      return this.workerStaticAssetCache.get(key) ?? null
+    }
+
+    const value = await this.readOptional(key)
+    this.workerStaticAssetCache.set(key, value)
+    return value
   }
 
   private assertSchoolIdentityComplete(school: {

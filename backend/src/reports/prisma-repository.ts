@@ -4,6 +4,7 @@ import type { Prisma } from '../generated/prisma/client.js'
 import type {
   ReportAssetRecord,
   ReportAuditContext,
+  ReportBatchClaimResult,
   ReportBatchDetail,
   ReportBatchRecord,
   ReportCardRecord,
@@ -13,7 +14,9 @@ import type {
   ReportInputRecord,
   ReportReleaseStatus,
   ReportRepository,
+  ReportRunnableBatch,
   ReportSettingsRecord,
+  ReportSkippedPupil,
   ReportVersionRecord,
 } from './repository.js'
 import { blocksNewTermRequest } from './request-guard.js'
@@ -216,6 +219,7 @@ export function mapReportBatch(row: {
   releasedAt: Date | null
   releasedByUserId: string | null
   createdAt: Date
+  updatedAt: Date
 }): ReportBatchRecord {
   return {
     id: row.id,
@@ -246,6 +250,7 @@ export function mapReportBatch(row: {
     releasedAt: row.releasedAt,
     releasedByUserId: row.releasedByUserId,
     createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
   }
 }
 
@@ -1285,12 +1290,12 @@ export function createPrismaReportRepository(): ReportRepository {
       }
     },
 
-    async recordBatchEvent(actor, batchId, action, metadata) {
+    async recordBatchEvent(actor, batchId, action, metadata, auditContext) {
       const prisma = getPrismaClient()
       await audit(
         prisma,
         actor.schoolId,
-        {
+        auditContext ?? {
           actorUserId: actor.userId,
           actorMembershipId: actor.membershipId,
         },
@@ -1299,6 +1304,309 @@ export function createPrismaReportRepository(): ReportRepository {
         batchId,
         metadata,
       )
+    },
+
+    async claimBatchGeneration(actor, batchId, input): Promise<ReportBatchClaimResult> {
+      const prisma = getPrismaClient()
+
+      return prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT "id" FROM "ReportGenerationBatch" WHERE "id" = CAST(${batchId} AS uuid) FOR UPDATE`
+        const row = await tx.reportGenerationBatch.findFirst({
+          where: { id: batchId, schoolId: actor.schoolId },
+        })
+
+        if (!row) {
+          throw new HttpError(404, 'Report generation batch not found')
+        }
+
+        if (row.status === 'RUNNING') {
+          return { outcome: 'ALREADY_RUNNING', batch: mapReportBatch(row) }
+        }
+
+        if (row.status === 'COMPLETED') {
+          if (input.mode === 'generate') {
+            return { outcome: 'ALREADY_COMPLETED', batch: mapReportBatch(row) }
+          }
+
+          throw new HttpError(
+            409,
+            'This request has already generated every required report.',
+          )
+        }
+
+        const mode = input.mode
+        let failedCount = row.failedCount
+
+        if (mode === 'retry') {
+          if (
+            row.status !== 'COMPLETED_WITH_FAILURES' &&
+            row.status !== 'FAILED'
+          ) {
+            throw new HttpError(
+              409,
+              'Only a request with failed reports can be retried.',
+            )
+          }
+
+          const retryable = await tx.reportGenerationFailure.findMany({
+            where: {
+              schoolId: actor.schoolId,
+              batchId,
+              code: 'GENERATION_FAILED',
+            },
+            select: { id: true, pupilId: true },
+          })
+
+          if (
+            retryable.length === 0 &&
+            !(row.status === 'FAILED' && row.fatalError)
+          ) {
+            throw new HttpError(
+              400,
+              'This request has no generation failures to retry. Correct the records and use Generate Reports to re-evaluate eligibility.',
+            )
+          }
+
+          await tx.reportGenerationFailure.deleteMany({
+            where: {
+              schoolId: actor.schoolId,
+              batchId,
+              code: 'GENERATION_FAILED',
+            },
+          })
+          const distinctPupils = new Set(
+            retryable
+              .map((failure) => failure.pupilId)
+              .filter((pupilId): pupilId is string => Boolean(pupilId)),
+          ).size
+          failedCount = Math.max(0, row.failedCount - distinctPupils)
+        } else {
+          if (
+            row.status !== 'PENDING' &&
+            row.status !== 'FAILED' &&
+            row.status !== 'COMPLETED_WITH_FAILURES'
+          ) {
+            throw new HttpError(
+              409,
+              'This request has already been generated and cannot be generated again.',
+            )
+          }
+
+          await tx.reportGenerationFailure.deleteMany({
+            where: { schoolId: actor.schoolId, batchId },
+          })
+          failedCount = 0
+        }
+
+        const now = new Date()
+        const updated = await tx.reportGenerationBatch.update({
+          where: { id: batchId },
+          data: {
+            status: 'RUNNING',
+            failedCount,
+            fatalError: null,
+            completedAt: null,
+            startedAt: row.startedAt ?? now,
+            ...(input.requestedPupilCount === undefined
+              ? {}
+              : { requestedPupilCount: input.requestedPupilCount }),
+          },
+        })
+
+        await audit(
+          tx,
+          actor.schoolId,
+          input.audit,
+          mode === 'retry'
+            ? 'REPORT_GENERATION_RETRIED'
+            : 'REPORT_GENERATION_QUEUED',
+          'ReportGenerationBatch',
+          batchId,
+          {
+            mode,
+            previousStatus: row.status,
+            requestedPupilCount: updated.requestedPupilCount,
+          },
+        )
+
+        return { outcome: 'CLAIMED', batch: mapReportBatch(updated) }
+      })
+    },
+
+    async updateBatchProgress(actor, batchId, progress, auditContext) {
+      const prisma = getPrismaClient()
+
+      return prisma.$transaction(async (tx) => {
+        const updated = await tx.reportGenerationBatch.update({
+          where: { id: batchId, schoolId: actor.schoolId },
+          data: {
+            generatedCount: progress.generatedCount,
+            skippedCount: progress.skippedCount,
+            failedCount: progress.failedCount,
+          },
+        })
+
+        await audit(
+          tx,
+          actor.schoolId,
+          auditContext ?? {
+            actorUserId: actor.userId,
+            actorMembershipId: actor.membershipId,
+          },
+          'REPORT_GENERATION_PROGRESS',
+          'ReportGenerationBatch',
+          batchId,
+          {
+            generatedCount: progress.generatedCount,
+            skippedCount: progress.skippedCount,
+            failedCount: progress.failedCount,
+            processingCount: progress.processingCount,
+            totalEligible: progress.totalEligible ?? updated.requestedPupilCount,
+            lastProgressUpdate: new Date().toISOString(),
+          },
+        )
+
+        return mapReportBatch(updated)
+      })
+    },
+
+    async listSkippedPupils(actor, batchId) {
+      const rows = await getPrismaClient().auditLog.findMany({
+        where: {
+          schoolId: actor.schoolId,
+          entityType: 'ReportGenerationBatch',
+          entityId: batchId,
+          action: 'REPORT_PUPIL_SKIPPED',
+        },
+        orderBy: { createdAt: 'asc' },
+      })
+
+      const skips: ReportSkippedPupil[] = []
+
+      for (const row of rows) {
+        const metadata =
+          typeof row.metadata === 'object' && row.metadata !== null
+            ? (row.metadata as Record<string, unknown>)
+            : {}
+        const pupilId = metadata.pupilId
+
+        if (typeof pupilId !== 'string') {
+          continue
+        }
+
+        skips.push({
+          pupilId,
+          fingerprint:
+            typeof metadata.fingerprint === 'string'
+              ? metadata.fingerprint
+              : null,
+          version:
+            typeof metadata.version === 'number' ? metadata.version : null,
+          recordedAt: row.createdAt,
+        })
+      }
+
+      return skips
+    },
+
+    async listRunnableBatches(limit) {
+      const rows = await getPrismaClient().reportGenerationBatch.findMany({
+        where: {
+          status: 'RUNNING',
+          releaseStatus: { notIn: ['RELEASED', 'ON_HOLD', 'RETURNED'] },
+        },
+        orderBy: { updatedAt: 'asc' },
+        take: Math.max(1, limit),
+        select: { id: true, schoolId: true },
+      })
+
+      return rows satisfies ReportRunnableBatch[]
+    },
+
+    async getBatchForWorker(batchId) {
+      const prisma = getPrismaClient()
+      const row = await prisma.reportGenerationBatch.findUnique({
+        where: { id: batchId },
+        include: {
+          class: { select: { name: true } },
+          academicTerm: { select: { name: true } },
+          failures: {
+            orderBy: [{ createdAt: 'asc' }],
+            include: {
+              pupil: {
+                select: {
+                  firstName: true,
+                  lastName: true,
+                  otherNames: true,
+                },
+              },
+            },
+          },
+          versions: {
+            orderBy: [{ generatedAt: 'desc' }],
+            include: {
+              reportCard: {
+                include: {
+                  pupil: {
+                    select: {
+                      firstName: true,
+                      lastName: true,
+                      otherNames: true,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      })
+
+      if (!row) {
+        return null
+      }
+
+      return {
+        ...mapReportBatch(row),
+        className: row.class?.name ?? null,
+        academicTermName: row.academicTerm.name,
+        failures: row.failures.map((failure) => ({
+          id: failure.id,
+          batchId: failure.batchId,
+          classId: failure.classId,
+          pupilId: failure.pupilId,
+          pupilName: failure.pupil ? fullName(failure.pupil) : null,
+          code: failure.code,
+          message: failure.message,
+          createdAt: failure.createdAt,
+        })),
+        versions: row.versions.map((version) => ({
+          id: version.id,
+          reportCardId: version.reportCardId,
+          pupilId: version.reportCard.pupilId,
+          pupilName: fullName(version.reportCard.pupil),
+          classId: version.reportCard.classId,
+          version: version.version,
+          generatedAt: version.generatedAt,
+          acceptedResultCount: acceptedSubmissionsFromSnapshot(
+            version.snapshot,
+          ),
+        })),
+      } satisfies ReportBatchDetail
+    },
+
+    async getGenerationActor(batchId) {
+      const row = await getPrismaClient().auditLog.findFirst({
+        where: {
+          entityType: 'ReportGenerationBatch',
+          entityId: batchId,
+          action: { in: ['REPORT_GENERATION_QUEUED', 'REPORT_GENERATION_RETRIED'] },
+          actorUserId: { not: null },
+        },
+        orderBy: { createdAt: 'desc' },
+        select: { actorUserId: true },
+      })
+
+      return row?.actorUserId ?? null
     },
 
     async deleteFailures(actor, batchId, pupilIds) {
@@ -1377,6 +1685,26 @@ export function createPrismaReportRepository(): ReportRepository {
       const prisma = getPrismaClient()
 
       return prisma.$transaction(async (tx) => {
+        // Idempotency per (batch, pupil): two workers or a resumed invocation
+        // can never create a second report version for the same pupil in one
+        // batch. The existing version is returned so the caller can clean up
+        // any orphaned upload it just made.
+        const lockKey = `report-version:${actor.schoolId}:${input.batchId}:${input.pupilId}`
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`
+
+        const existing = await tx.reportCardVersion.findFirst({
+          where: {
+            schoolId: actor.schoolId,
+            batchId: input.batchId,
+            reportCard: { pupilId: input.pupilId },
+          },
+          include: versionGeneratorInclude,
+        })
+
+        if (existing) {
+          return mapVersion(existing, generatorName(existing))
+        }
+
         const card = await tx.reportCard.upsert({
           where: {
             schoolId_academicTermId_pupilId: {

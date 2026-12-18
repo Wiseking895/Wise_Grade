@@ -199,10 +199,57 @@ async function invoiceForBatch(
   return mapInvoice(invoice)
 }
 
+async function progressMetadata(
+  prisma: Tx | ReturnType<typeof getPrismaClient>,
+  row: BatchRow,
+): Promise<{
+  processingCount: number
+  totalEligible: number | null
+  lastProgressUpdate: Date | null
+}> {
+  const audit = await prisma.auditLog.findFirst({
+    where: {
+      entityType: 'ReportGenerationBatch',
+      entityId: row.id,
+      action: {
+        in: [
+          'REPORT_GENERATION_QUEUED',
+          'REPORT_GENERATION_RETRIED',
+          'REPORT_GENERATION_PROGRESS',
+        ],
+      },
+    },
+    orderBy: { createdAt: 'desc' },
+    select: { metadata: true, createdAt: true },
+  })
+  const metadata =
+    typeof audit?.metadata === 'object' && audit.metadata !== null
+      ? (audit.metadata as Record<string, unknown>)
+      : {}
+  const processing =
+    typeof metadata.processingCount === 'number' &&
+    Number.isFinite(metadata.processingCount)
+      ? Math.max(0, metadata.processingCount)
+      : 0
+  const totalEligible =
+    typeof metadata.totalEligible === 'number' &&
+    Number.isFinite(metadata.totalEligible)
+      ? Math.max(0, Math.floor(metadata.totalEligible))
+      : null
+
+  return {
+    processingCount: processing,
+    totalEligible,
+    lastProgressUpdate: audit?.createdAt ?? row.updatedAt,
+  }
+}
+
 async function mapBatchRow(
   prisma: Tx | ReturnType<typeof getPrismaClient>,
   row: BatchRow,
 ): Promise<ReportReleaseBatchRecord> {
+  const progress = await progressMetadata(prisma, row)
+
   return {
     batch: mapReportBatch(row),
     schoolName: row.school.name,
@@ -226,6 +273,11 @@ async function mapBatchRow(
       code: failure.code,
       message: failure.message,
     })),
+    processingCount: progress.processingCount,
+    ...(progress.totalEligible === null
+      ? {}
+      : { totalEligible: progress.totalEligible }),
+    lastProgressUpdate: progress.lastProgressUpdate,
   }
 }
 

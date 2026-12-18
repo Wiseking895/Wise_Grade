@@ -259,15 +259,28 @@ export function createPlatformReportsRouter(
           routeParam(req, 'batchId'),
           auditFromRequest(req),
         )
-        await notifyBatch(
-          'REPORT_REQUEST_GENERATED',
-          outcome.batch.releaseStatus === 'RELEASED' ? 'SUCCESS' : 'WARNING',
-          outcome.batch.releaseStatus === 'RELEASED'
-            ? `Reports generated for ${outcome.batch.schoolName}`
-            : `Report generation needs attention for ${outcome.batch.schoolName}`,
-          outcome.batch,
-          `${outcome.batch.generatedCount}:${outcome.batch.failedCount}`,
-        )
+        if (
+          outcome.batch.generationStatus === 'RUNNING' ||
+          outcome.batch.generationStatus === 'PENDING'
+        ) {
+          await notifyBatch(
+            'REPORT_GENERATION_QUEUED',
+            'INFO',
+            `Report generation queued for ${outcome.batch.schoolName}`,
+            outcome.batch,
+            `queued`,
+          )
+        } else {
+          await notifyBatch(
+            'REPORT_REQUEST_GENERATED',
+            outcome.batch.releaseStatus === 'RELEASED' ? 'SUCCESS' : 'WARNING',
+            outcome.batch.releaseStatus === 'RELEASED'
+              ? `Reports generated for ${outcome.batch.schoolName}`
+              : `Report generation needs attention for ${outcome.batch.schoolName}`,
+            outcome.batch,
+            `${outcome.batch.generatedCount}:${outcome.batch.failedCount}`,
+          )
+        }
         res.status(200).json({ data: outcome })
       } catch (error) {
         next(error)
@@ -286,13 +299,26 @@ export function createPlatformReportsRouter(
           routeParam(req, 'batchId'),
           auditFromRequest(req),
         )
-        await notifyBatch(
-          'REPORT_GENERATION_RETRIED',
-          outcome.batch.releaseStatus === 'RELEASED' ? 'SUCCESS' : 'WARNING',
-          `Report generation retried for ${outcome.batch.schoolName}`,
-          outcome.batch,
-          `${outcome.batch.generatedCount}:${outcome.batch.failedCount}`,
-        )
+        if (
+          outcome.batch.generationStatus === 'RUNNING' ||
+          outcome.batch.generationStatus === 'PENDING'
+        ) {
+          await notifyBatch(
+            'REPORT_GENERATION_RETRIED',
+            'INFO',
+            `Report generation retry queued for ${outcome.batch.schoolName}`,
+            outcome.batch,
+            `retry-queued:${outcome.batch.generatedCount}:${outcome.batch.failedCount}`,
+          )
+        } else {
+          await notifyBatch(
+            'REPORT_GENERATION_RETRIED',
+            outcome.batch.releaseStatus === 'RELEASED' ? 'SUCCESS' : 'WARNING',
+            `Report generation retried for ${outcome.batch.schoolName}`,
+            outcome.batch,
+            `${outcome.batch.generatedCount}:${outcome.batch.failedCount}`,
+          )
+        }
         res.status(200).json({ data: outcome })
       } catch (error) {
         next(error)

@@ -1391,15 +1391,21 @@ describe('ReportWorkflowService orchestration', () => {
     ).rejects.toMatchObject({ statusCode: 409 })
   })
 
-  it('refuses to generate while another run is in progress', async () => {
-    const { workflow, releases } = workflowStubs()
+  it('returns the existing status when generate is clicked while a run is in progress', async () => {
+    const { workflow, reports, releases } = workflowStubs()
     releases.getPlatformBatch.mockResolvedValue(
       requestDetail({ releaseStatus: 'APPROVED', generationStatus: 'RUNNING' }),
     )
 
-    await expect(
-      workflow.generate(platformActor, 'batch-1', releaseAudit),
-    ).rejects.toMatchObject({ statusCode: 409 })
+    const outcome = await workflow.generate(
+      platformActor,
+      'batch-1',
+      releaseAudit,
+    )
+
+    expect(outcome.batch.generationStatus).toBe('RUNNING')
+    expect(outcome.results).toEqual([])
+    expect(reports.generateIntoBatch).not.toHaveBeenCalled()
   })
 
   it('refuses to generate a request without administrator acceptance', async () => {

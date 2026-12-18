@@ -5,8 +5,10 @@ import type {
   ReportAssetCreateInput,
   ReportAssetRecord,
   ReportAuditContext,
+  ReportBatchClaimResult,
   ReportBatchCreateInput,
   ReportBatchDetail,
+  ReportBatchProgressUpdate,
   ReportBatchRecord,
   ReportCardRecord,
   ReportClassRecord,
@@ -16,8 +18,10 @@ import type {
   ReportInputRecord,
   ReportInputUpsert,
   ReportRepository,
+  ReportRunnableBatch,
   ReportSettingsInput,
   ReportSettingsRecord,
+  ReportSkippedPupil,
   ReportVersionRecord,
   SaveGeneratedReportInput,
 } from '../../src/reports/repository.js'
@@ -86,6 +90,8 @@ export class FakeReportRepository implements ReportRepository {
     action: string
     entityId: string | null
     metadata?: Record<string, unknown>
+    actorUserId?: string | null
+    createdAt?: Date
   }> = []
 
   constructor(data: ReportGenerationData[] = []) {
@@ -440,12 +446,15 @@ export class FakeReportRepository implements ReportRepository {
       releasedAt: null,
       releasedByUserId: null,
       createdAt: new Date(),
+      updatedAt: new Date(),
     }
 
     this.batches.set(record.id, record)
     this.audits.push({
       action: input.auditAction ?? 'REPORT_BATCH_REQUESTED',
       entityId: record.id,
+      actorUserId: audit.actorUserId,
+      createdAt: new Date(),
     })
     void audit
     return record
@@ -499,6 +508,7 @@ export class FakeReportRepository implements ReportRepository {
 
     batch.status = 'RUNNING'
     batch.startedAt = new Date()
+    batch.updatedAt = new Date()
 
     if (requestedPupilCount !== undefined) {
       batch.requestedPupilCount = requestedPupilCount
@@ -510,6 +520,7 @@ export class FakeReportRepository implements ReportRepository {
     batchId: string,
     action: string,
     metadata?: Record<string, unknown>,
+    auditContext?: ReportAuditContext,
   ) {
     const batch = this.batches.get(batchId)
 
@@ -517,8 +528,256 @@ export class FakeReportRepository implements ReportRepository {
       throw new HttpError(404, 'Report generation batch not found')
     }
 
-    this.audits.push({ action, entityId: batchId })
-    void metadata
+    this.audits.push({
+      action,
+      entityId: batchId,
+      metadata,
+      actorUserId: auditContext?.actorUserId,
+      createdAt: new Date(),
+    })
+  }
+
+  async claimBatchGeneration(
+    actor: ReportActor,
+    batchId: string,
+    input: {
+      mode: 'generate' | 'retry'
+      audit: ReportAuditContext
+      requestedPupilCount?: number
+    },
+  ): Promise<ReportBatchClaimResult> {
+    const batch = this.batches.get(batchId)
+
+    if (!batch || batch.schoolId !== actor.schoolId) {
+      throw new HttpError(404, 'Report generation batch not found')
+    }
+
+    if (batch.status === 'RUNNING') {
+      return { outcome: 'ALREADY_RUNNING', batch }
+    }
+
+    if (batch.status === 'COMPLETED') {
+      if (input.mode === 'generate') {
+        return { outcome: 'ALREADY_COMPLETED', batch }
+      }
+      throw new HttpError(
+        409,
+        'This request has already generated every required report.',
+      )
+    }
+
+    const mode = input.mode
+    let failedCount = batch.failedCount
+
+    if (mode === 'retry') {
+      if (
+        batch.status !== 'COMPLETED_WITH_FAILURES' &&
+        batch.status !== 'FAILED'
+      ) {
+        throw new HttpError(
+          409,
+          'Only a request with failed reports can be retried.',
+        )
+      }
+
+      const retryable = this.failures.filter(
+        (failure) =>
+          failure.batchId === batchId && failure.code === 'GENERATION_FAILED',
+      )
+
+      if (
+        retryable.length === 0 &&
+        !(batch.status === 'FAILED' && batch.fatalError)
+      ) {
+        throw new HttpError(
+          400,
+          'This request has no generation failures to retry. Correct the records and use Generate Reports to re-evaluate eligibility.',
+        )
+      }
+
+      for (let index = this.failures.length - 1; index >= 0; index -= 1) {
+        const failure = this.failures[index]!
+        if (
+          failure.batchId === batchId &&
+          failure.code === 'GENERATION_FAILED'
+        ) {
+          this.failures.splice(index, 1)
+        }
+      }
+      const distinctPupils = new Set(
+        retryable
+          .map((failure) => failure.pupilId)
+          .filter((pupilId): pupilId is string => Boolean(pupilId)),
+      ).size
+      failedCount = Math.max(0, batch.failedCount - distinctPupils)
+    } else {
+      if (
+        batch.status !== 'PENDING' &&
+        batch.status !== 'FAILED' &&
+        batch.status !== 'COMPLETED_WITH_FAILURES'
+      ) {
+        throw new HttpError(
+          409,
+          'This request has already been generated and cannot be generated again.',
+        )
+      }
+
+      for (let index = this.failures.length - 1; index >= 0; index -= 1) {
+        if (this.failures[index]!.batchId === batchId) {
+          this.failures.splice(index, 1)
+        }
+      }
+      failedCount = 0
+    }
+
+    const previousStatus = batch.status
+    batch.status = 'RUNNING'
+    batch.failedCount = failedCount
+    batch.fatalError = null
+    batch.completedAt = null
+    batch.startedAt = batch.startedAt ?? new Date()
+    batch.updatedAt = new Date()
+
+    if (input.requestedPupilCount !== undefined) {
+      batch.requestedPupilCount = input.requestedPupilCount
+    }
+
+    this.audits.push({
+      action:
+        mode === 'retry'
+          ? 'REPORT_GENERATION_RETRIED'
+          : 'REPORT_GENERATION_QUEUED',
+      entityId: batchId,
+      metadata: {
+        mode,
+        previousStatus,
+        requestedPupilCount: batch.requestedPupilCount,
+      },
+      actorUserId: input.audit.actorUserId,
+      createdAt: new Date(),
+    })
+
+    return { outcome: 'CLAIMED', batch }
+  }
+
+  async updateBatchProgress(
+    actor: ReportActor,
+    batchId: string,
+    progress: ReportBatchProgressUpdate,
+    auditContext?: ReportAuditContext,
+  ) {
+    const batch = this.batches.get(batchId)
+
+    if (!batch || batch.schoolId !== actor.schoolId) {
+      throw new HttpError(404, 'Report generation batch not found')
+    }
+
+    batch.generatedCount = progress.generatedCount
+    batch.skippedCount = progress.skippedCount
+    batch.failedCount = progress.failedCount
+    batch.updatedAt = new Date()
+
+    this.audits.push({
+      action: 'REPORT_GENERATION_PROGRESS',
+      entityId: batchId,
+      metadata: {
+        generatedCount: progress.generatedCount,
+        skippedCount: progress.skippedCount,
+        failedCount: progress.failedCount,
+        processingCount: progress.processingCount,
+        totalEligible: progress.totalEligible ?? batch.requestedPupilCount,
+        lastProgressUpdate: new Date().toISOString(),
+      },
+      actorUserId: auditContext?.actorUserId,
+      createdAt: new Date(),
+    })
+
+    return batch
+  }
+
+  async listSkippedPupils(
+    actor: ReportActor,
+    batchId: string,
+  ): Promise<ReportSkippedPupil[]> {
+    const batch = this.batches.get(batchId)
+
+    if (!batch || batch.schoolId !== actor.schoolId) {
+      return []
+    }
+
+    const skips: ReportSkippedPupil[] = []
+
+    for (const audit of this.audits) {
+      if (
+        audit.action !== 'REPORT_PUPIL_SKIPPED' ||
+        audit.entityId !== batchId
+      ) {
+        continue
+      }
+      const metadata = audit.metadata ?? {}
+      if (typeof metadata.pupilId !== 'string') {
+        continue
+      }
+      skips.push({
+        pupilId: metadata.pupilId,
+        fingerprint:
+          typeof metadata.fingerprint === 'string'
+            ? metadata.fingerprint
+            : null,
+        version: typeof metadata.version === 'number' ? metadata.version : null,
+        recordedAt: audit.createdAt ?? new Date(),
+      })
+    }
+
+    return skips
+  }
+
+  async listRunnableBatches(limit: number): Promise<ReportRunnableBatch[]> {
+    return [...this.batches.values()]
+      .filter(
+        (batch) =>
+          batch.status === 'RUNNING' &&
+          batch.releaseStatus !== 'RELEASED' &&
+          batch.releaseStatus !== 'ON_HOLD' &&
+          batch.releaseStatus !== 'RETURNED',
+      )
+      .sort((a, b) => a.updatedAt.getTime() - b.updatedAt.getTime())
+      .slice(0, limit)
+      .map((batch) => ({ id: batch.id, schoolId: batch.schoolId }))
+  }
+
+  async getBatchForWorker(batchId: string): Promise<ReportBatchDetail | null> {
+    const batch = this.batches.get(batchId)
+
+    if (!batch) {
+      return null
+    }
+
+    return this.getBatch(
+      {
+        schoolId: batch.schoolId,
+        userId: '',
+        membershipId: null,
+        role: 'PLATFORM_SUPER_ADMIN',
+      },
+      batchId,
+    )
+  }
+
+  async getGenerationActor(batchId: string): Promise<string | null> {
+    for (let index = this.audits.length - 1; index >= 0; index -= 1) {
+      const audit = this.audits[index]!
+      if (
+        audit.entityId === batchId &&
+        (audit.action === 'REPORT_GENERATION_QUEUED' ||
+          audit.action === 'REPORT_GENERATION_RETRIED') &&
+        audit.actorUserId
+      ) {
+        return audit.actorUserId
+      }
+    }
+
+    return null
   }
 
   async deleteFailures(
@@ -577,6 +836,7 @@ export class FakeReportRepository implements ReportRepository {
     batch.failedCount = result.failedCount
     batch.fatalError = result.fatalError ?? null
     batch.completedAt = new Date()
+    batch.updatedAt = new Date()
 
     return batch
   }
@@ -615,6 +875,20 @@ export class FakeReportRepository implements ReportRepository {
     input: SaveGeneratedReportInput,
     audit: ReportAuditContext,
   ) {
+    const existing = [...this.versions.values()].find((version) => {
+      if (version.batchId !== input.batchId) {
+        return false
+      }
+      const existingCard = [...this.cards.values()].find(
+        (item) => item.id === version.reportCardId,
+      )
+      return existingCard?.pupilId === input.pupilId
+    })
+
+    if (existing) {
+      return this.withReleaseStatus(existing)
+    }
+
     const cardKey = key(actor.schoolId, input.academicTermId, input.pupilId)
     const data = this.findData(actor.schoolId, input.classId)
     const pupil = data?.pupils.find((item) => item.id === input.pupilId)

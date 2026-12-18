@@ -2,6 +2,7 @@ import type {
   ReportAggregatePolicy,
   ReportBatchStatus,
   ReportGenerationScope,
+  ReportProgressStatus,
   ReportReleaseStatus,
   ReportTiePolicy,
 } from './types'
@@ -12,6 +13,30 @@ export const BATCH_STATUS_LABELS: Record<ReportBatchStatus, string> = {
   COMPLETED: 'Completed',
   COMPLETED_WITH_FAILURES: 'Completed with failures',
   FAILED: 'Failed',
+}
+
+export const PROGRESS_STATUS_LABELS: Record<ReportProgressStatus, string> = {
+  PENDING: 'Pending',
+  RUNNING: 'Running',
+  COMPLETED: 'Completed',
+  PARTIALLY_FAILED: 'Partially failed',
+  FAILED: 'Failed',
+}
+
+export function progressTone(
+  status: ReportProgressStatus,
+): 'neutral' | 'success' | 'warning' | 'info' {
+  switch (status) {
+    case 'COMPLETED':
+      return 'success'
+    case 'PARTIALLY_FAILED':
+    case 'FAILED':
+      return 'warning'
+    case 'RUNNING':
+      return 'info'
+    default:
+      return 'neutral'
+  }
 }
 
 export function batchTone(

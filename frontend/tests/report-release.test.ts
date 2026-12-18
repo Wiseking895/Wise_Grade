@@ -10,14 +10,17 @@ import {
 } from '../src/reports/release-logic.ts'
 import {
   BATCH_STATUS_LABELS,
+  PROGRESS_STATUS_LABELS,
   RELEASE_STATUS_DESCRIPTIONS,
   RELEASE_STATUS_LABELS,
   RELEASE_STATUS_SHORT_LABELS,
   batchTone,
+  progressTone,
   releaseTone,
 } from '../src/reports/labels.ts'
 import type {
   ReportBatchStatus,
+  ReportProgressStatus,
   ReportReleaseBatchSummary,
   ReportReleaseStatus,
 } from '../src/reports/types.ts'
@@ -47,6 +50,17 @@ function releaseBatch(
     className: 'Basic 5',
     scope: 'CLASS',
     generationStatus: 'COMPLETED',
+    progress: {
+      status: 'COMPLETED',
+      totalEligible: 1,
+      generated: 1,
+      processing: 0,
+      remaining: 0,
+      failed: 0,
+      skipped: 0,
+      percentage: 100,
+      lastProgressUpdate: '2026-11-01T10:01:00.000Z',
+    },
     requestedPupilCount: 1,
     generatedCount: 1,
     skippedCount: 0,
@@ -204,5 +218,22 @@ describe('release labels and tones', () => {
     assert.equal(batchTone('FAILED'), 'warning')
     assert.equal(batchTone('RUNNING'), 'info')
     assert.equal(batchTone('PENDING'), 'neutral')
+  })
+
+  it('labels and tones every persisted progress state', () => {
+    const statuses = Object.keys(PROGRESS_STATUS_LABELS) as ReportProgressStatus[]
+    assert.deepEqual(statuses.sort(), [
+      'COMPLETED',
+      'FAILED',
+      'PARTIALLY_FAILED',
+      'PENDING',
+      'RUNNING',
+    ])
+    assert.equal(progressTone('COMPLETED'), 'success')
+    assert.equal(progressTone('PARTIALLY_FAILED'), 'warning')
+    assert.equal(progressTone('FAILED'), 'warning')
+    assert.equal(progressTone('RUNNING'), 'info')
+    assert.equal(progressTone('PENDING'), 'neutral')
+    assert.equal(PROGRESS_STATUS_LABELS.PARTIALLY_FAILED, 'Partially failed')
   })
 })

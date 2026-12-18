@@ -14,6 +14,25 @@ import type {
 } from './release-repository.js'
 import type { ReportReleaseStatus } from './repository.js'
 
+export type ReportProgressStatus =
+  | 'PENDING'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'PARTIALLY_FAILED'
+  | 'FAILED'
+
+export interface ReportReleaseProgress {
+  status: ReportProgressStatus
+  totalEligible: number
+  generated: number
+  processing: number
+  remaining: number
+  failed: number
+  skipped: number
+  percentage: number
+  lastProgressUpdate: Date | null
+}
+
 export interface ReportReleaseBatchSummary {
   id: string
   schoolId: string
@@ -26,6 +45,7 @@ export interface ReportReleaseBatchSummary {
   className: string | null
   scope: string
   generationStatus: string
+  progress: ReportReleaseProgress
   requestedPupilCount: number
   generatedCount: number
   skippedCount: number
@@ -123,6 +143,27 @@ function snapshotSubjectCount(snapshot: unknown): number {
 
   return snapshot.academic.subjects.length
 }
+
+function progressStatusFor(
+  status: ReportBatchRecordStatus,
+): ReportProgressStatus {
+  switch (status) {
+    case 'COMPLETED_WITH_FAILURES':
+      return 'PARTIALLY_FAILED'
+    case 'PENDING':
+    case 'RUNNING':
+    case 'COMPLETED':
+    case 'FAILED':
+      return status
+  }
+}
+
+type ReportBatchRecordStatus =
+  | 'PENDING'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'COMPLETED_WITH_FAILURES'
+  | 'FAILED'
 
 function reasonForIssues(issues: ReportReleaseEligibilityIssue[]): string {
   return issues.map((issue) => issue.message).join(' ')
@@ -738,6 +779,96 @@ export class ReportReleaseService {
     }
   }
 
+  /**
+   * System-owned automatic release for an approved request whose background
+   * generation completed successfully. Uses a nullable audit actor because a
+   * cron invocation has no interactive user session.
+   */
+  async autoRelease(
+    batchId: string,
+    audit: ReportReleaseAuditContext,
+  ): Promise<ReportReleaseBatchDetail> {
+    const record = await this.requirePlatformBatch(batchId)
+
+    if (record.batch.releaseStatus === 'RELEASED') {
+      return this.toDetail(record, await this.evaluate(record, false))
+    }
+
+    if (record.batch.releaseStatus !== 'APPROVED') {
+      throw new HttpError(
+        409,
+        'Only an approved batch can be released.',
+      )
+    }
+
+    const eligibility = await this.evaluate(record, true)
+
+    if (!eligibility.eligible) {
+      await this.repository.recordFailedAttempt({
+        batchId,
+        schoolId: record.batch.schoolId,
+        actor: audit,
+        action: 'REPORT_RELEASE_FAILED',
+        reason: reasonForIssues(eligibility.issues),
+        metadata: { issues: eligibility.issues },
+      })
+
+      throw new HttpError(
+        409,
+        'This report batch cannot be released because it is no longer eligible.',
+        { issues: eligibility.issues },
+      )
+    }
+
+    try {
+      const batch = await this.repository.transition({
+        batchId,
+        schoolId: null,
+        expected: ['APPROVED'],
+        next: 'RELEASED',
+        actor: audit,
+        action: 'REPORT_RELEASE_RELEASED',
+        set: {
+          releasedAt: new Date(),
+          releasedByUserId: audit.actorUserId,
+        },
+        metadata: {
+          invoiceId: record.invoice?.id ?? null,
+          invoiceStatus: record.invoice?.status ?? null,
+          reportCount: record.versions.length,
+          automatic: true,
+        },
+        requireEligible: true,
+      })
+
+      return this.toDetail(
+        { ...(await this.requirePlatformBatch(batchId)), batch },
+        eligibility,
+      )
+    } catch (error) {
+      await this.repository
+        .recordFailedAttempt({
+          batchId,
+          schoolId: record.batch.schoolId,
+          actor: audit,
+          action: 'REPORT_RELEASE_FAILED',
+          reason:
+            error instanceof HttpError
+              ? error.message
+              : 'Concurrent release check failed',
+          metadata: {
+            issues:
+              error instanceof HttpError && isRecord(error.details)
+                ? error.details.issues
+                : undefined,
+          },
+        })
+        .catch(() => undefined)
+
+      throw error
+    }
+  }
+
   async previewPlatformVersion(
     batchId: string,
     versionId: string,
@@ -929,6 +1060,32 @@ export class ReportReleaseService {
     eligibility: ReportReleaseEligibility,
   ): ReportReleaseBatchSummary {
     const batch = record.batch
+    const status = progressStatusFor(batch.status)
+    const totalEligible = Math.max(
+      0,
+      record.totalEligible ?? batch.requestedPupilCount,
+    )
+    const generated = Math.max(0, batch.generatedCount)
+    const skipped = Math.max(0, batch.skippedCount)
+    const failed = Math.max(0, batch.failedCount)
+    const processing =
+      status === 'RUNNING' ? Math.max(0, record.processingCount ?? 0) : 0
+    const remaining = Math.max(
+      0,
+      totalEligible - generated - skipped - failed,
+    )
+    const completedUnits = Math.min(
+      totalEligible,
+      generated + skipped + failed,
+    )
+    const percentage =
+      totalEligible === 0
+        ? status === 'COMPLETED'
+          ? 100
+          : 0
+        : Math.round(Math.min(100, Math.max(0, (completedUnits / totalEligible) * 100)))
+    const lastProgressUpdate =
+      record.lastProgressUpdate ?? batch.updatedAt ?? batch.createdAt
     const failureCodes = [...new Set(record.failures.map((failure) => failure.code))]
     // Only a rendering, storage or persistence error is safe to retry. An
     // eligibility failure is resolved by correcting records and regenerating.
@@ -949,6 +1106,17 @@ export class ReportReleaseService {
       className: record.className,
       scope: batch.scope,
       generationStatus: batch.status,
+      progress: {
+        status,
+        totalEligible,
+        generated,
+        processing,
+        remaining,
+        failed,
+        skipped,
+        percentage,
+        lastProgressUpdate,
+      },
       requestedPupilCount: batch.requestedPupilCount,
       generatedCount: batch.generatedCount,
       skippedCount: batch.skippedCount,

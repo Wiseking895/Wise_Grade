@@ -195,6 +195,37 @@ const envSchema = z
      * sends it automatically as `Authorization: Bearer $CRON_SECRET`.
      */
     CRON_SECRET: z.string().min(16).optional(),
+    /** Durable report-generation worker tuning (bounded serverless chunks). */
+    REPORT_WORKER_CONCURRENCY: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(8)
+      .default(2),
+    REPORT_WORKER_BATCH_SIZE: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(100)
+      .default(12),
+    REPORT_WORKER_TIME_BUDGET_MS: z.coerce
+      .number()
+      .int()
+      .min(5000)
+      .max(50000)
+      .default(35000),
+    REPORT_WORKER_LEASE_TTL_MS: z.coerce
+      .number()
+      .int()
+      .min(10000)
+      .max(900000)
+      .default(180000),
+    REPORT_WORKER_MAX_BATCHES: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(50)
+      .default(3),
     R2_ACCOUNT_ID: z.string().min(1).optional(),
     R2_ACCESS_KEY_ID: z.string().min(1).optional(),
     R2_SECRET_ACCESS_KEY: z.string().min(1).optional(),

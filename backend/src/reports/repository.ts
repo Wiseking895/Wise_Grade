@@ -30,10 +30,36 @@ export interface ReportActor {
 }
 
 export interface ReportAuditContext {
-  actorUserId: string
+  /** Real platform user UUID, or null for background/system work. */
+  actorUserId: string | null
   actorMembershipId: string | null
   ipAddress?: string | null
   userAgent?: string | null
+}
+
+export interface ReportSkippedPupil {
+  pupilId: string
+  fingerprint: string | null
+  version: number | null
+  recordedAt: Date
+}
+
+export interface ReportRunnableBatch {
+  id: string
+  schoolId: string
+}
+
+export interface ReportBatchClaimResult {
+  outcome: 'CLAIMED' | 'ALREADY_RUNNING' | 'ALREADY_COMPLETED'
+  batch: ReportBatchRecord
+}
+
+export interface ReportBatchProgressUpdate {
+  generatedCount: number
+  skippedCount: number
+  failedCount: number
+  processingCount: number
+  totalEligible?: number
 }
 
 export interface ReportSettingsRecord {
@@ -345,6 +371,7 @@ export interface ReportBatchRecord {
   releasedAt: Date | null
   releasedByUserId: string | null
   createdAt: Date
+  updatedAt: Date
 }
 
 export interface ReportFailureRecord {
@@ -549,7 +576,48 @@ export interface ReportRepository {
     batchId: string,
     action: string,
     metadata?: Record<string, unknown>,
+    auditContext?: ReportAuditContext,
   ): Promise<void>
+
+  /**
+   * Atomically claims a batch for background generation. A second Generate
+   * while the batch is RUNNING returns `ALREADY_RUNNING` rather than starting a
+   * duplicate run. In Generate mode all failure rows are cleared so eligibility
+   * is re-evaluated; in Retry mode only retryable GENERATION_FAILED rows are
+   * cleared while eligibility failures remain authoritative.
+   */
+  claimBatchGeneration(
+    actor: ReportActor,
+    batchId: string,
+    input: {
+      mode: 'generate' | 'retry'
+      audit: ReportAuditContext
+      requestedPupilCount?: number
+    },
+  ): Promise<ReportBatchClaimResult>
+
+  /** Persists incremental counters and a progress audit event. */
+  updateBatchProgress(
+    actor: ReportActor,
+    batchId: string,
+    progress: ReportBatchProgressUpdate,
+    auditContext?: ReportAuditContext,
+  ): Promise<ReportBatchRecord>
+
+  /** Skip events persisted as audits so interrupted runs can resume safely. */
+  listSkippedPupils(
+    actor: ReportActor,
+    batchId: string,
+  ): Promise<ReportSkippedPupil[]>
+
+  /** RUNNING batches eligible for the background worker. */
+  listRunnableBatches(limit: number): Promise<ReportRunnableBatch[]>
+
+  /** Internal lookup used by the worker before a tenant actor is constructed. */
+  getBatchForWorker(batchId: string): Promise<ReportBatchDetail | null>
+
+  /** Real platform user who queued/retried the batch, when one exists. */
+  getGenerationActor(batchId: string): Promise<string | null>
 
   /** Removes resolved per-pupil failure rows after a successful retry. */
   deleteFailures(

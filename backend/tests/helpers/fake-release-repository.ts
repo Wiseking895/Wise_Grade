@@ -45,6 +45,10 @@ export interface FakeReleaseSeedOptions {
   generatedCount?: number
   submittedAt?: Date | null
   failures?: ReportReleaseBatchRecord['failures']
+  requestedPupilCount?: number
+  processingCount?: number
+  totalEligible?: number
+  lastProgressUpdate?: Date | null
 }
 
 export interface FakeReleaseSeed {
@@ -118,7 +122,8 @@ export async function buildReleaseSeed(
     classId,
     scope: 'CLASS',
     status: options.batchStatus ?? 'COMPLETED',
-    requestedPupilCount: 1,
+    requestedPupilCount:
+      options.requestedPupilCount ?? options.generatedCount ?? 1,
     generatedCount: options.generatedCount ?? 1,
     skippedCount: options.skippedCount ?? 0,
     failedCount: options.failedCount ?? 0,
@@ -138,6 +143,7 @@ export async function buildReleaseSeed(
     releasedAt: null,
     releasedByUserId: null,
     createdAt: new Date('2026-11-01T09:59:00.000Z'),
+    updatedAt: new Date('2026-11-01T10:01:00.000Z'),
   }
 
   const record: ReportReleaseBatchRecord = {
@@ -171,6 +177,12 @@ export async function buildReleaseSeed(
           },
     versions: [version],
     failures: options.failures ?? [],
+    processingCount: options.processingCount ?? 0,
+    ...(options.totalEligible === undefined
+      ? {}
+      : { totalEligible: options.totalEligible }),
+    lastProgressUpdate:
+      options.lastProgressUpdate ?? batch.updatedAt,
   }
 
   return { record, versionId, storageKey, data }

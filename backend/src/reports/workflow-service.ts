@@ -11,12 +11,12 @@ import {
   type ReportReleaseBatchSummary,
 } from './release-service.js'
 import type {
-  GenerateReportsResult,
   GenerationItemResult,
   ReportRequestClassSummary,
   ReportRequestResult,
 } from './service.js'
 import { ReportService } from './service.js'
+import type { ReportWorkerService } from './worker-service.js'
 import type {
   ReportActor,
   ReportAuditContext,
@@ -35,6 +35,12 @@ export interface ReportRequestActionResult {
 export interface ReportRequestWorkflowOptions {
   reports: ReportService
   releases: ReportReleaseService
+  /**
+   * Durable worker invoked for one bounded chunk after a successful claim.
+   * Serverless requests never leave an unawaited promise; if the request is
+   * terminated the lease expires and the batch remains resumable.
+   */
+  worker?: ReportWorkerService
 }
 
 /**
@@ -51,10 +57,12 @@ export interface ReportRequestWorkflowOptions {
 export class ReportWorkflowService {
   private readonly reports: ReportService
   private readonly releases: ReportReleaseService
+  private readonly worker: ReportWorkerService | undefined
 
   constructor(options: ReportRequestWorkflowOptions) {
     this.reports = options.reports
     this.releases = options.releases
+    this.worker = options.worker
   }
 
   async submitRequest(
@@ -116,11 +124,10 @@ export class ReportWorkflowService {
   ): Promise<ReportRequestActionResult> {
     let detail = await this.releases.getPlatformBatch(batchId)
 
+    // A duplicate Generate while the durable job is active returns the existing
+    // job status instead of starting another run or failing the request.
     if (detail.generationStatus === 'RUNNING') {
-      throw new HttpError(
-        409,
-        'Report generation is already running for this request.',
-      )
+      return { batch: await this.withClasses(detail), results: [] }
     }
 
     if (detail.releaseStatus === 'RELEASED') {
@@ -152,12 +159,30 @@ export class ReportWorkflowService {
       )
     }
 
-    return this.generateAndRelease(actor, detail, audit, false)
+    // A legacy batch may already have been generated before the request
+    // workflow existed. It only needs the automatic release step.
+    if (detail.generationStatus === 'COMPLETED' && detail.reportCount > 0) {
+      const released = await this.releases.release(actor, detail.id, audit)
+      return {
+        batch: await this.withClasses(released),
+        results: [],
+      }
+    }
+
+    if (detail.generationStatus === 'COMPLETED') {
+      throw new HttpError(
+        409,
+        'This request has already generated every required report.',
+      )
+    }
+
+    return this.claimAndRun(actor, detail, audit, false)
   }
 
   /**
-   * Retries only the pupils that failed. Successful versions are never
-   * regenerated or duplicated.
+   * Retries only pupils whose generation failed. The atomic claim clears only
+   * retryable failure rows; successful versions and eligibility failures remain
+   * untouched so no pupil is generated twice.
    */
   async retry(
     actor: PlatformReportActor,
@@ -173,6 +198,10 @@ export class ReportWorkflowService {
       )
     }
 
+    if (detail.generationStatus === 'RUNNING') {
+      return { batch: await this.withClasses(detail), results: [] }
+    }
+
     if (detail.generationStatus === 'COMPLETED') {
       throw new HttpError(
         409,
@@ -180,23 +209,17 @@ export class ReportWorkflowService {
       )
     }
 
-    return this.generateAndRelease(actor, detail, audit, true)
+    return this.claimAndRun(actor, detail, audit, true)
   }
 
-  private async generateAndRelease(
+  private async claimAndRun(
     actor: PlatformReportActor,
     detail: ReportReleaseBatchDetail,
     audit: ReportReleaseAuditContext,
     retry: boolean,
   ): Promise<ReportRequestActionResult> {
-    // A legacy batch may already have been generated before the request
-    // workflow existed. It only needs the automatic release step.
-    if (detail.generationStatus === 'COMPLETED' && detail.reportCount > 0) {
-      const released = await this.releases.release(actor, detail.id, audit)
-      return {
-        batch: await this.withClasses(released),
-        results: [],
-      }
+    if (typeof this.reports.claimBatchGeneration !== 'function') {
+      return this.generateSynchronously(actor, detail, audit, retry)
     }
 
     const reportAudit: ReportAuditContext = {
@@ -210,12 +233,81 @@ export class ReportWorkflowService {
     // id would fail the UUID foreign-key check in PostgreSQL.
     const reportActor: ReportActor = {
       schoolId: detail.schoolId,
-      userId: audit.actorUserId,
+      userId: audit.actorUserId ?? actor.userId,
       membershipId: audit.actorMembershipId ?? null,
       role: 'PLATFORM_SUPER_ADMIN',
     }
 
-    let generated: GenerateReportsResult
+    const claim = await this.reports.claimBatchGeneration(
+      reportActor,
+      detail.id,
+      reportAudit,
+      retry ? 'retry' : 'generate',
+    )
+
+    if (claim.outcome !== 'CLAIMED') {
+      const current = await this.releases.getPlatformBatch(detail.id)
+
+      if (
+        claim.outcome === 'ALREADY_COMPLETED' &&
+        current.releaseStatus === 'APPROVED' &&
+        current.reportCount > 0
+      ) {
+        const released = await this.releases.release(actor, detail.id, audit)
+        return {
+          batch: await this.withClasses(released),
+          results: [],
+        }
+      }
+
+      return { batch: await this.withClasses(current), results: [] }
+    }
+
+    if (this.worker) {
+      await this.worker.run({ batchId: detail.id })
+    }
+
+    const current = await this.releases.getPlatformBatch(detail.id)
+
+    if (
+      current.generationStatus === 'COMPLETED' &&
+      current.releaseStatus === 'APPROVED' &&
+      current.reportCount > 0
+    ) {
+      const released = await this.releases.autoRelease(detail.id, audit)
+      return {
+        batch: await this.withClasses(released),
+        results: [],
+      }
+    }
+
+    return { batch: await this.withClasses(current), results: [] }
+  }
+
+  /**
+   * Backwards-compatible path for legacy test doubles that only implement the
+   * original synchronous ReportService methods. Production ReportService always
+   * exposes claimBatchGeneration and never takes this branch.
+   */
+  private async generateSynchronously(
+    actor: PlatformReportActor,
+    detail: ReportReleaseBatchDetail,
+    audit: ReportReleaseAuditContext,
+    retry: boolean,
+  ): Promise<ReportRequestActionResult> {
+    const reportAudit: ReportAuditContext = {
+      actorUserId: audit.actorUserId,
+      actorMembershipId: audit.actorMembershipId,
+      ipAddress: audit.ipAddress ?? null,
+      userAgent: audit.userAgent ?? null,
+    }
+    const reportActor: ReportActor = {
+      schoolId: detail.schoolId,
+      userId: audit.actorUserId ?? actor.userId,
+      membershipId: audit.actorMembershipId ?? null,
+      role: 'PLATFORM_SUPER_ADMIN',
+    }
+    let generated
 
     try {
       generated = await this.reports.generateIntoBatch(
@@ -230,17 +322,12 @@ export class ReportWorkflowService {
           ? error.message
           : 'Automatic report generation failed.'
 
-      // A 409 means another run owns this request or the request is not in a
-      // retryable state. Marking it FAILED here would corrupt a concurrent run,
-      // so only genuine generation errors move the batch to a terminal state.
       if (!(error instanceof HttpError && error.statusCode === 409)) {
         await this.reports
           .failBatch(reportActor, detail.id, message)
           .catch(() => undefined)
       }
 
-      // A fully consolidated request is a successful no-op, not a generation
-      // failure: every pupil already has a released final report.
       const alreadyConsolidated =
         error instanceof HttpError &&
         typeof error.details === 'object' &&

@@ -61,6 +61,12 @@ import type { ReportReleaseRepository } from './reports/release-repository.js'
 import { createPrismaReportReleaseRepository } from './reports/release-prisma-repository.js'
 import { ReportReleaseService } from './reports/release-service.js'
 import { ReportWorkflowService } from './reports/workflow-service.js'
+import { ReportWorkerService } from './reports/worker-service.js'
+import {
+  createPrismaBatchLeaseStore,
+  type BatchLeaseStore,
+} from './reports/batch-lease.js'
+import { createReportWorkerRouter } from './reports/worker-routes.js'
 import type { BillingRepository } from './billing/repository.js'
 import { createPrismaBillingRepository } from './billing/prisma-repository.js'
 import { BillingService } from './billing/service.js'
@@ -125,6 +131,8 @@ export interface AppOptions {
   reportReleaseRepository?: ReportReleaseRepository
   reportReleaseService?: ReportReleaseService
   reportWorkflowService?: ReportWorkflowService
+  reportWorkerService?: ReportWorkerService
+  reportBatchLeaseStore?: BatchLeaseStore
   platformReportRateLimits?: PlatformReportsRouterOptions
   /** Injectable External Printer Access persistence/service for HTTP tests. */
   printerAccessRepository?: PrinterAccessRepository
@@ -223,11 +231,23 @@ export function createApp(options: AppOptions = {}): Express {
       repository: reportReleaseRepository,
       storage: reportStorage,
     })
+  const reportWorkerService =
+    options.reportWorkerService ??
+    new ReportWorkerService({
+      reports: reportService,
+      releases: reportReleaseService,
+      leaseStore: options.reportBatchLeaseStore ?? createPrismaBatchLeaseStore(),
+      concurrency: env.REPORT_WORKER_CONCURRENCY,
+      batchSize: env.REPORT_WORKER_BATCH_SIZE,
+      timeBudgetMs: env.REPORT_WORKER_TIME_BUDGET_MS,
+      leaseTtlMs: env.REPORT_WORKER_LEASE_TTL_MS,
+    })
   const reportWorkflowService =
     options.reportWorkflowService ??
     new ReportWorkflowService({
       reports: reportService,
       releases: reportReleaseService,
+      worker: reportWorkerService,
     })
   const billingRepository =
     options.billingRepository ?? createPrismaBillingRepository()
@@ -554,9 +574,14 @@ export function createApp(options: AppOptions = {}): Express {
     '/api/internal/email',
     createEmailOutboxRouter(emailService, { secret: cronSecret }),
   )
+  app.use(
+    '/api/internal/reports',
+    createReportWorkerRouter(reportWorkerService, { secret: cronSecret }),
+  )
 
   app.locals.calendarService = calendarService
   app.locals.calendarScheduler = calendarScheduler
+  app.locals.reportWorkerService = reportWorkerService
   app.locals.platformOperations = platformOperations
   app.locals.platformNotifier = platformNotifier
   app.locals.emailService = emailService

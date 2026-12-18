@@ -6,6 +6,17 @@
   "outputDirectory": "dist",
   "routes": [
     {
+      "src": "/api/internal/reports",
+      "dest": "/api/report-worker",
+      "transforms": [
+        {
+          "type": "request.path",
+          "op": "set",
+          "args": "/api/internal/reports"
+        }
+      ]
+    },
+    {
       "src": "/(.*)",
       "dest": "/api",
       "transforms": [
@@ -19,6 +30,10 @@
   ],
   "functions": {
     "api/index.js": {
+      "maxDuration": 60,
+      "includeFiles": "dist/**"
+    },
+    "api/report-worker.js": {
       "maxDuration": 60,
       "includeFiles": "dist/**"
     }

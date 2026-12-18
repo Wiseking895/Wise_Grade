@@ -32,9 +32,9 @@ import {
   retryPlatformReportBatch,
 } from '../../reports/api'
 import {
-  BATCH_STATUS_LABELS,
+  PROGRESS_STATUS_LABELS,
   RELEASE_STATUS_LABELS,
-  batchTone,
+  progressTone,
 } from '../../reports/labels'
 import type {
   ReportReleaseBatchSummary,
@@ -110,12 +110,12 @@ function academicReviewTone(
 function isRetryable(
   batch: Pick<
     ReportReleaseBatchSummary,
-    'retryableFailureCount' | 'fatalError' | 'generationStatus'
+    'retryableFailureCount' | 'fatalError' | 'progress'
   >,
 ): boolean {
   return (
     batch.retryableFailureCount > 0 ||
-    (batch.generationStatus === 'FAILED' && Boolean(batch.fatalError))
+    (batch.progress.status === 'FAILED' && Boolean(batch.fatalError))
   )
 }
 
@@ -135,9 +135,13 @@ function canGenerateBatch(batch: ReportReleaseBatchSummary): boolean {
     batch.releaseStatus !== 'RELEASED' &&
     batch.releaseStatus !== 'ON_HOLD' &&
     batch.releaseStatus !== 'RETURNED' &&
-    batch.generationStatus !== 'RUNNING' &&
-    batch.generationStatus !== 'COMPLETED'
+    batch.progress.status !== 'RUNNING' &&
+    batch.progress.status !== 'COMPLETED'
   )
+}
+
+function isActiveProgress(status: ReportReleaseBatchSummary['progress']['status']) {
+  return status === 'PENDING' || status === 'RUNNING'
 }
 
 function StatCard({
@@ -226,9 +230,9 @@ export default function PlatformReportsPage() {
     yearOptions.find((year) => year.id === yearFilter) ?? null
   const termOptions = selectedYear?.terms ?? []
 
-  const loadReference = useCallback(async () => {
+  const loadReference = useCallback(async (silent = false) => {
     try {
-      setReferenceLoading(true)
+      if (!silent) setReferenceLoading(true)
       const [overviewResult, schoolResult] = await Promise.all([
         getPlatformReportOverview(),
         listPlatformReportSchools(),
@@ -236,19 +240,21 @@ export default function PlatformReportsPage() {
       setOverview(overviewResult.overview)
       setSchools(schoolResult.schools)
     } catch (cause) {
-      setError(
-        cause instanceof Error
-          ? cause.message
-          : 'Could not load the platform report overview.',
-      )
+      if (!silent) {
+        setError(
+          cause instanceof Error
+            ? cause.message
+            : 'Could not load the platform report overview.',
+        )
+      }
     } finally {
-      setReferenceLoading(false)
+      if (!silent) setReferenceLoading(false)
     }
   }, [])
 
-  const loadBatches = useCallback(async () => {
+  const loadBatches = useCallback(async (silent = false) => {
     try {
-      setLoading(true)
+      if (!silent) setLoading(true)
       const response = await listPlatformReportBatches({
         schoolId: schoolFilter || undefined,
         academicYearId: yearFilter || undefined,
@@ -258,38 +264,42 @@ export default function PlatformReportsPage() {
         submittedTo: submittedTo || undefined,
       })
       setBatches(response.batches)
-      setError(null)
+      if (!silent) setError(null)
     } catch (cause) {
-      setError(
-        cause instanceof Error
-          ? cause.message
-          : 'Could not load the report request queue.',
-      )
+      if (!silent) {
+        setError(
+          cause instanceof Error
+            ? cause.message
+            : 'Could not load the report request queue.',
+        )
+      }
     } finally {
-      setLoading(false)
+      if (!silent) setLoading(false)
     }
   }, [schoolFilter, yearFilter, termFilter, statusFilter, submittedFrom, submittedTo])
 
-  const loadDetail = useCallback(async () => {
+  const loadDetail = useCallback(async (silent = false) => {
     if (!selectedBatchId) {
       setDetail(null)
       return
     }
 
     try {
-      setDetailLoading(true)
+      if (!silent) setDetailLoading(true)
       const response = await getPlatformReportBatch(selectedBatchId)
       setDetail(response.batch)
-      setError(null)
+      if (!silent) setError(null)
     } catch (cause) {
-      setDetail(null)
-      setError(
-        cause instanceof Error
-          ? cause.message
-          : 'Could not load the report request detail.',
-      )
+      if (!silent) {
+        setDetail(null)
+        setError(
+          cause instanceof Error
+            ? cause.message
+            : 'Could not load the report request detail.',
+        )
+      }
     } finally {
-      setDetailLoading(false)
+      if (!silent) setDetailLoading(false)
     }
   }, [selectedBatchId])
 
@@ -307,6 +317,23 @@ export default function PlatformReportsPage() {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void loadDetail()
   }, [loadDetail])
+
+  // Poll persisted progress while any background generation job is active.
+  // Polling is silent so the page keeps showing the last confirmed progress
+  // instead of flashing a loading panel on every refresh.
+  const hasActiveRun =
+    batches.some((batch) => isActiveProgress(batch.progress.status)) ||
+    (detail ? isActiveProgress(detail.progress.status) : false)
+
+  useEffect(() => {
+    if (!hasActiveRun) return
+    const timer = window.setInterval(() => {
+      void loadReference(true)
+      void loadBatches(true)
+      if (selectedBatchId) void loadDetail(true)
+    }, 4000)
+    return () => window.clearInterval(timer)
+  }, [hasActiveRun, selectedBatchId, loadReference, loadBatches, loadDetail])
 
   useEffect(
     () => () => {
@@ -384,35 +411,40 @@ export default function PlatformReportsPage() {
     try {
       if (action === 'generate') {
         const outcome = await generatePlatformReportBatch(detail.id, token)
+        const progress = outcome.batch.progress
         setNotice(
-          outcome.batch.releaseStatus === 'RELEASED'
-            ? `Generated ${outcome.batch.reportCount} report${
-                outcome.batch.reportCount === 1 ? '' : 's'
-              } for ${outcome.batch.schoolName}${
-                outcome.batch.skippedCount > 0
-                  ? `; ${outcome.batch.skippedCount} pupil(s) already had a released final report and were not duplicated`
-                  : ''
-              }. The school can view them now.`
-            : `Generated ${outcome.batch.generatedCount} of ${
-                outcome.batch.requestedPupilCount
-              } reports for ${outcome.batch.schoolName}. ${
-                outcome.batch.failedCount >
-                outcome.batch.retryableFailureCount
-                  ? `${
-                      outcome.batch.failedCount -
-                      outcome.batch.retryableFailureCount
-                    } pupil(s) are not yet eligible. Correct the records shown in the request detail and generate again.`
-                  : `${outcome.batch.failedCount} failed during rendering or storage and can be retried.`
-              }`,
+          isActiveProgress(progress.status)
+            ? `Report generation has started in the background for ${outcome.batch.schoolName}. ${progress.generated} of ${progress.totalEligible} reports are done so far; progress refreshes automatically until the job finishes.`
+            : outcome.batch.releaseStatus === 'RELEASED'
+              ? `Generated ${outcome.batch.reportCount} report${
+                  outcome.batch.reportCount === 1 ? '' : 's'
+                } for ${outcome.batch.schoolName}${
+                  outcome.batch.skippedCount > 0
+                    ? `; ${outcome.batch.skippedCount} pupil(s) already had a released final report and were not duplicated`
+                    : ''
+                }. The school can view them now.`
+              : `Generated ${outcome.batch.generatedCount} of ${
+                  outcome.batch.requestedPupilCount
+                } reports for ${outcome.batch.schoolName}. ${
+                  outcome.batch.failedCount >
+                  outcome.batch.retryableFailureCount
+                    ? `${
+                        outcome.batch.failedCount -
+                        outcome.batch.retryableFailureCount
+                      } pupil(s) are not yet eligible. Correct the records shown in the request detail and generate again.`
+                    : `${outcome.batch.failedCount} failed during rendering or storage and can be retried.`
+                }`,
         )
       } else {
         const outcome = await retryPlatformReportBatch(detail.id, token)
         setNotice(
-          outcome.batch.releaseStatus === 'RELEASED'
-            ? 'Retry complete. All reports are generated and available to the school.'
-            : `Retry finished. ${outcome.batch.failedCount} report${
-                outcome.batch.failedCount === 1 ? '' : 's'
-              } still need attention.`,
+          isActiveProgress(outcome.batch.progress.status)
+            ? `Report generation retry has been queued for ${outcome.batch.schoolName}. Only failed pupils are regenerated; progress refreshes automatically.`
+            : outcome.batch.releaseStatus === 'RELEASED'
+              ? 'Retry complete. All reports are generated and available to the school.'
+              : `Retry finished. ${outcome.batch.failedCount} report${
+                  outcome.batch.failedCount === 1 ? '' : 's'
+                } still need attention.`,
         )
       }
 
@@ -434,17 +466,17 @@ export default function PlatformReportsPage() {
   const canGenerate = detail ? canGenerateBatch(detail) : false
   const canRetry = detail
     ? detail.releaseStatus === 'APPROVED' &&
-      detail.generationStatus !== 'RUNNING' &&
+      !isActiveProgress(detail.progress.status) &&
       isRetryable(detail) &&
       !needsEligibilityCorrection(detail)
     : false
 
   function rowAction(batch: ReportReleaseBatchSummary) {
-    if (batch.generationStatus === 'RUNNING') {
+    if (isActiveProgress(batch.progress.status)) {
       return (
         <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-gradely-muted">
           <Clock3 aria-hidden="true" className="size-4" />
-          Processing
+          Processing · {batch.progress.percentage}%
         </span>
       )
     }
@@ -747,11 +779,26 @@ export default function PlatformReportsPage() {
                     </td>
                     <td className="px-5 py-3">
                       <p className="font-semibold text-gradely-text">
-                        {batch.requestedPupilCount}
+                        {batch.progress.generated} / {batch.progress.totalEligible}{' '}
+                        generated
                       </p>
-                      <p className="text-xs text-gradely-muted">
-                        {batch.generatedCount} generated · {batch.failedCount}{' '}
-                        failed
+                      <div
+                        className="mt-1 h-1.5 w-32 overflow-hidden rounded-full bg-slate-100"
+                        role="progressbar"
+                        aria-valuenow={batch.progress.percentage}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-label={`Generation progress for ${batch.schoolName}`}
+                      >
+                        <div
+                          className="h-full rounded-full bg-gradely-navy"
+                          style={{ width: `${batch.progress.percentage}%` }}
+                        />
+                      </div>
+                      <p className="mt-1 text-xs text-gradely-muted">
+                        {batch.progress.percentage}% · {batch.progress.processing}{' '}
+                        processing · {batch.progress.remaining} remaining ·{' '}
+                        {batch.progress.failed} failed
                       </p>
                     </td>
                     <td className="px-5 py-3">
@@ -760,9 +807,14 @@ export default function PlatformReportsPage() {
                       </Badge>
                     </td>
                     <td className="px-5 py-3">
-                      <Badge tone={batchTone(batch.generationStatus)}>
-                        {BATCH_STATUS_LABELS[batch.generationStatus]}
+                      <Badge tone={progressTone(batch.progress.status)}>
+                        {PROGRESS_STATUS_LABELS[batch.progress.status]}
                       </Badge>
+                      <p className="mt-1 text-[11px] text-gradely-muted">
+                        {batch.progress.lastProgressUpdate
+                          ? `Updated ${formatDateTime(batch.progress.lastProgressUpdate)}`
+                          : 'No progress yet'}
+                      </p>
                     </td>
                     <td className="px-5 py-3 text-xs text-gradely-muted">
                       {batch.submittedAt
@@ -790,8 +842,8 @@ export default function PlatformReportsPage() {
                 <h2 className="text-lg font-extrabold text-gradely-text">
                   {detail.schoolName}
                 </h2>
-                <Badge tone={batchTone(detail.generationStatus)}>
-                  {BATCH_STATUS_LABELS[detail.generationStatus]}
+                <Badge tone={progressTone(detail.progress.status)}>
+                  {PROGRESS_STATUS_LABELS[detail.progress.status]}
                 </Badge>
                 {detail.releaseStatus === 'RELEASED' ? (
                   <Badge tone="success">Generated</Badge>
@@ -810,6 +862,75 @@ export default function PlatformReportsPage() {
             >
               Close detail
             </button>
+          </div>
+
+          <div className="mt-4 rounded-xl border border-slate-200 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-gradely-text">
+                Generation progress
+              </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                {isActiveProgress(detail.progress.status) ? (
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-gradely-navy">
+                    <Clock3 aria-hidden="true" className="size-3.5" />
+                    Live · auto-refreshing
+                  </span>
+                ) : null}
+                <Badge tone={progressTone(detail.progress.status)}>
+                  {PROGRESS_STATUS_LABELS[detail.progress.status]}
+                </Badge>
+              </div>
+            </div>
+            <div className="mt-3 flex items-center gap-3">
+              <div
+                className="h-2.5 flex-1 overflow-hidden rounded-full bg-slate-100"
+                role="progressbar"
+                aria-valuenow={detail.progress.percentage}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-label="Report generation progress"
+              >
+                <div
+                  className="h-full rounded-full bg-gradely-navy transition-all"
+                  style={{ width: `${detail.progress.percentage}%` }}
+                />
+              </div>
+              <span className="text-sm font-extrabold text-gradely-navy">
+                {detail.progress.percentage}%
+              </span>
+            </div>
+            <p className="mt-2 text-xs text-gradely-muted">
+              Last progress update:{' '}
+              {detail.progress.lastProgressUpdate
+                ? formatDateTime(detail.progress.lastProgressUpdate)
+                : 'No progress recorded yet'}
+            </p>
+            <dl className="mt-3 grid grid-cols-2 gap-3 text-xs sm:grid-cols-3 lg:grid-cols-6">
+              {[
+                ['Total eligible', detail.progress.totalEligible],
+                ['Generated', detail.progress.generated],
+                ['Processing', detail.progress.processing],
+                ['Remaining', detail.progress.remaining],
+                ['Failed', detail.progress.failed],
+                ['Skipped', detail.progress.skipped],
+              ].map(([label, value]) => (
+                <div
+                  key={label}
+                  className="rounded-lg border border-slate-200 bg-gradely-light/60 px-3 py-2"
+                >
+                  <dt className="font-semibold uppercase tracking-wide text-gradely-muted">
+                    {label}
+                  </dt>
+                  <dd className="mt-1 text-lg font-extrabold text-gradely-text">
+                    {value}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+            <p className="mt-2 text-xs text-gradely-muted">
+              {detail.schoolName} · {detail.academicYearName} ·{' '}
+              {detail.academicTermName}
+            </p>
           </div>
 
           <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -838,14 +959,16 @@ export default function PlatformReportsPage() {
               <CheckCircle2 aria-hidden="true" className="size-4" />
               Generated. The school can preview, print and download every report.
             </p>
-          ) : detail.generationStatus === 'RUNNING' ? (
+          ) : detail.progress.status === 'RUNNING' ? (
             <p className="mt-4 flex items-center gap-2 text-sm font-semibold text-gradely-navy">
               <Clock3 aria-hidden="true" className="size-4" />
-              Generation is running. This request is locked until it finishes.
+              Generation is running in the background. Progress is persisted
+              after every pupil; this page refreshes automatically until the
+              request finishes.
             </p>
           ) : detail.failedCount > 0 ||
-            detail.generationStatus === 'COMPLETED_WITH_FAILURES' ||
-            detail.generationStatus === 'FAILED' ? (
+            detail.progress.status === 'PARTIALLY_FAILED' ||
+            detail.progress.status === 'FAILED' ? (
             <div className="mt-4 space-y-2">
               <p className="flex items-center gap-2 text-sm font-semibold text-[#7a5400]">
                 <TriangleAlert aria-hidden="true" className="size-4" />
