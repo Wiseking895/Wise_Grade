@@ -567,7 +567,7 @@ export class FakeReportRepository implements ReportRepository {
     }
 
     const mode = input.mode
-    let failedCount = batch.failedCount
+    let failedCount: number
 
     if (mode === 'retry') {
       if (

@@ -3,19 +3,18 @@ import { fileURLToPath } from 'node:url'
 import request from 'supertest'
 import { describe, expect, it, vi } from 'vitest'
 import { createApp } from '../src/app.js'
+import { SESSION_COOKIE_NAME } from '../src/lib/cookies.js'
 import {
   createMemoryBatchLeaseStore,
   reportBatchLeaseKey,
 } from '../src/reports/batch-lease.js'
+import type { ReportTemplate } from '../src/reports/pdf-shared.js'
 import type { ReportActor } from '../src/reports/repository.js'
 import { ReportWorkflowService } from '../src/reports/workflow-service.js'
 import { MockPaymentProvider } from '../src/billing/provider.js'
 import { MemoryStorageAdapter } from '../src/storage/storage.js'
 import { FakeAuthRepository } from './helpers/fake-auth-repository.js'
-import {
-  buildReleaseSeed,
-  type FakeReleaseSeed,
-} from './helpers/fake-release-repository.js'
+import { buildReleaseSeed } from './helpers/fake-release-repository.js'
 import { makeReportData, type FixturePupil } from './helpers/report-fixtures.js'
 import {
   createReportRuntime,
@@ -220,7 +219,8 @@ describe('durable report generation worker', () => {
   )
 
   it('returns promptly while a small bounded chunk remains RUNNING and honours duplicate Generate', async () => {
-    const calls: Array<{ pupilId: string; template: string | undefined }> = []
+    const calls: Array<{ pupilId: string; template: ReportTemplate | undefined }> =
+      []
     const runtime = createReportRuntime({
       data: makeReportData({ pupils: makePupils(5) }),
       worker: { concurrency: 1, batchSize: 2, timeBudgetMs: 60_000 },
@@ -325,7 +325,7 @@ describe('durable report generation worker', () => {
     for (const template of ['standard', 'christmas'] as const) {
       const calls: Array<{
         pupilId: string
-        template: string | undefined
+        template: ReportTemplate | undefined
       }> = []
       const runtime = createReportRuntime({
         data: makeReportData({ pupils: makePupils(2) }),
@@ -880,10 +880,7 @@ describe('durable report generation worker', () => {
     const claimed = await runtime.reportService.claimBatchGeneration(
       reportActor,
       request.batch.id,
-      {
-        mode: 'generate',
-        audit: runtime.platformReleaseAudit,
-      },
+      runtime.platformReleaseAudit,
       'generate',
     )
     expect(claimed.outcome).toBe('CLAIMED')
@@ -891,10 +888,7 @@ describe('durable report generation worker', () => {
     const again = await runtime.reportService.claimBatchGeneration(
       reportActor,
       request.batch.id,
-      {
-        mode: 'generate',
-        audit: runtime.platformReleaseAudit,
-      },
+      runtime.platformReleaseAudit,
       'generate',
     )
     expect(again.outcome).toBe('ALREADY_RUNNING')
@@ -935,10 +929,7 @@ describe('durable report generation worker', () => {
     const completedClaim = await runtime.reportService.claimBatchGeneration(
       reportActor,
       request.batch.id,
-      {
-        mode: 'generate',
-        audit: runtime.platformReleaseAudit,
-      },
+      runtime.platformReleaseAudit,
       'generate',
     )
     expect(completedClaim.outcome).toBe('ALREADY_COMPLETED')
@@ -1317,6 +1308,113 @@ describe('durable report generation worker', () => {
     expect(runtime.repository.versions.size).toBe(0)
   })
 
+  it('returns promptly from the platform generate HTTP endpoint with durable RUNNING progress', async () => {
+    const auth = new FakeAuthRepository()
+    const calls: Array<{
+      pupilId: string
+      template: ReportTemplate | undefined
+    }> = []
+    const runtime = createReportRuntime({
+      data: makeReportData({ pupils: makePupils(5) }),
+      renderPdf: stubRenderPdf(calls),
+      worker: { concurrency: 1, batchSize: 2, timeBudgetMs: 60_000 },
+    })
+    const app = createApp({
+      authRepository: auth,
+      reportRepository: runtime.repository,
+      reportStorage: runtime.storage,
+      reportService: runtime.reportService,
+      reportReleaseRepository: runtime.releaseRepository,
+      reportReleaseService: runtime.releaseService,
+      reportWorkflowService: runtime.workflow,
+      reportWorkerService: runtime.workerService,
+      reportBatchLeaseStore: runtime.leaseStore,
+      allowedOrigins: [FRONTEND_ORIGIN],
+      calendarScheduler: {
+        async run() {
+          return { executed: false, reason: 'DISABLED' }
+        },
+      },
+      paymentProvider: new MockPaymentProvider({
+        webhookSecret: 'test-report-worker-webhook-secret',
+        maxSkewSeconds: 300,
+      }),
+    })
+    const platformUser = await auth.createUser({
+      email: `report-worker-${Date.now()}@example.com`,
+      password: 'PlatformPassw0rd!',
+      firstName: 'Platform',
+      lastName: 'Supervisor',
+      isPlatformAdmin: true,
+    })
+    const token = await auth.issueSessionFor(platformUser.id)
+    const created = await runtime.createRequest()
+
+    const generate = () =>
+      request(app)
+        .post(`/api/platform/reports/batches/${created.batch.id}/generate`)
+        .set('Cookie', `${SESSION_COOKIE_NAME}=${token}`)
+        .set('Origin', FRONTEND_ORIGIN)
+
+    const first = await generate()
+    expect(first.status).toBe(200)
+    expect(first.body.data.results).toEqual([])
+    expect(first.body.data.batch).toMatchObject({
+      generationStatus: 'RUNNING',
+      releaseStatus: 'APPROVED',
+      progress: {
+        status: 'RUNNING',
+        totalEligible: 5,
+        generated: 2,
+        processing: 0,
+        remaining: 3,
+        failed: 0,
+        skipped: 0,
+        percentage: 40,
+      },
+    })
+    expect(first.body.data.batch.progress.lastProgressUpdate).toBeTruthy()
+    expect(calls).toHaveLength(2)
+
+    const duplicate = await generate()
+    expect(duplicate.status).toBe(200)
+    expect(duplicate.body.data.results).toEqual([])
+    expect(duplicate.body.data.batch).toMatchObject({
+      generationStatus: 'RUNNING',
+      progress: {
+        status: 'RUNNING',
+        totalEligible: 5,
+        generated: 2,
+        remaining: 3,
+        percentage: 40,
+      },
+    })
+    expect(calls).toHaveLength(2)
+    expect(
+      runtime.repository.audits.filter(
+        (audit) =>
+          audit.entityId === created.batch.id &&
+          audit.action === 'REPORT_GENERATION_QUEUED',
+      ),
+    ).toHaveLength(1)
+
+    await drainWorker(runtime.workerService, created.batch.id)
+    const finished = await runtime.releaseService.getPlatformBatch(
+      created.batch.id,
+    )
+    expect(finished).toMatchObject({
+      releaseStatus: 'RELEASED',
+      generationStatus: 'COMPLETED',
+      progress: {
+        status: 'COMPLETED',
+        generated: 5,
+        remaining: 0,
+        percentage: 100,
+      },
+    })
+    expect(calls).toHaveLength(5)
+  })
+
   it('protects the internal worker endpoint with fail-closed CRON_SECRET authentication', async () => {
     const runtime = createReportRuntime({
       data: makeReportData({ pupils: makePupils(2) }),
@@ -1332,7 +1430,7 @@ describe('durable report generation worker', () => {
     await runtime.reportService.claimBatchGeneration(
       reportActor,
       reportRequest.batch.id,
-      { mode: 'generate', audit: runtime.platformReleaseAudit },
+      runtime.platformReleaseAudit,
       'generate',
     )
     const worker = runtime.createWorker({

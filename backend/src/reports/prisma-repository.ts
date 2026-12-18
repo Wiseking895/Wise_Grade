@@ -1335,7 +1335,7 @@ export function createPrismaReportRepository(): ReportRepository {
         }
 
         const mode = input.mode
-        let failedCount = row.failedCount
+        let failedCount: number
 
         if (mode === 'retry') {
           if (

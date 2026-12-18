@@ -138,7 +138,6 @@ export class ReportWorkerService {
       }
     }
 
-    let schoolId: string | null = null
     let result: ReportWorkerBatchResult = {
       batchId,
       schoolId: null,
@@ -164,7 +163,7 @@ export class ReportWorkerService {
         return result
       }
 
-      schoolId = batch.schoolId
+      const schoolId = batch.schoolId
       result.schoolId = schoolId
       const actor = this.workerActor(schoolId)
       const auditActor = await this.reports.getWorkerAuditActor(batchId)
