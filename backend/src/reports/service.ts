@@ -8,6 +8,12 @@ import {
 } from '../storage/storage.js'
 import { missingSchoolIdentityFields } from '../lib/school-branding.js'
 import {
+  ReportWorkerDeferredError,
+  isWorkerInterruption,
+  raceWithAbort,
+  throwIfAborted,
+} from './worker-abort.js'
+import {
   renderReportPdf,
   type ReportPdfAssets,
   type ReportPdfOptions,
@@ -99,6 +105,11 @@ export interface ReportWorkerPlan {
   generatedPupilIds: Set<string>
   failedPupilIds: Set<string>
   skippedPupilIds: Set<string>
+}
+
+export interface ReportWorkerPupilOptions {
+  /** Aborts storage/render-bound work when the invocation budget is exhausted. */
+  signal?: AbortSignal
 }
 
 export interface ReportEligibilityItem {
@@ -1379,7 +1390,10 @@ export class ReportService {
   async loadWorkerPlan(
     actor: ReportActor,
     batch: ReportBatchDetail,
+    options: { signal?: AbortSignal } = {},
   ): Promise<ReportWorkerPlan> {
+    const signal = options.signal
+    throwIfAborted(signal)
     const datasets = batch.classId
       ? await this.loadClassDatasets(
           actor,
@@ -1393,12 +1407,15 @@ export class ReportService {
           batch.academicTermId,
         )
 
+    throwIfAborted(signal)
     this.assertSchoolIdentityComplete(datasets[0]!.school)
 
     const builds = datasets.flatMap((data) =>
       buildReportSet(data).builds.map((build) => ({ data, build })),
     )
+    throwIfAborted(signal)
     const skipEvents = await this.repository.listSkippedPupils(actor, batch.id)
+    throwIfAborted(signal)
     const latestSkips = new Map<string, (typeof skipEvents)[number]>()
     for (const event of skipEvents) {
       const existing = latestSkips.get(event.pupilId)
@@ -1467,18 +1484,21 @@ export class ReportService {
   /**
    * Processes one pupil inside a lease-owned worker invocation. Per-pupil
    * rendering/storage failures become GENERATION_FAILED rows and do not abort
-   * the remaining pupils. Failure-row persistence itself propagates so the
-   * invocation stops with a resumable RUNNING batch instead of silently losing
-   * work.
+   * the remaining pupils. A deadline/abort interruption is different: it is
+   * re-thrown as a deferred result so no failure row is written and the same
+   * pupil is retried by a later invocation.
    */
   async processWorkerPupil(
     actor: ReportActor,
     batch: ReportBatchDetail,
     audit: ReportAuditContext,
     target: ReportWorkerTarget,
+    options: ReportWorkerPupilOptions = {},
   ): Promise<GenerationItemResult> {
     const { data, build } = target
     const pupilName = fullName(build.pupil)
+    const signal = options.signal
+    throwIfAborted(signal)
 
     if (!build.eligible || !build.snapshot) {
       const failure = build.failure ?? {
@@ -1507,13 +1527,24 @@ export class ReportService {
       }
     }
 
+    let uploaded = false
+    let putAttempted = false
+    const versionId = randomUUID()
+    const storageKey = `schools/${actor.schoolId}/reports/${batch.academicTermId}/${build.pupil.id}/${versionId}.pdf`
+
     try {
-      const reusable = await this.findReusableFinalReport(
-        actor,
-        batch.academicTermId,
-        build.snapshot,
-        build.pupil.id,
+      const reusable = await raceWithAbort(
+        this.findReusableFinalReport(
+          actor,
+          batch.academicTermId,
+          build.snapshot,
+          build.pupil.id,
+          signal,
+        ),
+        signal,
       )
+
+      throwIfAborted(signal)
 
       if (reusable !== null) {
         await this.repository.recordBatchEvent(
@@ -1539,50 +1570,83 @@ export class ReportService {
         }
       }
 
-      const versionId = randomUUID()
-      const assets = await this.loadAssets(build.snapshot, true)
-      const pdf = await this.render(build.snapshot, assets)
-      const storageKey = `schools/${actor.schoolId}/reports/${batch.academicTermId}/${build.pupil.id}/${versionId}.pdf`
+      const assets = await raceWithAbort(
+        this.loadAssets(build.snapshot, true, signal),
+        signal,
+      )
+      throwIfAborted(signal)
+      const pdf = await raceWithAbort(
+        this.render(build.snapshot, assets),
+        signal,
+      )
+      throwIfAborted(signal)
 
-      await this.storage.putObject(storageKey, pdf.data, 'application/pdf')
+      putAttempted = true
+      await raceWithAbort(
+        this.storage.putObject(storageKey, pdf.data, 'application/pdf', {
+          signal,
+        }),
+        signal,
+      )
+      uploaded = true
+      throwIfAborted(signal)
 
-      try {
-        const saved = await this.repository.saveGeneratedReport(
-          actor,
-          {
-            versionId,
-            batchId: batch.id,
-            academicYearId: batch.academicYearId,
-            academicTermId: batch.academicTermId,
-            classId: data.class.id,
-            pupilId: build.pupil.id,
-            snapshot: build.snapshot,
-            storageKey,
-            checksum: pdf.checksum,
-            byteSize: pdf.byteSize,
-            pageCount: pdf.pageCount,
-          },
-          audit,
-        )
-
-        if (saved.id !== versionId) {
-          await this.storage.deleteObject(storageKey).catch(() => undefined)
-        }
-
-        return {
-          pupilId: build.pupil.id,
-          pupilName,
+      const saved = await this.repository.saveGeneratedReport(
+        actor,
+        {
+          versionId,
+          batchId: batch.id,
+          academicYearId: batch.academicYearId,
+          academicTermId: batch.academicTermId,
           classId: data.class.id,
-          status: 'GENERATED',
-          version: saved.version,
-          failureCode: null,
-          failureMessage: null,
-        }
-      } catch (error) {
-        await this.storage.deleteObject(storageKey).catch(() => undefined)
-        throw error
+          pupilId: build.pupil.id,
+          snapshot: build.snapshot,
+          storageKey,
+          checksum: pdf.checksum,
+          byteSize: pdf.byteSize,
+          pageCount: pdf.pageCount,
+        },
+        audit,
+      )
+
+      if (saved.id !== versionId) {
+        await this.storage
+          .deleteObject(storageKey, { timeoutMs: 5_000 })
+          .catch(() => undefined)
+      }
+
+      return {
+        pupilId: build.pupil.id,
+        pupilName,
+        classId: data.class.id,
+        status: 'GENERATED',
+        version: saved.version,
+        failureCode: null,
+        failureMessage: null,
       }
     } catch (error) {
+      const interrupted =
+        signal?.aborted === true || isWorkerInterruption(error)
+
+      if (uploaded || (putAttempted && interrupted)) {
+        // Best-effort cleanup with its own short timeout so a hanging delete
+        // cannot consume the invocation reserve after the deadline.
+        await this.storage
+          .deleteObject(storageKey, { timeoutMs: 5_000 })
+          .catch(() => undefined)
+      }
+
+      // A deadline or storage timeout means the pupil was not completed. Do
+      // not write a permanent failure row: the durable batch stays RUNNING and
+      // the next invocation resumes from the last persisted pupil outcome.
+      if (interrupted) {
+        throw new ReportWorkerDeferredError(
+          signal?.reason instanceof Error
+            ? signal.reason.message
+            : 'Report worker time budget reached',
+        )
+      }
+
       const message = safeFailureMessage(error)
 
       await this.repository.recordFailure(actor, {
@@ -3152,7 +3216,9 @@ export class ReportService {
     academicTermId: string,
     snapshot: ReportSnapshot,
     pupilId: string,
+    signal?: AbortSignal,
   ): Promise<number | null> {
+    throwIfAborted(signal)
     const latest = await this.repository.getLatestVersionForPupil(actor, {
       academicTermId,
       pupilId,
@@ -3171,12 +3237,33 @@ export class ReportService {
     }
 
     try {
-      const existing = await this.storage.getObject(latest.storageKey)
+      // New objects carry a SHA-256 metadata header, so a HEAD probe is enough
+      // to prove integrity without downloading the whole PDF. Legacy objects
+      // without metadata fall back to the original full verification.
+      const metadata = await this.storage.statObject(latest.storageKey, {
+        signal,
+      })
+
+      if (!metadata) {
+        return null
+      }
+
+      if (metadata.checksum !== null) {
+        return metadata.checksum === latest.checksum ? latest.version : null
+      }
+
+      const existing = await this.storage.getObject(latest.storageKey, {
+        signal,
+      })
 
       if (!existing || sha256(existing) !== latest.checksum) {
         return null
       }
-    } catch {
+    } catch (error) {
+      if (signal?.aborted || isWorkerInterruption(error)) {
+        throw new ReportWorkerDeferredError()
+      }
+
       return null
     }
 
@@ -3186,22 +3273,30 @@ export class ReportService {
   private async loadAssets(
     snapshot: ReportSnapshot,
     cacheStatic = false,
+    signal?: AbortSignal,
   ): Promise<ReportPdfAssets> {
+    throwIfAborted(signal)
     const readStatic = (key: string | null) =>
-      cacheStatic ? this.readCachedOptional(key) : this.readOptional(key)
+      cacheStatic
+        ? this.readCachedOptional(key, signal)
+        : this.readOptional(key, signal)
     const [schoolLogo, emblem, crest, pupilPhoto, signature] =
       await Promise.all([
         readStatic(snapshot.school.logoObjectKey ?? null),
         readStatic(snapshot.school.emblemObjectKey ?? null),
         readStatic(snapshot.school.crestObjectKey ?? null),
-        this.readOptional(snapshot.pupil.photoObjectKey),
+        this.readOptional(snapshot.pupil.photoObjectKey, signal),
         readStatic(snapshot.document.signatureObjectKey),
       ])
 
+    throwIfAborted(signal)
     return { schoolLogo, emblem, crest, pupilPhoto, signature }
   }
 
-  private async readCachedOptional(key: string | null): Promise<Buffer | null> {
+  private async readCachedOptional(
+    key: string | null,
+    signal?: AbortSignal,
+  ): Promise<Buffer | null> {
     if (!key) {
       return null
     }
@@ -3210,8 +3305,12 @@ export class ReportService {
       return this.workerStaticAssetCache.get(key) ?? null
     }
 
-    const value = await this.readOptional(key)
-    this.workerStaticAssetCache.set(key, value)
+    const value = await this.readOptional(key, signal)
+
+    if (!signal?.aborted) {
+      this.workerStaticAssetCache.set(key, value)
+    }
+
     return value
   }
 
@@ -3231,14 +3330,23 @@ export class ReportService {
     }
   }
 
-  private async readOptional(key: string | null): Promise<Buffer | null> {
+  private async readOptional(
+    key: string | null,
+    signal?: AbortSignal,
+  ): Promise<Buffer | null> {
     if (!key) {
       return null
     }
 
+    throwIfAborted(signal)
+
     try {
-      return await this.storage.getObject(key)
-    } catch {
+      return await this.storage.getObject(key, { signal })
+    } catch (error) {
+      if (signal?.aborted || isWorkerInterruption(error)) {
+        throw new ReportWorkerDeferredError()
+      }
+
       // A missing or unreadable optional image must never block a report.
       return null
     }

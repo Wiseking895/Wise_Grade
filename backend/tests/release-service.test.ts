@@ -410,6 +410,58 @@ describe('ReportReleaseService eligibility', () => {
     )
   })
 
+  it('verifies eligibility with HEAD metadata instead of downloading report PDFs', async () => {
+    class TrackingStorage extends MemoryStorageAdapter {
+      readonly getCalls: string[] = []
+      readonly statCalls: string[] = []
+
+      override async getObject(
+        key: string,
+        options?: Parameters<MemoryStorageAdapter['getObject']>[1],
+      ) {
+        this.getCalls.push(key)
+        return super.getObject(key, options)
+      }
+
+      override async statObject(
+        key: string,
+        options?: Parameters<MemoryStorageAdapter['statObject']>[1],
+      ) {
+        this.statCalls.push(key)
+        return super.statObject(key, options)
+      }
+    }
+
+    const storage = new TrackingStorage()
+    const repository = new FakeReportReleaseRepository()
+    const seed = await buildReleaseSeed(storage, {
+      schoolId: 'school-a',
+      generatedCount: 25,
+      requestedPupilCount: 25,
+    })
+    repository.seed(seed)
+    const service = new ReportReleaseService({ repository, storage })
+
+    const [batch] = await service.listSchoolBatches(
+      schoolActor({ schoolId: seed.record.batch.schoolId }),
+      {},
+    )
+    expect(batch?.eligibility.eligible).toBe(true)
+    expect(storage.statCalls.length).toBeGreaterThan(0)
+    expect(storage.getCalls).toEqual([])
+
+    const detail = await service.getPlatformBatch(seed.record.batch.id)
+    expect(detail.eligibility.eligible).toBe(true)
+    expect(storage.getCalls).toEqual([])
+
+    // Full-byte integrity verification remains on the explicit preview path.
+    await service.previewPlatformVersion(
+      seed.record.batch.id,
+      seed.versionId,
+    )
+    expect(storage.getCalls).toEqual([seed.storageKey])
+  })
+
   it('blocks reports not built from accepted results', async () => {
     const context = await setup({ acceptedSubmissions: 0, subjectCount: 0 })
     const [batch] = await context.service.listSchoolBatches(

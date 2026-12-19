@@ -752,7 +752,10 @@ describe('report PDF rendering', () => {
     expect(text).toContain('EXAMS SCORE')
     expect(text).not.toContain('CLASS/SBA')
     expect(text).not.toContain('EXAMINATION SCORE')
-    expect(text).toContain('92.00')
+    // Numeric marks are shown as whole numbers at presentation time while the
+    // stored snapshot keeps its original decimal precision.
+    expect(text).toContain('92')
+    expect(text).not.toContain('92.00')
     expect(text).not.toContain('EXAMINATION TOTAL')
 
     // Saved term records are the values printed on the report card.

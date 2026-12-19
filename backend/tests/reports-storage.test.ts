@@ -34,9 +34,15 @@ describe('private storage adapters', () => {
     expect(metadata.checksum).toBe(sha256(data))
     expect(metadata.byteSize).toBe(data.length)
     expect(await storage.getObject(metadata.key)).toEqual(data)
+    expect(await storage.statObject(metadata.key)).toEqual({
+      key: metadata.key,
+      byteSize: data.length,
+      checksum: sha256(data),
+    })
 
     await storage.deleteObject(metadata.key)
     expect(await storage.getObject(metadata.key)).toBeNull()
+    expect(await storage.statObject(metadata.key)).toBeNull()
   })
 
   it('rejects unsafe object keys', () => {
@@ -59,12 +65,18 @@ describe('private storage adapters', () => {
     )
 
     expect(await storage.getObject(metadata.key)).toEqual(data)
+    expect(await storage.statObject(metadata.key)).toEqual({
+      key: metadata.key,
+      byteSize: data.length,
+      checksum: null,
+    })
     await expect(
       storage.putObject('../outside.pdf', data, 'application/pdf'),
     ).rejects.toThrow()
 
     await storage.deleteObject(metadata.key)
     expect(await storage.getObject(metadata.key)).toBeNull()
+    expect(await storage.statObject(metadata.key)).toBeNull()
   })
 
   it('fails loudly in production when R2 credentials are absent', async () => {

@@ -12,6 +12,12 @@ import type {
   ReportBatchDetail,
   ReportBatchRecord,
 } from './repository.js'
+import {
+  ReportWorkerDeferredError,
+  createDeadlineSignal,
+  isReportWorkerDeferredError,
+  raceWithAbort,
+} from './worker-abort.js'
 
 export interface ReportWorkerOptions {
   reports: ReportService
@@ -21,7 +27,10 @@ export interface ReportWorkerOptions {
   concurrency: number
   /** Maximum pupils attempted in one invocation (durable chunk). */
   batchSize: number
-  /** Soft wall-clock budget for one batch invocation. */
+  /**
+   * Wall-clock budget for the entire invocation, measured from the moment
+   * `run()` is entered (including candidate lookup and plan loading).
+   */
   timeBudgetMs: number
   /** Lease duration renewed before each pupil and before finalization. */
   leaseTtlMs: number
@@ -44,6 +53,15 @@ export interface ReportWorkerBatchResult {
 
 export interface ReportWorkerRunResult {
   results: ReportWorkerBatchResult[]
+}
+
+interface InvocationDeadline {
+  /** Hard point at which the invocation must stop starting new work. */
+  hardDeadlineAt: number
+  /** Earlier point that leaves time to persist progress/finalize. */
+  workDeadlineAt: number
+  /** Remaining milliseconds before the hard deadline. */
+  remaining: () => number
 }
 
 function errorMessage(error: unknown): string {
@@ -71,9 +89,14 @@ function isPermanentPlanError(error: unknown): boolean {
  *
  * One invocation claims a RUNNING batch's lease, processes a bounded chunk of
  * pupils with bounded concurrency, persists progress after each outcome, and
- * finalizes only when every target pupil has an outcome. The work is resumable:
- * an expired lease, an interrupted invocation or a transient error leaves the
- * batch RUNNING with all per-pupil results already persisted.
+ * finalizes only when every target pupil has an outcome. The wall-clock budget
+ * starts at invocation entry and applies across every batch and pupil attempted
+ * by that invocation; in-flight pupils receive an abort signal so slow storage
+ * or a serverless deadline cannot leave them as permanent failures.
+ *
+ * The work is resumable: an expired lease, an interrupted invocation, a
+ * deadline or a transient error leaves the batch RUNNING with every completed
+ * per-pupil result already persisted and no failure row for deferred pupils.
  */
 export class ReportWorkerService {
   private readonly reports: ReportService
@@ -101,6 +124,21 @@ export class ReportWorkerService {
   async run(
     options: { batchId?: string; maxBatches?: number } = {},
   ): Promise<ReportWorkerRunResult> {
+    const startedAt = this.clock().getTime()
+    const hardDeadlineAt = startedAt + this.timeBudgetMs
+    // Reserve enough time to persist the final progress snapshot and, when a
+    // chunk finishes the batch, complete it and run the automatic release.
+    // Keep the reserve bounded so tiny test budgets still make progress.
+    const reserveMs = Math.min(
+      10_000,
+      Math.max(250, Math.floor(this.timeBudgetMs * 0.25)),
+    )
+    const deadline: InvocationDeadline = {
+      hardDeadlineAt,
+      workDeadlineAt: Math.max(startedAt, hardDeadlineAt - reserveMs),
+      remaining: () => Math.max(0, hardDeadlineAt - this.clock().getTime()),
+    }
+
     const candidates = options.batchId
       ? [{ id: options.batchId, schoolId: '' }]
       : await this.reports.listRunnableBatches(
@@ -110,13 +148,25 @@ export class ReportWorkerService {
     const results: ReportWorkerBatchResult[] = []
 
     for (const candidate of candidates) {
-      results.push(await this.runBatch(candidate.id))
+      // The budget is invocation-wide. Stop starting another batch once the
+      // work deadline is reached instead of serializing several full budgets.
+      if (
+        results.length > 0 &&
+        this.clock().getTime() >= deadline.workDeadlineAt
+      ) {
+        break
+      }
+
+      results.push(await this.runBatch(candidate.id, deadline))
     }
 
     return { results }
   }
 
-  private async runBatch(batchId: string): Promise<ReportWorkerBatchResult> {
+  private async runBatch(
+    batchId: string,
+    deadline: InvocationDeadline,
+  ): Promise<ReportWorkerBatchResult> {
     const leaseKey = reportBatchLeaseKey(batchId)
     const acquired = await this.leaseStore.acquire(
       leaseKey,
@@ -173,13 +223,44 @@ export class ReportWorkerService {
       const auditActor = await this.reports.getWorkerAuditActor(batchId)
       const audit = this.workerAudit(auditActor)
 
+      if (this.clock().getTime() >= deadline.workDeadlineAt) {
+        return {
+          ...result,
+          status: batch.status,
+          hasMore: true,
+        }
+      }
+
       let plan
+      const planDeadline = createDeadlineSignal(
+        undefined,
+        Math.max(1, deadline.remaining()),
+      )
       try {
-        plan = await this.reports.loadWorkerPlan(actor, batch)
+        plan = await raceWithAbort(
+          this.reports.loadWorkerPlan(actor, batch, {
+            signal: planDeadline.signal,
+          }),
+          planDeadline.signal,
+        )
       } catch (error) {
+        if (
+          isReportWorkerDeferredError(error) ||
+          planDeadline.timedOut() ||
+          this.clock().getTime() >= deadline.hardDeadlineAt
+        ) {
+          return {
+            ...result,
+            status: batch.status,
+            hasMore: true,
+          }
+        }
+
         if (!isPermanentPlanError(error)) {
           return { ...result, error: errorMessage(error), hasMore: true }
         }
+
+        planDeadline.dispose()
 
         const failedCount = Math.max(
           batch.failedCount,
@@ -203,9 +284,29 @@ export class ReportWorkerService {
           status: failed.status,
           error: errorMessage(error),
         }
+      } finally {
+        planDeadline.dispose()
+      }
+
+      const now = this.clock().getTime()
+
+      if (now >= deadline.hardDeadlineAt) {
+        return {
+          ...result,
+          status: batch.status,
+          hasMore: true,
+        }
       }
 
       if (plan.targets.length === 0) {
+        if (now >= deadline.workDeadlineAt) {
+          return {
+            ...result,
+            status: batch.status,
+            hasMore: true,
+          }
+        }
+
         const completedResult = await this.finalize(
           batch,
           actor,
@@ -214,8 +315,17 @@ export class ReportWorkerService {
           plan.generatedPupilIds.size,
           plan.skippedPupilIds.size,
           plan.failedPupilIds.size,
+          deadline,
         )
         return { ...result, ...completedResult }
+      }
+
+      if (now >= deadline.workDeadlineAt) {
+        return {
+          ...result,
+          status: batch.status,
+          hasMore: true,
+        }
       }
 
       const generated = new Set(plan.generatedPupilIds)
@@ -227,8 +337,8 @@ export class ReportWorkerService {
       let stop = false
       let leaseLost = false
       let abortError: unknown = null
+      let deferred = false
       let progressChain: Promise<unknown> = Promise.resolve()
-      const startedAt = this.clock().getTime()
       const limit = Math.min(plan.targets.length, this.batchSize)
 
       const persistProgress = () => {
@@ -249,7 +359,8 @@ export class ReportWorkerService {
 
       const lane = async () => {
         while (!stop) {
-          if (this.clock().getTime() - startedAt >= this.timeBudgetMs) {
+          if (this.clock().getTime() >= deadline.workDeadlineAt) {
+            deferred = true
             stop = true
             break
           }
@@ -272,6 +383,20 @@ export class ReportWorkerService {
             break
           }
 
+          const remainingToWork =
+            deadline.workDeadlineAt - this.clock().getTime()
+
+          if (remainingToWork <= 0) {
+            deferred = true
+            stop = true
+            break
+          }
+
+          const pupilDeadline = createDeadlineSignal(
+            undefined,
+            Math.min(remainingToWork, deadline.remaining()),
+          )
+
           inFlight += 1
           let outcome: GenerationItemResult
 
@@ -281,14 +406,20 @@ export class ReportWorkerService {
               batch,
               audit,
               plan.targets[targetIndex]!,
+              { signal: pupilDeadline.signal },
             )
           } catch (error) {
+            pupilDeadline.dispose()
             inFlight = Math.max(0, inFlight - 1)
             abortError = error
+            deferred =
+              isReportWorkerDeferredError(error) ||
+              this.clock().getTime() >= deadline.workDeadlineAt
             stop = true
             break
           }
 
+          pupilDeadline.dispose()
           inFlight = Math.max(0, inFlight - 1)
           processed += 1
 
@@ -318,14 +449,44 @@ export class ReportWorkerService {
       result = { ...result, processed }
 
       if (leaseLost || abortError) {
+        if (deferred) {
+          // Normalize the persisted in-flight count without spending long past
+          // the work deadline. A later invocation will continue the same batch.
+          try {
+            await persistProgress()
+          } catch {
+            // The per-pupil progress already persisted remains authoritative.
+          }
+          const current = await this.reports
+            .getWorkerBatch(batchId)
+            .catch(() => null)
+
+          return {
+            ...result,
+            status: current?.status ?? batch.status,
+            error: null,
+            hasMore: true,
+          }
+        }
+
         return {
           ...result,
-          error: abortError ? errorMessage(abortError) : 'Report batch lease lost',
+          error: abortError
+            ? errorMessage(abortError)
+            : 'Report batch lease lost',
           hasMore: true,
         }
       }
 
       if (processed === plan.targets.length) {
+        if (this.clock().getTime() >= deadline.workDeadlineAt) {
+          return {
+            ...result,
+            status: batch.status,
+            hasMore: true,
+          }
+        }
+
         const finalized = await this.finalize(
           batch,
           actor,
@@ -334,6 +495,7 @@ export class ReportWorkerService {
           generated.size,
           skipped.size,
           failed.size,
+          deadline,
         )
         return { ...result, ...finalized, processed }
       }
@@ -370,6 +532,7 @@ export class ReportWorkerService {
     generatedCount: number,
     skippedCount: number,
     failedCount: number,
+    deadline: InvocationDeadline,
   ): Promise<{
     completed: boolean
     hasMore: boolean
@@ -377,6 +540,16 @@ export class ReportWorkerService {
     status: ReportBatchRecord['status']
     error: string | null
   }> {
+    if (this.clock().getTime() >= deadline.workDeadlineAt) {
+      return {
+        completed: false,
+        hasMore: true,
+        released: false,
+        status: batch.status,
+        error: null,
+      }
+    }
+
     const leaseKey = reportBatchLeaseKey(batch.id)
     const renewed = await this.leaseStore.renew(
       leaseKey,
@@ -419,7 +592,10 @@ export class ReportWorkerService {
         })
         released = true
       } catch (error) {
-        releaseError = errorMessage(error)
+        releaseError =
+          error instanceof ReportWorkerDeferredError
+            ? null
+            : errorMessage(error)
       }
     }
 

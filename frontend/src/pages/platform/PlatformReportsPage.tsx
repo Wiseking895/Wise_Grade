@@ -391,13 +391,15 @@ export default function PlatformReportsPage() {
 
   // Automatically continue an already-running batch by one bounded worker
   // chunk per request. Chunks run sequentially (never overlapping), back off
-  // when a chunk makes no progress or a request fails, and stop as soon as no
-  // runnable RUNNING batch remains. Initial Generate/Retry still require the
-  // interactive reauthentication confirmation.
+  // when a chunk makes no progress or a request fails, and stop after a small
+  // bounded number of consecutive failures/no-progress responses so the UI
+  // never retries an unhealthy request forever. Initial Generate/Retry still
+  // require the interactive reauthentication confirmation.
   useEffect(() => {
     if (!runnableBatchIdsKey) return
     let cancelled = false
     let attemptsWithoutProgress = 0
+    const maxAttemptsWithoutProgress = 3
 
     function schedule(delay: number) {
       if (cancelled) return
@@ -419,17 +421,15 @@ export default function PlatformReportsPage() {
 
       advanceInFlightRef.current = true
       let outcome: ReportRequestAdvanceResult | null
+      let requestFailure: string | null = null
       try {
         outcome = await advancePlatformReportBatch(target.id)
       } catch (cause) {
         outcome = null
-        if (!cancelled) {
-          setError(
-            cause instanceof Error
-              ? cause.message
-              : 'Could not continue report generation automatically.',
-          )
-        }
+        requestFailure =
+          cause instanceof Error
+            ? cause.message
+            : 'Could not continue report generation automatically.'
       } finally {
         advanceInFlightRef.current = false
       }
@@ -438,6 +438,13 @@ export default function PlatformReportsPage() {
 
       if (!outcome) {
         attemptsWithoutProgress += 1
+        if (attemptsWithoutProgress >= maxAttemptsWithoutProgress) {
+          setError(
+            `${requestFailure ?? 'Could not continue report generation automatically.'} Automatic continuation paused after ${maxAttemptsWithoutProgress} attempts. Refresh the page to resume, or check the batch status before trying again.`,
+          )
+          return
+        }
+        setError(requestFailure)
         schedule(
           Math.min(
             30_000,
@@ -469,10 +476,11 @@ export default function PlatformReportsPage() {
       }
 
       attemptsWithoutProgress += 1
-      if (attemptsWithoutProgress >= 3) {
+      if (attemptsWithoutProgress >= maxAttemptsWithoutProgress) {
         setError(
-          'Report generation is not making progress. It will keep retrying automatically; try refreshing if this persists.',
+          'Report generation is not making progress. Automatic continuation paused; refresh the page to resume, or inspect the batch before retrying.',
         )
+        return
       }
       schedule(
         Math.min(

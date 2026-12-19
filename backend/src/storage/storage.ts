@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, resolve, sep } from 'node:path'
 import {
   DeleteObjectCommand,
   GetObjectCommand,
   HeadBucketCommand,
+  HeadObjectCommand,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3'
@@ -14,6 +15,162 @@ export interface StoredObjectMetadata {
   key: string
   checksum: string
   byteSize: number
+}
+
+/**
+ * Lightweight metadata returned by a non-destructive storage HEAD/stat probe.
+ * `checksum` is the SHA-256 recorded when the object was uploaded, when the
+ * backend is able to expose it; legacy objects may omit it.
+ */
+export interface StoredObjectStat {
+  key: string
+  byteSize: number
+  checksum: string | null
+}
+
+export interface StorageRequestOptions {
+  /** Aborts the in-flight object request (for example a worker deadline). */
+  signal?: AbortSignal
+  /** Per-request timeout. Defaults to 20 seconds. */
+  timeoutMs?: number
+}
+
+export class StorageAbortError extends Error {
+  readonly code = 'STORAGE_REQUEST_ABORTED'
+
+  constructor(message = 'Storage request aborted') {
+    super(message)
+    this.name = 'AbortError'
+  }
+}
+
+export class StorageTimeoutError extends Error {
+  readonly code = 'STORAGE_REQUEST_TIMEOUT'
+
+  constructor(message = 'Storage request timed out') {
+    super(message)
+    this.name = 'TimeoutError'
+  }
+}
+
+const DEFAULT_STORAGE_TIMEOUT_MS = 20_000
+
+export function isStorageAbortError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false
+  }
+
+  const value = error as { name?: unknown; code?: unknown }
+
+  return (
+    value.name === 'AbortError' ||
+    value.name === 'TimeoutError' ||
+    value.code === 'STORAGE_REQUEST_ABORTED' ||
+    value.code === 'STORAGE_REQUEST_TIMEOUT'
+  )
+}
+
+/**
+ * Runs one storage operation with a hard local timeout and optional caller
+ * abort signal. The race guarantees the caller regains control even if the
+ * underlying SDK socket does not settle promptly after abort.
+ */
+async function runStorageRequest<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  options?: StorageRequestOptions,
+): Promise<T> {
+  if (options?.signal?.aborted) {
+    throw new StorageAbortError()
+  }
+
+  const controller = new AbortController()
+  const timeoutMs = Math.max(
+    1,
+    Math.floor(options?.timeoutMs ?? DEFAULT_STORAGE_TIMEOUT_MS),
+  )
+  const timeoutError = new StorageTimeoutError()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
+
+  const abortPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort(timeoutError)
+      reject(timeoutError)
+    }, timeoutMs)
+    timer.unref?.()
+
+    onAbort = () => {
+      const reason =
+        options?.signal?.reason instanceof Error
+          ? options.signal.reason
+          : new StorageAbortError()
+      controller.abort(reason)
+      reject(reason)
+    }
+
+    if (options?.signal) {
+      options.signal.addEventListener('abort', onAbort, { once: true })
+    }
+  })
+
+  let request: Promise<T>
+
+  try {
+    request = operation(controller.signal)
+  } catch (error) {
+    cleanup()
+    throw error
+  }
+
+  // If the timeout/abort wins the race, ensure a later SDK rejection is still
+  // considered handled instead of surfacing as an unhandled rejection.
+  void request.catch(() => undefined)
+
+  try {
+    return await Promise.race([request, abortPromise])
+  } finally {
+    cleanup()
+  }
+
+  function cleanup() {
+    if (timer) {
+      clearTimeout(timer)
+    }
+
+    if (options?.signal && onAbort) {
+      options.signal.removeEventListener('abort', onAbort)
+    }
+  }
+}
+
+function normalizeEtagChecksum(value: unknown): string | null {
+  if (typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value.trim())) {
+    return value.trim().toLowerCase()
+  }
+
+  return null
+}
+
+function checksumFromHead(response: {
+  Metadata?: Record<string, string>
+  ChecksumSHA256?: string
+}): string | null {
+  const metadataChecksum = normalizeEtagChecksum(response.Metadata?.sha256)
+
+  if (metadataChecksum) {
+    return metadataChecksum
+  }
+
+  if (response.ChecksumSHA256) {
+    try {
+      const decoded = Buffer.from(response.ChecksumSHA256, 'base64')
+      return decoded.length === 32 ? decoded.toString('hex') : null
+    } catch {
+      return null
+    }
+  }
+
+  return null
 }
 
 export type StorageMode = 'r2' | 'local' | 'memory' | 'unconfigured'
@@ -37,9 +194,18 @@ export interface StorageAdapter {
     key: string,
     data: Buffer,
     contentType: string,
+    options?: StorageRequestOptions,
   ): Promise<StoredObjectMetadata>
-  getObject(key: string): Promise<Buffer | null>
-  deleteObject(key: string): Promise<void>
+  getObject(
+    key: string,
+    options?: StorageRequestOptions,
+  ): Promise<Buffer | null>
+  /** Non-destructive metadata check without downloading the object body. */
+  statObject(
+    key: string,
+    options?: StorageRequestOptions,
+  ): Promise<StoredObjectStat | null>
+  deleteObject(key: string, options?: StorageRequestOptions): Promise<void>
   /** Non-destructive availability probe used by Platform Health. */
   healthCheck(): Promise<StorageHealth>
 }
@@ -75,18 +241,43 @@ export class MemoryStorageAdapter implements StorageAdapter {
     key: string,
     data: Buffer,
     contentType: string,
+    _options?: StorageRequestOptions,
   ): Promise<StoredObjectMetadata> {
     const safeKey = assertSafeStorageKey(key)
     this.objects.set(safeKey, { data: Buffer.from(data), contentType })
     return { key: safeKey, checksum: sha256(data), byteSize: data.length }
   }
 
-  async getObject(key: string): Promise<Buffer | null> {
+  async getObject(
+    key: string,
+    _options?: StorageRequestOptions,
+  ): Promise<Buffer | null> {
     const entry = this.objects.get(assertSafeStorageKey(key))
     return entry ? Buffer.from(entry.data) : null
   }
 
-  async deleteObject(key: string): Promise<void> {
+  async statObject(
+    key: string,
+    _options?: StorageRequestOptions,
+  ): Promise<StoredObjectStat | null> {
+    const safeKey = assertSafeStorageKey(key)
+    const entry = this.objects.get(safeKey)
+
+    if (!entry) {
+      return null
+    }
+
+    return {
+      key: safeKey,
+      byteSize: entry.data.length,
+      checksum: sha256(entry.data),
+    }
+  }
+
+  async deleteObject(
+    key: string,
+    _options?: StorageRequestOptions,
+  ): Promise<void> {
     this.objects.delete(assertSafeStorageKey(key))
   }
 
@@ -124,6 +315,7 @@ export class LocalStorageAdapter implements StorageAdapter {
     key: string,
     data: Buffer,
     _contentType: string,
+    _options?: StorageRequestOptions,
   ): Promise<StoredObjectMetadata> {
     const target = this.pathFor(key)
     await mkdir(dirname(target), { recursive: true })
@@ -131,7 +323,10 @@ export class LocalStorageAdapter implements StorageAdapter {
     return { key: assertSafeStorageKey(key), checksum: sha256(data), byteSize: data.length }
   }
 
-  async getObject(key: string): Promise<Buffer | null> {
+  async getObject(
+    key: string,
+    _options?: StorageRequestOptions,
+  ): Promise<Buffer | null> {
     try {
       return await readFile(this.pathFor(key))
     } catch (error) {
@@ -147,7 +342,36 @@ export class LocalStorageAdapter implements StorageAdapter {
     }
   }
 
-  async deleteObject(key: string): Promise<void> {
+  async statObject(
+    key: string,
+    _options?: StorageRequestOptions,
+  ): Promise<StoredObjectStat | null> {
+    const safeKey = assertSafeStorageKey(key)
+
+    try {
+      const info = await stat(this.pathFor(safeKey))
+      return {
+        key: safeKey,
+        byteSize: info.size,
+        checksum: null,
+      }
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        'code' in error &&
+        (error as NodeJS.ErrnoException).code === 'ENOENT'
+      ) {
+        return null
+      }
+
+      throw error
+    }
+  }
+
+  async deleteObject(
+    key: string,
+    _options?: StorageRequestOptions,
+  ): Promise<void> {
     await rm(this.pathFor(key), { force: true })
   }
 
@@ -196,28 +420,47 @@ export class R2StorageAdapter implements StorageAdapter {
     key: string,
     data: Buffer,
     contentType: string,
+    options?: StorageRequestOptions,
   ): Promise<StoredObjectMetadata> {
     const safeKey = assertSafeStorageKey(key)
-    await this.client.send(
-      new PutObjectCommand({
-        Bucket: this.config.bucketName,
-        Key: safeKey,
-        Body: data,
-        ContentType: contentType,
-        CacheControl: 'private, no-store',
-      }),
+    const checksum = sha256(data)
+    await runStorageRequest(
+      (signal) =>
+        this.client.send(
+          new PutObjectCommand({
+            Bucket: this.config.bucketName,
+            Key: safeKey,
+            Body: data,
+            ContentType: contentType,
+            ContentLength: data.length,
+            CacheControl: 'private, no-store',
+            Metadata: { sha256: checksum },
+          }),
+          { abortSignal: signal },
+        ),
+      options,
     )
 
-    return { key: safeKey, checksum: sha256(data), byteSize: data.length }
+    return { key: safeKey, checksum, byteSize: data.length }
   }
 
-  async getObject(key: string): Promise<Buffer | null> {
+  async getObject(
+    key: string,
+    options?: StorageRequestOptions,
+  ): Promise<Buffer | null> {
+    const safeKey = assertSafeStorageKey(key)
+
     try {
-      const response = await this.client.send(
-        new GetObjectCommand({
-          Bucket: this.config.bucketName,
-          Key: assertSafeStorageKey(key),
-        }),
+      const response = await runStorageRequest(
+        (signal) =>
+          this.client.send(
+            new GetObjectCommand({
+              Bucket: this.config.bucketName,
+              Key: safeKey,
+            }),
+            { abortSignal: signal },
+          ),
+        options,
       )
 
       if (!response.Body) {
@@ -239,12 +482,77 @@ export class R2StorageAdapter implements StorageAdapter {
     }
   }
 
-  async deleteObject(key: string): Promise<void> {
-    await this.client.send(
-      new DeleteObjectCommand({
-        Bucket: this.config.bucketName,
-        Key: assertSafeStorageKey(key),
-      }),
+  async statObject(
+    key: string,
+    options?: StorageRequestOptions,
+  ): Promise<StoredObjectStat | null> {
+    const safeKey = assertSafeStorageKey(key)
+
+    try {
+      const response = await runStorageRequest(
+        (signal) =>
+          this.client.send(
+            new HeadObjectCommand({
+              Bucket: this.config.bucketName,
+              Key: safeKey,
+            }),
+            { abortSignal: signal },
+          ),
+        options,
+      )
+
+      if (typeof response.ContentLength !== 'number') {
+        return null
+      }
+
+      return {
+        key: safeKey,
+        byteSize: response.ContentLength,
+        checksum: checksumFromHead(response),
+      }
+    } catch (error) {
+      if (
+        error &&
+        typeof error === 'object' &&
+        ('name' in error || '$metadata' in error)
+      ) {
+        const name = 'name' in error ? String(error.name) : ''
+        const status =
+          '$metadata' in error
+            ? (
+                error as {
+                  $metadata?: { httpStatusCode?: unknown }
+                }
+              ).$metadata?.httpStatusCode
+            : undefined
+
+        if (
+          name === 'NoSuchKey' ||
+          name === 'NotFound' ||
+          status === 404
+        ) {
+          return null
+        }
+      }
+
+      throw error
+    }
+  }
+
+  async deleteObject(
+    key: string,
+    options?: StorageRequestOptions,
+  ): Promise<void> {
+    await runStorageRequest(
+      (signal) =>
+        this.client.send(
+          new DeleteObjectCommand({
+            Bucket: this.config.bucketName,
+            Key: assertSafeStorageKey(key),
+          }),
+          { abortSignal: signal },
+        ),
+      options,
     )
   }
 
@@ -280,6 +588,10 @@ class UnconfiguredStorageAdapter implements StorageAdapter {
   }
 
   async getObject(): Promise<Buffer | null> {
+    return this.fail()
+  }
+
+  async statObject(): Promise<StoredObjectStat | null> {
     return this.fail()
   }
 

@@ -13,7 +13,10 @@ import type { ReportTemplate } from '../src/reports/pdf-shared.js'
 import type { ReportActor } from '../src/reports/repository.js'
 import { ReportWorkflowService } from '../src/reports/workflow-service.js'
 import { MockPaymentProvider } from '../src/billing/provider.js'
-import { MemoryStorageAdapter } from '../src/storage/storage.js'
+import {
+  MemoryStorageAdapter,
+  StorageTimeoutError,
+} from '../src/storage/storage.js'
 import { FakeAuthRepository } from './helpers/fake-auth-repository.js'
 import { buildReleaseSeed } from './helpers/fake-release-repository.js'
 import { makeReportData, type FixturePupil } from './helpers/report-fixtures.js'
@@ -1071,6 +1074,173 @@ describe('durable report generation worker', () => {
       percentage: 100,
     })
     expect(retried.batch.releaseStatus).toBe('RELEASED')
+    expect(runtime.repository.versions.size).toBe(2)
+  })
+
+  it('defers an in-flight pupil on the worker deadline without recording a permanent failure and resumes it later', async () => {
+    let slowSecondPupil = true
+    class DeadlineStorage extends MemoryStorageAdapter {
+      override async putObject(
+        key: string,
+        data: Buffer,
+        contentType: string,
+        options?: Parameters<MemoryStorageAdapter['putObject']>[3],
+      ) {
+        if (slowSecondPupil && key.includes('/pupil-0002/')) {
+          return await new Promise<never>((_, reject) => {
+            const abort = () => {
+              const reason = options?.signal?.reason
+              reject(reason instanceof Error ? reason : new Error('Aborted'))
+            }
+
+            if (options?.signal?.aborted) {
+              abort()
+              return
+            }
+
+            options?.signal?.addEventListener('abort', abort, { once: true })
+          })
+        }
+
+        return super.putObject(key, data, contentType, options)
+      }
+    }
+
+    const runtime = createReportRuntime({
+      data: makeReportData({ pupils: makePupils(2) }),
+      storage: new DeadlineStorage(),
+      worker: {
+        concurrency: 1,
+        batchSize: 10,
+        timeBudgetMs: 1_000,
+        leaseTtlMs: 60_000,
+      },
+    })
+    const request = await runtime.createRequest()
+    const first = await runtime.workflow.generate(
+      runtime.platformActor,
+      request.batch.id,
+      runtime.platformReleaseAudit,
+    )
+
+    expect(first.batch.generationStatus).toBe('RUNNING')
+    expect(first.batch.progress).toMatchObject({
+      status: 'RUNNING',
+      generated: 1,
+      failed: 0,
+      processing: 0,
+    })
+    expect(runtime.repository.versions.size).toBe(1)
+    expect(
+      runtime.repository.failures.filter(
+        (failure) => failure.batchId === request.batch.id,
+      ),
+    ).toEqual([])
+
+    // The lease is released even though the invocation stopped at its deadline.
+    expect(
+      await runtime.leaseStore.acquire(
+        reportBatchLeaseKey(request.batch.id),
+        'probe-owner',
+        1_000,
+      ),
+    ).toBe(true)
+    await runtime.leaseStore.release(
+      reportBatchLeaseKey(request.batch.id),
+      'probe-owner',
+    )
+
+    slowSecondPupil = false
+    const resumed = await runtime.workerService.run({
+      batchId: request.batch.id,
+    })
+    expect(resumed.results[0]).toMatchObject({
+      completed: true,
+      hasMore: false,
+      released: true,
+      status: 'COMPLETED',
+      processed: 1,
+    })
+    expect(runtime.repository.versions.size).toBe(2)
+  })
+
+  it('defers a pupil on a storage timeout without recording a permanent failure and resumes it later', async () => {
+    let timeoutSecondPupil = true
+    class TimeoutStorage extends MemoryStorageAdapter {
+      override async putObject(
+        key: string,
+        data: Buffer,
+        contentType: string,
+        options?: Parameters<MemoryStorageAdapter['putObject']>[3],
+      ) {
+        if (timeoutSecondPupil && key.includes('/pupil-0002/')) {
+          throw new StorageTimeoutError()
+        }
+
+        return super.putObject(key, data, contentType, options)
+      }
+    }
+
+    const storage = new TimeoutStorage()
+    const runtime = createReportRuntime({
+      data: makeReportData({ pupils: makePupils(2) }),
+      storage,
+      worker: {
+        concurrency: 1,
+        batchSize: 10,
+        timeBudgetMs: 60_000,
+        leaseTtlMs: 60_000,
+      },
+    })
+    const request = await runtime.createRequest()
+    const first = await runtime.workflow.generate(
+      runtime.platformActor,
+      request.batch.id,
+      runtime.platformReleaseAudit,
+    )
+
+    expect(first.batch.generationStatus).toBe('RUNNING')
+    expect(first.batch.progress).toMatchObject({
+      status: 'RUNNING',
+      generated: 1,
+      failed: 0,
+      processing: 0,
+    })
+    expect(runtime.repository.batches.get(request.batch.id)).toMatchObject({
+      status: 'RUNNING',
+      generatedCount: 1,
+      failedCount: 0,
+    })
+    expect(runtime.repository.versions.size).toBe(1)
+    expect(
+      runtime.repository.failures.filter(
+        (failure) => failure.batchId === request.batch.id,
+      ),
+    ).toEqual([])
+    expect(
+      await runtime.leaseStore.acquire(
+        reportBatchLeaseKey(request.batch.id),
+        'probe-owner',
+        1_000,
+      ),
+    ).toBe(true)
+    await runtime.leaseStore.release(
+      reportBatchLeaseKey(request.batch.id),
+      'probe-owner',
+    )
+
+    timeoutSecondPupil = false
+    const resumed = await runtime.workerService.run({
+      batchId: request.batch.id,
+    })
+    expect(resumed.results[0]).toMatchObject({
+      completed: true,
+      hasMore: false,
+      released: true,
+      status: 'COMPLETED',
+      processed: 1,
+      error: null,
+    })
     expect(runtime.repository.versions.size).toBe(2)
   })
 

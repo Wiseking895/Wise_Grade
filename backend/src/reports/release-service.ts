@@ -1,5 +1,9 @@
 import { HttpError } from '../errors/http-error.js'
-import { sha256, type StorageAdapter } from '../storage/storage.js'
+import {
+  isStorageAbortError,
+  sha256,
+  type StorageAdapter,
+} from '../storage/storage.js'
 import type {
   PlatformReportActor,
   PlatformReportSchoolScope,
@@ -117,6 +121,10 @@ export interface PlatformReportPreview {
 export interface ReportReleaseServiceOptions {
   repository: ReportReleaseRepository
   storage: StorageAdapter
+  /** Bounded parallelism for non-destructive report-file metadata checks. */
+  verificationConcurrency?: number
+  /** Overall budget for one eligibility file-verification pass. */
+  verificationTimeoutMs?: number
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -196,10 +204,20 @@ function requireReason(reason: string): string {
 export class ReportReleaseService {
   private readonly repository: ReportReleaseRepository
   private readonly storage: StorageAdapter
+  private readonly verificationConcurrency: number
+  private readonly verificationTimeoutMs: number
 
   constructor(options: ReportReleaseServiceOptions) {
     this.repository = options.repository
     this.storage = options.storage
+    this.verificationConcurrency = Math.max(
+      1,
+      Math.min(32, Math.floor(options.verificationConcurrency ?? 16)),
+    )
+    this.verificationTimeoutMs = Math.max(
+      100,
+      Math.floor(options.verificationTimeoutMs ?? 10_000),
+    )
   }
 
   async listSchoolBatches(
@@ -999,7 +1017,100 @@ export class ReportReleaseService {
       )
     }
 
-    for (const version of record.versions) {
+    const fileIssues = new Map<
+      number,
+      | 'REPORT_FILE_MISSING'
+      | 'REPORT_INTEGRITY_FAILED'
+      | 'REPORT_VERIFICATION_UNAVAILABLE'
+    >()
+
+    // Only a completed batch can be eligible; while it is RUNNING there is no
+    // release decision to make, so polling must not issue hundreds of storage
+    // probes for reports that are still being generated.
+    if (
+      checkFiles &&
+      batch.status === 'COMPLETED' &&
+      record.versions.length > 0
+    ) {
+      const overall = new AbortController()
+      let overallTimedOut = false
+      const timer = setTimeout(() => {
+        overallTimedOut = true
+        overall.abort()
+      }, this.verificationTimeoutMs)
+      timer.unref?.()
+
+      let cursor = 0
+      const verifyOne = async (): Promise<void> => {
+        while (!overall.signal.aborted) {
+          const index = cursor
+          cursor += 1
+
+          if (index >= record.versions.length) {
+            return
+          }
+
+          const version = record.versions[index]!
+          let issue:
+            | 'REPORT_FILE_MISSING'
+            | 'REPORT_INTEGRITY_FAILED'
+            | 'REPORT_VERIFICATION_UNAVAILABLE'
+            | null = null
+
+          try {
+            const metadata = await this.storage.statObject(version.storageKey, {
+              signal: overall.signal,
+              timeoutMs: Math.min(5_000, this.verificationTimeoutMs),
+            })
+
+            if (!metadata) {
+              issue = 'REPORT_FILE_MISSING'
+            } else if (
+              metadata.byteSize !== version.byteSize ||
+              (metadata.checksum !== null &&
+                metadata.checksum !== version.checksum)
+            ) {
+              issue = 'REPORT_INTEGRITY_FAILED'
+            }
+          } catch (error) {
+            issue =
+              overall.signal.aborted || isStorageAbortError(error)
+                ? 'REPORT_VERIFICATION_UNAVAILABLE'
+                : 'REPORT_FILE_MISSING'
+          }
+
+          if (issue) {
+            fileIssues.set(index, issue)
+          }
+        }
+      }
+
+      try {
+        await Promise.all(
+          Array.from(
+            {
+              length: Math.min(
+                this.verificationConcurrency,
+                record.versions.length,
+              ),
+            },
+            () => verifyOne(),
+          ),
+        )
+      } finally {
+        clearTimeout(timer)
+      }
+
+      if (
+        overall.signal.aborted &&
+        overallTimedOut &&
+        cursor < record.versions.length
+      ) {
+        fileIssues.set(record.versions.length - 1, 'REPORT_VERIFICATION_UNAVAILABLE')
+      }
+    }
+
+    for (const [versionIndex, version] of record.versions.entries()) {
       if (
         version.schoolId !== batch.schoolId ||
         version.reportCardSchoolId !== batch.schoolId ||
@@ -1028,26 +1139,22 @@ export class ReportReleaseService {
         continue
       }
 
-      let data: Buffer | null
+      const issue = fileIssues.get(versionIndex)
 
-      try {
-        data = await this.storage.getObject(version.storageKey)
-      } catch {
-        data = null
-      }
-
-      if (!data) {
+      if (issue === 'REPORT_FILE_MISSING') {
         add(
           'REPORT_FILE_MISSING',
           'A generated report file is missing from private storage.',
         )
-        continue
-      }
-
-      if (data.length !== version.byteSize || sha256(data) !== version.checksum) {
+      } else if (issue === 'REPORT_INTEGRITY_FAILED') {
         add(
           'REPORT_INTEGRITY_FAILED',
           'A generated report file failed integrity verification.',
+        )
+      } else if (issue === 'REPORT_VERIFICATION_UNAVAILABLE') {
+        add(
+          'REPORT_VERIFICATION_UNAVAILABLE',
+          'Report files could not be verified in time. Try again before releasing.',
         )
       }
     }

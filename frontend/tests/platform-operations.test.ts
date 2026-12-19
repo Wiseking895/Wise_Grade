@@ -118,6 +118,8 @@ describe('platform operations privacy and honesty', () => {
     assert.match(page, /advancePlatformReportBatch/)
     assert.match(page, /advanceInFlightRef/)
     assert.match(page, /attemptsWithoutProgress/)
+    assert.match(page, /maxAttemptsWithoutProgress/)
+    assert.match(page, /Automatic continuation paused/)
     assert.match(page, /generationStatus === 'RUNNING'/)
     for (const blocked of ['RELEASED', 'ON_HOLD', 'RETURNED']) {
       assert.match(page, new RegExp(`releaseStatus !== '${blocked}'`))
