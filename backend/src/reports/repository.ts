@@ -382,7 +382,16 @@ export interface ReportFailureRecord {
   pupilName: string | null
   code: string
   message: string
+  stage: string | null
+  category: string | null
+  retryable: boolean
+  missingInput: boolean
+  attemptCount: number
+  lastAttemptAt: Date | null
+  clearedAt: Date | null
   createdAt: Date
+  /** Human-readable correction/retry guidance derived from the code. */
+  guidance?: string
 }
 
 export interface ReportCardRecord {
@@ -441,6 +450,19 @@ export interface StoredObject {
   mimeType: string
   fileName: string
   checksum: string
+}
+
+export interface ReportFailureRecordInput {
+  batchId: string
+  academicYearId: string
+  academicTermId: string
+  classId: string
+  pupilId: string | null
+  pupilName?: string | null
+  code: string
+  message: string
+  /** Actual pipeline phase; defaults from code classification when omitted. */
+  stage?: string | null
 }
 
 export interface ReportBatchDetail extends ReportBatchRecord {
@@ -593,6 +615,8 @@ export interface ReportRepository {
       mode: 'generate' | 'retry'
       audit: ReportAuditContext
       requestedPupilCount?: number
+      /** When present, retry only the active failures for these pupils. */
+      pupilIds?: string[]
     },
   ): Promise<ReportBatchClaimResult>
 
@@ -647,15 +671,7 @@ export interface ReportRepository {
 
   recordFailure(
     actor: ReportActor,
-    input: {
-      batchId: string
-      academicYearId: string
-      academicTermId: string
-      classId: string
-      pupilId: string | null
-      code: string
-      message: string
-    },
+    input: ReportFailureRecordInput,
   ): Promise<ReportFailureRecord>
 
   saveGeneratedReport(

@@ -178,7 +178,7 @@ describe('report service generation', () => {
     ).toBe('Second authorized remark.')
   })
 
-  it('records per-pupil failures instead of producing an incomplete report', async () => {
+  it('renders placeholder subjects for missing marks instead of failing or producing invented totals', async () => {
     const data = makeReportData()
     data.scores = data.scores.filter(
       (score) =>
@@ -197,12 +197,33 @@ describe('report service generation', () => {
       audit,
     )
 
-    expect(result.batch.status).toBe('COMPLETED_WITH_FAILURES')
-    expect(result.batch.generatedCount).toBe(2)
-    expect(result.batch.failedCount).toBe(1)
-    expect(repository.failures).toHaveLength(1)
-    expect(repository.failures[0]!.code).toBe('RESULT_MISSING')
-    expect(repository.cards.size).toBe(2)
+    expect(result.batch.status).toBe('COMPLETED')
+    expect(result.batch.generatedCount).toBe(3)
+    expect(result.batch.failedCount).toBe(0)
+    expect(repository.failures).toHaveLength(0)
+    expect(repository.cards.size).toBe(3)
+    const esiVersion = [...repository.versions.values()].find(
+      (version) =>
+        [...repository.cards.values()].some(
+          (card) =>
+            card.id === version.reportCardId &&
+            card.pupilId === 'pupil-esi',
+        ),
+    )!
+    const snapshot = esiVersion.snapshot as {
+      academic: {
+        subjects: Array<{ subjectId: string; totalScore: string | null }>
+        total: string | null
+        aggregate: { display: string }
+      }
+    }
+    expect(
+      snapshot.academic.subjects.find(
+        (subject) => subject.subjectId === 'sub-science',
+      )?.totalScore,
+    ).toBeNull()
+    expect(snapshot.academic.total).toBeNull()
+    expect(snapshot.academic.aggregate.display).toBe('N/A')
   })
 
   it('retries only pupils whose generation actually failed', async () => {
@@ -236,11 +257,13 @@ describe('report service generation', () => {
     expect(retried[0]!.batch.status).toBe('COMPLETED')
     expect(retried[0]!.results).toHaveLength(1)
     expect(retried[0]!.results[0]!.pupilId).toBe('pupil-esi')
-    expect(repository.failures).toHaveLength(0)
+    expect(repository.failures).toHaveLength(1)
+    expect(repository.failures[0]!.clearedAt).not.toBeNull()
+    expect(repository.failures[0]!.attemptCount).toBe(1)
     expect(repository.cards.size).toBe(3)
   })
 
-  it('refuses to retry a request blocked only by eligibility', async () => {
+  it('tolerates missing scores as placeholders and reports no retryable failures remain', async () => {
     const data = makeReportData()
     data.scores = data.scores.filter(
       (score) =>
@@ -259,8 +282,8 @@ describe('report service generation', () => {
       audit,
     )
 
-    expect(first.batch.status).toBe('COMPLETED_WITH_FAILURES')
-    expect(repository.failures[0]!.code).toBe('RESULT_MISSING')
+    expect(first.batch.status).toBe('COMPLETED')
+    expect(repository.failures).toHaveLength(0)
 
     await expect(
       service.retryBatch(admin, first.batch.id, audit),
@@ -914,7 +937,7 @@ describe('report date order validation', () => {
     })
   })
 
-  it('surfaces missing calendar dates through eligibility and generation', async () => {
+  it('tolerates missing calendar dates through eligibility and generates N/A placeholders', async () => {
     const { service, repository } = setup(
       makeReportData({ nextTerm: null }),
     )
@@ -925,11 +948,11 @@ describe('report date order validation', () => {
       classId: 'class-1',
     })
 
-    expect(eligibility.eligibleCount).toBe(0)
+    expect(eligibility.eligibleCount).toBe(3)
     expect(eligibility.pupils).toHaveLength(3)
     for (const pupil of eligibility.pupils) {
-      expect(pupil.eligible).toBe(false)
-      expect(pupil.failure?.code).toBe('REPORT_REOPENING_DATE_MISSING')
+      expect(pupil.eligible).toBe(true)
+      expect(pupil.failure).toBeNull()
     }
 
     const generated = await service.generate(
@@ -943,16 +966,15 @@ describe('report date order validation', () => {
       audit,
     )
 
-    expect(generated.batch.status).toBe('FAILED')
-    expect(generated.batch.generatedCount).toBe(0)
+    expect(generated.batch.status).toBe('COMPLETED')
+    expect(generated.batch.generatedCount).toBe(3)
+    expect(generated.batch.failedCount).toBe(0)
     expect(generated.results).toHaveLength(3)
-    expect(
-      generated.results.every(
-        (item) =>
-          item.status === 'FAILED' &&
-          item.failureCode === 'REPORT_REOPENING_DATE_MISSING',
-      ),
-    ).toBe(true)
-    expect(repository.versions.size).toBe(0)
+    expect(repository.versions.size).toBe(3)
+    for (const version of repository.versions.values()) {
+      expect(version.snapshot).toMatchObject({
+        document: { closingDate: '2026-07-31', reopeningDate: null },
+      })
+    }
   })
 })

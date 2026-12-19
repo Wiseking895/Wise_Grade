@@ -26,6 +26,7 @@ import type {
   SaveGeneratedReportInput,
 } from '../../src/reports/repository.js'
 import { blocksNewTermRequest } from '../../src/reports/request-guard.js'
+import { failureDiagnosticFor } from '../../src/reports/failure-diagnostics.js'
 
 interface StoredCard extends ReportCardRecord {
   academicTermId: string
@@ -544,6 +545,7 @@ export class FakeReportRepository implements ReportRepository {
       mode: 'generate' | 'retry'
       audit: ReportAuditContext
       requestedPupilCount?: number
+      pupilIds?: string[]
     },
   ): Promise<ReportBatchClaimResult> {
     const batch = this.batches.get(batchId)
@@ -580,13 +582,38 @@ export class FakeReportRepository implements ReportRepository {
         )
       }
 
-      const retryable = this.failures.filter(
+      const requestedPupilIds =
+        input.pupilIds && input.pupilIds.length > 0
+          ? new Set(input.pupilIds)
+          : null
+      const allActive = this.failures.filter(
         (failure) =>
-          failure.batchId === batchId && failure.code === 'GENERATION_FAILED',
+          failure.batchId === batchId && failure.clearedAt === null,
+      )
+
+      if (requestedPupilIds !== null) {
+        const missing = [...requestedPupilIds].filter(
+          (pupilId) =>
+            !allActive.some((failure) => failure.pupilId === pupilId),
+        )
+
+        if (missing.length > 0) {
+          throw new HttpError(
+            404,
+            'The selected pupil has no active generation failure to retry.',
+          )
+        }
+      }
+
+      const active = allActive.filter(
+        (failure) =>
+          requestedPupilIds === null ||
+          (failure.pupilId !== null && requestedPupilIds.has(failure.pupilId)),
       )
 
       if (
-        retryable.length === 0 &&
+        active.length === 0 &&
+        requestedPupilIds === null &&
         !(batch.status === 'FAILED' && batch.fatalError)
       ) {
         throw new HttpError(
@@ -595,17 +622,12 @@ export class FakeReportRepository implements ReportRepository {
         )
       }
 
-      for (let index = this.failures.length - 1; index >= 0; index -= 1) {
-        const failure = this.failures[index]!
-        if (
-          failure.batchId === batchId &&
-          failure.code === 'GENERATION_FAILED'
-        ) {
-          this.failures.splice(index, 1)
-        }
+      const clearedAt = new Date()
+      for (const failure of active) {
+        failure.clearedAt = clearedAt
       }
       const distinctPupils = new Set(
-        retryable
+        active
           .map((failure) => failure.pupilId)
           .filter((pupilId): pupilId is string => Boolean(pupilId)),
       ).size
@@ -622,9 +644,10 @@ export class FakeReportRepository implements ReportRepository {
         )
       }
 
-      for (let index = this.failures.length - 1; index >= 0; index -= 1) {
-        if (this.failures[index]!.batchId === batchId) {
-          this.failures.splice(index, 1)
+      const clearedAt = new Date()
+      for (const failure of this.failures) {
+        if (failure.batchId === batchId && failure.clearedAt === null) {
+          failure.clearedAt = clearedAt
         }
       }
       failedCount = 0
@@ -787,15 +810,15 @@ export class FakeReportRepository implements ReportRepository {
   ) {
     const remove = new Set(pupilIds)
 
-    for (let index = this.failures.length - 1; index >= 0; index -= 1) {
-      const failure = this.failures[index]!
-
+    const clearAt = new Date()
+    for (const failure of this.failures) {
       if (
         failure.batchId === batchId &&
         failure.pupilId !== null &&
-        remove.has(failure.pupilId)
+        remove.has(failure.pupilId) &&
+        failure.clearedAt === null
       ) {
-        this.failures.splice(index, 1)
+        failure.clearedAt = clearAt
       }
     }
 
@@ -849,21 +872,60 @@ export class FakeReportRepository implements ReportRepository {
       academicTermId: string
       classId: string
       pupilId: string | null
+      pupilName?: string | null
       code: string
       message: string
+      stage?: string | null
     },
   ) {
     const data = this.findData(actor.schoolId, input.classId)
     const pupil = data?.pupils.find((item) => item.id === input.pupilId)
+    const diagnostic = failureDiagnosticFor(
+      input.code,
+      (input.stage as never) ?? undefined,
+    )
+    const now = new Date()
+    const existing = this.failures.find(
+      (failure) =>
+        failure.batchId === input.batchId &&
+        failure.pupilId === input.pupilId,
+    )
+
+    if (existing) {
+      existing.classId = input.classId
+      existing.code = input.code
+      existing.message = input.message
+      existing.stage = diagnostic.stage
+      existing.category = diagnostic.category
+      existing.retryable = diagnostic.retryable
+      existing.missingInput = diagnostic.missingInput
+      existing.attemptCount += 1
+      existing.lastAttemptAt = now
+      existing.clearedAt = null
+      existing.guidance = diagnostic.guidance
+      if (input.pupilName) {
+        existing.pupilName = input.pupilName
+      }
+      return existing
+    }
+
     const record: ReportFailureRecord = {
       id: randomUUID(),
       batchId: input.batchId,
       classId: input.classId,
       pupilId: input.pupilId,
-      pupilName: pupil ? fullName(pupil) : null,
+      pupilName: input.pupilName ?? (pupil ? fullName(pupil) : null),
       code: input.code,
       message: input.message,
-      createdAt: new Date(),
+      stage: diagnostic.stage,
+      category: diagnostic.category,
+      retryable: diagnostic.retryable,
+      missingInput: diagnostic.missingInput,
+      attemptCount: 1,
+      lastAttemptAt: now,
+      clearedAt: null,
+      createdAt: now,
+      guidance: diagnostic.guidance,
     }
 
     this.failures.push(record)
@@ -1066,7 +1128,8 @@ export class FakeReportRepository implements ReportRepository {
       ? this.findData(actor.schoolId, batch.classId)
       : null
     const failures = this.failures.filter(
-      (failure) => failure.batchId === batch.id,
+      (failure) =>
+        failure.batchId === batch.id && failure.clearedAt === null,
     )
     const versions = [...this.versions.values()]
       .filter((version) => version.batchId === batch.id)

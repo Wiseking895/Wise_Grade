@@ -99,7 +99,7 @@ export function subjectWeightLabel(
 ): string {
   const subject = snapshot.academic.subjects[subjectIndex]
 
-  if (!subject) {
+  if (!subject?.weights) {
     return ''
   }
 

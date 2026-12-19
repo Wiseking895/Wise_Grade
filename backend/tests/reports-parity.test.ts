@@ -137,8 +137,21 @@ describe('report calculation parity with Phase 4', () => {
       ],
     })
     const missingBuild = buildReportSet(missingData).builds[0]!
-    expect(missingBuild.eligible).toBe(false)
-    expect(missingBuild.failure?.code).toBe('RESULT_MISSING')
-    expect(missingBuild.snapshot).toBeNull()
+    // Missing score is a tolerated placeholder: not eligible for a numeric
+    // total, and never coerced to zero.
+    expect(missingBuild.eligible).toBe(true)
+    expect(missingBuild.failure).toBeNull()
+    expect(missingBuild.snapshot).not.toBeNull()
+    expect(missingBuild.snapshot!.academic.subjects[0]).toMatchObject({
+      classScore: null,
+      examScore: null,
+      totalScore: null,
+      grade: null,
+      remark: null,
+    })
+    expect(missingBuild.snapshot!.academic.total).toBeNull()
+    expect(missingBuild.snapshot!.academic.average).toBeNull()
+    expect(missingBuild.snapshot!.academic.aggregate.display).toBe('N/A')
+    expect(missingBuild.snapshot!.document.classPositionDisplay).toBe('N/A')
   })
 })

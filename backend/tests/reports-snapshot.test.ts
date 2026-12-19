@@ -89,7 +89,8 @@ describe('report snapshot generation', () => {
       exam: '60.00',
       total: '100.00',
     })
-    expect(snapshot.academic.subjects[1]!.weights.sba).toBe('50.00')
+    expect(snapshot.academic.subjects[1]!.weights).not.toBeNull()
+    expect(snapshot.academic.subjects[1]!.weights!.sba).toBe('50.00')
   })
 
   it('summarizes the grouped standard policy as 30% SBA and 70% examination', () => {
@@ -258,7 +259,7 @@ describe('report snapshot generation', () => {
     ])
   })
 
-  it('refuses to generate when any required subject result is missing', () => {
+  it('renders a placeholder subject without inventing marks, totals or positions when a score is missing', () => {
     const data = makeReportData({
       pupils: [
         {
@@ -269,9 +270,27 @@ describe('report snapshot generation', () => {
     })
     const build = snapshotFor(data)
 
-    expect(build.eligible).toBe(false)
-    expect(build.failure?.code).toBe('RESULT_MISSING')
-    expect(build.snapshot).toBeNull()
+    expect(build.eligible).toBe(true)
+    expect(build.failure).toBeNull()
+    const snapshot = build.snapshot!
+    const science = snapshot.academic.subjects.find(
+      (row) => row.subjectId === 'sub-science',
+    )!
+    expect(science).toMatchObject({
+      classScore: null,
+      examScore: null,
+      totalScore: null,
+      subjectPosition: null,
+      grade: null,
+      remark: null,
+    })
+    // A partial accepted set is never summed or positioned as if complete.
+    expect(snapshot.academic.total).toBeNull()
+    expect(snapshot.academic.average).toBeNull()
+    expect(snapshot.academic.examTotal).toBeNull()
+    expect(snapshot.academic.aggregate.display).toBe('N/A')
+    expect(snapshot.document.classPosition).toBeNull()
+    expect(snapshot.document.classPositionDisplay).toBe('N/A')
   })
 
   it('treats an explicit zero as a complete score', () => {
@@ -290,25 +309,47 @@ describe('report snapshot generation', () => {
     expect(build.snapshot!.academic.subjects[0]!.grade).toBe('F')
   })
 
-  it('rejects an accepted result whose stored grade contradicts the grading snapshot', () => {
+  it('uses the stored grading scale when a stored grade label contradicts it', () => {
     const data = makeReportData()
     data.scores[0] = { ...data.scores[0]!, gradeLabel: 'Z' }
     const build = snapshotFor(data)
 
-    expect(build.eligible).toBe(false)
-    expect(build.failure?.code).toBe('GRADE_SNAPSHOT_MISMATCH')
+    expect(build.eligible).toBe(true)
+    expect(build.failure).toBeNull()
+    expect(build.snapshot!.academic.subjects[0]).toMatchObject({
+      totalScore: '92.00',
+      grade: 'A',
+    })
   })
 
-  it('refuses to generate when a subject submission is not accepted', () => {
+  it('renders a placeholder when a subject submission is not accepted', () => {
     const data = makeReportData()
     data.submissions[1] = { ...data.submissions[1]!, status: 'SUBMITTED' }
     const build = snapshotFor(data)
 
-    expect(build.eligible).toBe(false)
-    expect(build.failure?.code).toBe('RESULT_NOT_ACCEPTED')
+    expect(build.eligible).toBe(true)
+    expect(build.failure).toBeNull()
+    const snapshot = build.snapshot!
+    const english = snapshot.academic.subjects.find(
+      (row) => row.subjectId === 'sub-english',
+    )!
+    expect(english).toMatchObject({
+      classScore: null,
+      examScore: null,
+      totalScore: null,
+      grade: null,
+      remark: null,
+      weights: null,
+      policyId: null,
+      gradingSchemeId: null,
+    })
+    expect(snapshot.academic.total).toBeNull()
+    expect(snapshot.academic.average).toBeNull()
+    expect(snapshot.academic.aggregate.display).toBe('N/A')
+    expect(snapshot.source.acceptedSubmissions).toBe(2)
   })
 
-  it('validates required attendance and attendance bounds', () => {
+  it('tolerates missing attendance as N/A but rejects contradictory bounds', () => {
     const missing = makeReportData({
       pupils: [
         {
@@ -318,7 +359,16 @@ describe('report snapshot generation', () => {
         },
       ],
     })
-    expect(snapshotFor(missing).failure?.code).toBe('ATTENDANCE_MISSING')
+    const missingBuild = snapshotFor(missing)
+    expect(missingBuild.eligible).toBe(true)
+    expect(missingBuild.failure).toBeNull()
+    expect(missingBuild.snapshot!.attendance).toMatchObject({
+      daysOpened: null,
+      daysAttended: null,
+      display: 'N/A',
+      complete: false,
+    })
+    expect(missingBuild.snapshot!.academic.total).toBe('264.00')
 
     const invalid = makeReportData({
       pupils: [
@@ -329,7 +379,10 @@ describe('report snapshot generation', () => {
         },
       ],
     })
-    expect(snapshotFor(invalid).failure?.code).toBe('ATTENDANCE_INVALID')
+    const invalidBuild = snapshotFor(invalid)
+    expect(invalidBuild.eligible).toBe(false)
+    expect(invalidBuild.failure?.code).toBe('ATTENDANCE_INVALID')
+    expect(invalidBuild.snapshot).toBeNull()
 
     const optional = makeReportData({
       settings: { attendanceRequired: false },
@@ -594,7 +647,7 @@ describe('report snapshot generation', () => {
     expect(snapshot.document.reopeningDate).toBe('2026-09-15')
   })
 
-  it('blocks generation when the next academic term is not configured', () => {
+  it('renders N/A reopening date when the next academic term is not configured', () => {
     const data = makeReportData({
       nextTerm: null,
       pupils: [
@@ -608,28 +661,29 @@ describe('report snapshot generation', () => {
     const built = buildReportSet(data)
     const build = built.builds[0]!
 
-    expect(built.eligibleCount).toBe(0)
-    expect(build.eligible).toBe(false)
-    expect(build.snapshot).toBeNull()
-    expect(build.failure?.code).toBe('REPORT_REOPENING_DATE_MISSING')
-    expect(build.failure?.message).toMatch(/School Admin/)
-    expect(build.failure?.message).toMatch(/academic calendar/)
+    expect(built.eligibleCount).toBe(1)
+    expect(build.eligible).toBe(true)
+    expect(build.failure).toBeNull()
+    expect(build.snapshot).not.toBeNull()
+    expect(build.snapshot!.document.closingDate).toBe('2026-07-31')
+    expect(build.snapshot!.document.reopeningDate).toBeNull()
+    expect(build.snapshot!.attendance.display).toBe('N/A')
   })
 
-  it('blocks generation when the closing date is invalid', () => {
+  it('renders N/A closing date when the term closing date is invalid', () => {
     const data = makeReportData()
     data.academicTerm.endsOn = '2026-02-30'
     const built = buildReportSet(data)
 
-    expect(built.eligibleCount).toBe(0)
-    expect(built.builds[0]!.failure?.code).toBe(
-      'REPORT_CLOSING_DATE_INVALID',
-    )
-    expect(built.builds[0]!.failure?.message).toMatch(/School Admin/)
-    expect(built.builds[0]!.failure?.message).toMatch(/academic calendar/)
+    expect(built.eligibleCount).toBe(3)
+    const build = built.builds[0]!
+    expect(build.eligible).toBe(true)
+    expect(build.failure).toBeNull()
+    expect(build.snapshot!.document.closingDate).toBeNull()
+    expect(build.snapshot!.document.reopeningDate).toBe('2026-09-15')
   })
 
-  it('blocks generation when the reopening date is invalid or not later than closing', () => {
+  it('renders N/A reopening date when it is invalid or not later than closing', () => {
     const invalid = makeReportData({
       nextTerm: {
         id: 'term-next-1',
@@ -640,9 +694,10 @@ describe('report snapshot generation', () => {
         endsOn: '2026-12-18',
       },
     })
-    expect(buildReportSet(invalid).builds[0]!.failure?.code).toBe(
-      'REPORT_REOPENING_DATE_INVALID',
-    )
+    const invalidBuild = buildReportSet(invalid).builds[0]!
+    expect(invalidBuild.eligible).toBe(true)
+    expect(invalidBuild.failure).toBeNull()
+    expect(invalidBuild.snapshot!.document.reopeningDate).toBeNull()
 
     for (const startsOn of ['2026-07-31', '2026-07-30']) {
       const reversed = makeReportData({
@@ -656,12 +711,9 @@ describe('report snapshot generation', () => {
         },
       })
       const build = buildReportSet(reversed).builds[0]!
-      expect(build.eligible, startsOn).toBe(false)
-      expect(build.failure?.code, startsOn).toBe(
-        'REPORT_REOPENING_DATE_INVALID',
-      )
-      expect(build.failure?.message, startsOn).toMatch(/later than/)
-      expect(build.failure?.message, startsOn).toMatch(/academic calendar/)
+      expect(build.eligible, startsOn).toBe(true)
+      expect(build.failure, startsOn).toBeNull()
+      expect(build.snapshot!.document.reopeningDate, startsOn).toBeNull()
     }
   })
 

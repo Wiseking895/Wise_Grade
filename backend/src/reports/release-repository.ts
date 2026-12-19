@@ -65,10 +65,21 @@ export interface ReportReleaseVersionRecord {
 }
 
 export interface ReportReleaseFailureRecord {
+  id?: string
+  batchId?: string
+  classId?: string | null
+  className?: string | null
   pupilId: string | null
   pupilName: string | null
   code: string
   message: string
+  stage?: string | null
+  category?: string | null
+  retryable?: boolean
+  missingInput?: boolean
+  attemptCount?: number
+  lastAttemptAt?: Date | null
+  clearedAt?: Date | null
 }
 
 /**

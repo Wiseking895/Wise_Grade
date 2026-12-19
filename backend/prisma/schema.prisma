@@ -1596,6 +1596,24 @@ model ReportGenerationFailure {
   code    String @db.VarChar(80)
   message String @db.VarChar(1000)
 
+  /// Actual pipeline phase that failed (VALIDATION, DATA_RETRIEVAL,
+  /// CALCULATION, PDF_GENERATION, STORAGE, PERSISTENCE). Legacy rows may carry
+  /// the historical GENERATION stage.
+  stage String? @db.VarChar(40)
+  /// MISSING_INPUT, INVALID_DATA or INFRASTRUCTURE.
+  category String? @db.VarChar(40)
+  /// True when retrying the same pupil without editing data is safe.
+  retryable    Boolean @default(false)
+  /// True when tolerating an absent/incomplete optional input allowed a
+  /// placeholder report instead of a hard failure.
+  missingInput Boolean @default(false)
+  attemptCount Int     @default(1)
+  lastAttemptAt DateTime?
+  pupilName     String?   @db.VarChar(255)
+  /// Soft-clear marker: rows are retained for attempt history, while active
+  /// failures are those with clearedAt = null.
+  clearedAt DateTime?
+
   createdAt DateTime @default(now())
 
   school       School                @relation(fields: [schoolId], references: [id], onDelete: Cascade)
@@ -1607,6 +1625,8 @@ model ReportGenerationFailure {
 
   @@index([schoolId, batchId])
   @@index([batchId, pupilId])
+  @@index([batchId, clearedAt])
+  @@index([batchId, pupilId, clearedAt])
 }
 
 // ---------------------------------------------------------------------------

@@ -281,18 +281,19 @@ describe('ReportService.getClassRankings', () => {
       expect(serialized).not.toContain('next academic term')
       expect(serialized).not.toContain('academic calendar')
 
-      // Report-card eligibility and generation still enforce the calendar.
+      // Report-card eligibility tolerates an unconfigured/invalid calendar as
+      // an N/A placeholder, so rankings and report generation stay available.
       const eligibility = await service.checkEligibility(admin, query)
-      expect(eligibility.eligibleCount).toBe(0)
+      expect(eligibility.eligibleCount).toBe(3)
       expect(
         eligibility.pupils.every(
-          (pupil) => pupil.failure?.code === item.reportCode,
+          (pupil) => pupil.eligible && pupil.failure === null,
         ),
       ).toBe(true)
     }
   })
 
-  it('calculates rankings without attendance inputs while reports still require them', async () => {
+  it('calculates rankings and reports when attendance inputs are missing', async () => {
     const missingAttendance = DEFAULT_PUPILS.map((pupil) =>
       pupil.id === 'pupil-kojo'
         ? { ...pupil, daysAttended: null }
@@ -320,14 +321,12 @@ describe('ReportService.getClassRankings', () => {
       expect(result.ineligibleCount).toBe(0)
       expect(result.rankedCount).toBe(3)
 
-      if (attendanceRequired) {
-        const eligibility = await service.checkEligibility(admin, query)
-        const reportBlocked = eligibility.pupils.find(
-          (pupil) => pupil.pupilId === 'pupil-kojo',
-        )!
-        expect(reportBlocked.eligible).toBe(false)
-        expect(reportBlocked.failure?.code).toBe('ATTENDANCE_MISSING')
-      }
+      const eligibility = await service.checkEligibility(admin, query)
+      const reportTolerated = eligibility.pupils.find(
+        (pupil) => pupil.pupilId === 'pupil-kojo',
+      )!
+      expect(reportTolerated.eligible).toBe(true)
+      expect(reportTolerated.failure).toBeNull()
     }
   })
 

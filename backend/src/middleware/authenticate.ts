@@ -106,8 +106,14 @@ export async function resolveAccountAuth(
     )
   }
 
-  // Activity tracking must never block or fail a valid request.
-  void repository.touchSession(session.id).catch(() => undefined)
+  // Activity tracking is awaited so the update cannot outlive a serverless
+  // invocation, but a persistence failure must never block or fail a valid
+  // request or turn a live session into a 401.
+  try {
+    await repository.touchSession(session.id)
+  } catch {
+    // Best-effort activity tracking; authentication itself already succeeded.
+  }
 
   // A user who still has to replace a temporary password may only reach the
   // endpoints needed to do so. This closes the direct-API bypass: every

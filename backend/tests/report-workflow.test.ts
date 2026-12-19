@@ -697,7 +697,8 @@ describe('ReportService term request', () => {
     expect(retried.batch.failedCount).toBe(0)
     expect(retried.results).toHaveLength(1)
     expect(retried.results[0]!.pupilId).toBe('pupil-esi')
-    expect(repository.failures).toHaveLength(0)
+    expect(repository.failures).toHaveLength(1)
+    expect(repository.failures[0]!.clearedAt).not.toBeNull()
     expect(repository.cards.size).toBe(3)
 
     // The reports that succeeded before the retry are untouched: same version
@@ -712,12 +713,13 @@ describe('ReportService term request', () => {
     }
   })
 
-  it('records a clear reason for an ineligible pupil instead of silently dropping them', async () => {
+  it('records a clear reason for genuinely invalid data instead of silently dropping the pupil', async () => {
     const data = makeReportData()
-    data.scores = data.scores.filter(
-      (score) =>
-        !(score.pupilId === 'pupil-esi' && score.subjectId === 'sub-science'),
-    )
+    const esiInput = data.inputs.find(
+      (input) => input.pupilId === 'pupil-esi',
+    )!
+    esiInput.daysOpened = 60
+    esiInput.daysAttended = 61
     const { service, repository } = requestService([data])
 
     const request = await service.createRequest(
@@ -742,14 +744,18 @@ describe('ReportService term request', () => {
     )
     expect(ineligible).toMatchObject({
       status: 'FAILED',
-      failureCode: 'RESULT_MISSING',
+      failureCode: 'ATTENDANCE_INVALID',
     })
     expect(ineligible?.failureMessage).toBeTruthy()
 
     expect(repository.failures).toHaveLength(1)
     expect(repository.failures[0]).toMatchObject({
       pupilId: 'pupil-esi',
-      code: 'RESULT_MISSING',
+      code: 'ATTENDANCE_INVALID',
+      stage: 'VALIDATION',
+      category: 'INVALID_DATA',
+      retryable: false,
+      missingInput: false,
     })
     expect(repository.cards.size).toBe(2)
     expect(
@@ -786,13 +792,13 @@ describe('ReportService term request', () => {
     )
     expect(request.batch.requestedPupilCount).toBe(1)
 
-    // Attendance was cleared after the request existed, which is what produced
-    // the historical ATTENDANCE_MISSING failure for this request.
+    // The pupil's attendance became contradictory after the request existed,
+    // producing a genuine invalid-data failure for this request only.
     const historicInput = data.inputs.find(
       (item) => item.pupilId === 'pupil-historic',
     )!
-    historicInput.daysOpened = null
-    historicInput.daysAttended = null
+    historicInput.daysOpened = 60
+    historicInput.daysAttended = 61
 
     const blocked = await service.generateIntoBatch(
       admin,
@@ -804,7 +810,8 @@ describe('ReportService term request', () => {
     expect(blocked.batch.failedCount).toBe(1)
     expect(repository.failures[0]).toMatchObject({
       pupilId: 'pupil-historic',
-      code: 'ATTENDANCE_MISSING',
+      code: 'ATTENDANCE_INVALID',
+      category: 'INVALID_DATA',
     })
 
     // The second pupil enrolls only after the request was created. They must
@@ -840,7 +847,9 @@ describe('ReportService term request', () => {
     expect(
       [...repository.cards.values()].map((card) => card.pupilId),
     ).toEqual(['pupil-historic'])
-    expect(repository.failures).toHaveLength(0)
+    expect(
+      repository.failures.filter((failure) => failure.clearedAt === null),
+    ).toHaveLength(0)
   })
 
   it('uses the creation-time enrollment snapshot when an aborted request has no per-pupil rows', async () => {
@@ -1070,11 +1079,24 @@ describe('ReportReleaseService request approval', () => {
     expect(approved.eligibility).toEqual({ eligible: true, issues: [] })
     expect(approved.failures).toEqual([
       {
+        id: null,
+        batchId: seed.record.batch.id,
+        classId: null,
+        className: null,
         pupilId: 'pupil-kwame',
         pupilName: 'Kwame Appiah',
         code: 'ATTENDANCE_MISSING',
         message:
           'School days opened and days attended are required before generation.',
+        stage: 'VALIDATION',
+        category: 'MISSING_INPUT',
+        retryable: true,
+        missingInput: true,
+        attemptCount: 1,
+        lastAttemptAt: null,
+        clearedAt: null,
+        guidance:
+          'Attendance was missing. The report now prints N/A for attendance; retry the failed pupil or batch.',
       },
     ])
     expect(context.repository.transitions.at(-1)).toMatchObject({
@@ -1085,9 +1107,9 @@ describe('ReportReleaseService request approval', () => {
     })
   })
 
-  it('distinguishes eligibility blockers from retryable generation failures', async () => {
+  it('distinguishes retryable missing-input and infrastructure failures from invalid data', async () => {
     const context = setup()
-    const blocking = await buildReleaseSeed(context.storage, {
+    const legacyMissingInput = await buildReleaseSeed(context.storage, {
       releaseStatus: 'APPROVED',
       batchStatus: 'COMPLETED_WITH_FAILURES',
       generatedCount: 1,
@@ -1115,26 +1137,52 @@ describe('ReportReleaseService request approval', () => {
         },
       ],
     })
-    context.repository.seed(blocking)
+    const invalid = await buildReleaseSeed(context.storage, {
+      releaseStatus: 'APPROVED',
+      batchStatus: 'COMPLETED_WITH_FAILURES',
+      generatedCount: 1,
+      failedCount: 1,
+      failures: [
+        {
+          pupilId: 'pupil-invalid',
+          pupilName: 'Invalid Pupil',
+          code: 'ATTENDANCE_INVALID',
+          message: 'Days attended must be between zero and school days opened.',
+        },
+      ],
+    })
+    context.repository.seed(legacyMissingInput)
     context.repository.seed(retryable)
+    context.repository.seed(invalid)
 
     const summaries = await context.service.listPlatformBatches({})
-    const blockingSummary = summaries.find(
-      (item) => item.id === blocking.record.batch.id,
+    const legacySummary = summaries.find(
+      (item) => item.id === legacyMissingInput.record.batch.id,
     )!
     const retryableSummary = summaries.find(
       (item) => item.id === retryable.record.batch.id,
     )!
+    const invalidSummary = summaries.find(
+      (item) => item.id === invalid.record.batch.id,
+    )!
 
-    expect(blockingSummary).toMatchObject({
+    // Legacy missing-input rows are safely retryable now that they render as
+    // placeholders; infrastructure failures are retryable; genuinely invalid
+    // data needs correction first.
+    expect(legacySummary).toMatchObject({
       failedCount: 1,
       failureCodes: ['RESULT_NOT_ACCEPTED'],
-      retryableFailureCount: 0,
+      retryableFailureCount: 1,
     })
     expect(retryableSummary).toMatchObject({
       failedCount: 1,
       failureCodes: ['GENERATION_FAILED'],
       retryableFailureCount: 1,
+    })
+    expect(invalidSummary).toMatchObject({
+      failedCount: 1,
+      failureCodes: ['ATTENDANCE_INVALID'],
+      retryableFailureCount: 0,
     })
   })
 

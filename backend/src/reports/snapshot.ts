@@ -82,7 +82,8 @@ export interface SnapshotSubjectRow {
   grade: string | null
   /** For early years this is "Gold (G)", "Silver (S)" or "Bronze (B)". */
   remark: string | null
-  weights: SubjectWeightSummary
+  /** Null for placeholder subjects without an accepted weighting snapshot. */
+  weights: SubjectWeightSummary | null
   policyId: string | null
   policyName: string | null
   policyVersion: number | null
@@ -149,8 +150,9 @@ export interface ReportSnapshot {
     subjectCount: number
     /** True when this class uses the fixed early-years performance scale. */
     earlyYears: boolean
-    sbaWeight: string
-    examWeight: string
+    /** Null when no complete accepted subject supplies a weight summary. */
+    sbaWeight: string | null
+    examWeight: string | null
     calculationMode: ReportCalculationMode | 'MIXED'
     mixedSubjectWeights: boolean
     aggregate: { policy: string; value: string | null; display: string }
@@ -459,59 +461,44 @@ function fullName(pupil: ReportPupilRecord): string {
     .trim()
 }
 
-function calendarFailuresFor(
-  data: ReportGenerationData,
-): EligibilityFailure[] {
-  const failures: EligibilityFailure[] = []
-  const closingDate = data.academicTerm.endsOn?.trim() ?? ''
-  const closingValid = isValidIsoDate(closingDate)
+/**
+ * Calendar dates are printed when they are valid ISO dates. A missing or
+ * invalid closing/reopening date is tolerated as a placeholder (N/A) instead
+ * of blocking report generation, so accepted academic results can still be
+ * reported before the calendar is corrected.
+ */
+function calendarDatesFor(data: ReportGenerationData): {
+  closingDate: string | null
+  reopeningDate: string | null
+} {
+  const closingRaw = data.academicTerm.endsOn?.trim() ?? ''
+  const closingValid = isValidIsoDate(closingRaw)
+  const closingDate = closingValid ? closingRaw : null
+  const reopeningRaw = data.nextTerm?.startsOn?.trim() ?? ''
+  let reopeningDate: string | null = null
 
-  if (!closingValid) {
-    failures.push({
-      code: 'REPORT_CLOSING_DATE_INVALID',
-      message:
-        'The report closing date is unavailable because this term does not have a valid end date in the academic calendar. Ask the School Admin to correct the academic calendar configuration.',
-    })
+  if (
+    data.nextTerm &&
+    isValidIsoDate(reopeningRaw) &&
+    (!closingValid || reopeningRaw > closingRaw)
+  ) {
+    reopeningDate = reopeningRaw
   }
 
-  const reopeningDate = data.nextTerm?.startsOn?.trim() ?? ''
-
-  if (!data.nextTerm) {
-    failures.push({
-      code: 'REPORT_REOPENING_DATE_MISSING',
-      message:
-        'The report reopening date is unavailable because the next academic term is not configured. Ask the School Admin to correct the academic calendar configuration.',
-    })
-  } else if (!isValidIsoDate(reopeningDate)) {
-    failures.push({
-      code: 'REPORT_REOPENING_DATE_INVALID',
-      message:
-        'The report reopening date is invalid because the next academic term does not have a valid start date. Ask the School Admin to correct the academic calendar configuration.',
-    })
-  } else if (closingValid && reopeningDate <= closingDate) {
-    failures.push({
-      code: 'REPORT_REOPENING_DATE_INVALID',
-      message:
-        'The report reopening date must be later than this term closing date. Ask the School Admin to correct the next term start date in the academic calendar.',
-    })
-  }
-
-  return failures
+  return { closingDate, reopeningDate }
 }
 
 function attendanceFailure(
   input: ReportInputRecord | undefined,
-  required: boolean,
 ): EligibilityFailure | null {
-  if (!input || input.daysOpened === null || input.daysAttended === null) {
-    if (!required) {
-      return null
-    }
-
-    return {
-      code: 'ATTENDANCE_MISSING',
-      message: 'School days opened and days attended are required before generation.',
-    }
+  if (
+    !input ||
+    input.daysOpened === null ||
+    input.daysAttended === null
+  ) {
+    // Missing attendance is safely representable as N/A and never blocks a
+    // report. Only contradictory supplied figures need correction.
+    return null
   }
 
   if (input.daysOpened <= 0) {
@@ -669,8 +656,9 @@ function fingerprintFor(
 
 /**
  * Builds eligibility, ranking and immutable snapshots for every pupil in the
- * class. Nothing is invented: a pupil without every accepted subject result or
- * required attendance is returned with a failure instead of a snapshot.
+ * class. Missing/non-accepted inputs render as labelled placeholders and never
+ * invent marks, totals or positions; genuinely invalid/corrupt stored data
+ * still returns a failure instead of a snapshot.
  */
 export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
   const settings = effectiveSettings(data)
@@ -690,25 +678,16 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
     const submission = submissionsBySubject.get(subject.id)
 
     if (!submission) {
-      return {
-        subject,
-        submission: null,
-        failure: {
-          code: 'RESULT_NOT_ACCEPTED',
-          message: `${subject.name} has no result submission for this term.`,
-        },
-      }
+      // A missing submission is a safely representable missing input: the
+      // pupil still gets a report with this subject shown as a placeholder and
+      // excluded from totals, averages, aggregates and rankings.
+      return { subject, submission: null, failure: null }
     }
 
     if (submission.status !== 'ACCEPTED') {
-      return {
-        subject,
-        submission: null,
-        failure: {
-          code: 'RESULT_NOT_ACCEPTED',
-          message: `${subject.name} results are ${submission.status.toLowerCase().replaceAll('_', ' ')}; only accepted results can be reported.`,
-        },
-      }
+      // Draft, submitted or returned results are not final yet. They are
+      // rendered as placeholders rather than blocking the pupil's report.
+      return { subject, submission: null, failure: null }
     }
 
     const policy = parsePolicySnapshot(submission.policySnapshot)
@@ -744,7 +723,7 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
   const subjectFailures = preparedSubjects
     .map((item) => item.failure)
     .filter((failure): failure is EligibilityFailure => failure !== null)
-  const calendarFailures = calendarFailuresFor(data)
+  const calendarDates = calendarDatesFor(data)
 
   const gradingSchemeIds = [
     ...new Set(
@@ -793,10 +772,7 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
   for (const pupil of data.pupils) {
     const scoreMap = scoresByPupil.get(pupil.id) ?? new Map()
     const prepared = new Map<string, PreparedScore>()
-    const failures: EligibilityFailure[] = [
-      ...calendarFailures,
-      ...subjectFailures,
-    ]
+    const failures: EligibilityFailure[] = [...subjectFailures]
 
     if (mixedGrading) {
       failures.push(mixedGrading)
@@ -810,11 +786,8 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
       const score = scoreMap.get(item.subject.id)
 
       if (!score || score.finalScore === null) {
-        const failure: EligibilityFailure = {
-          code: 'RESULT_MISSING',
-          message: `${pupil.firstName} ${pupil.lastName} has no complete accepted score for ${item.subject.name}.`,
-        }
-        failures.push(failure)
+        // Missing accepted score: tolerate as a placeholder subject row and
+        // never count it in totals or positions.
         continue
       }
 
@@ -848,18 +821,8 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
         continue
       }
 
-      if (
-        !earlyYears &&
-        score.gradeLabel &&
-        score.gradeLabel !== band.gradeLabel
-      ) {
-        const failure: EligibilityFailure = {
-          code: 'GRADE_SNAPSHOT_MISMATCH',
-          message: `${item.subject.name} stored grade ${score.gradeLabel} does not match the stored grading scale (${band.gradeLabel}).`,
-        }
-        failures.push(failure)
-        continue
-      }
+      // A stored grade label that disagrees with the grading scale no longer
+      // blocks generation: the computed band from the stored scale is used.
 
       prepared.set(item.subject.id, {
         score,
@@ -885,10 +848,7 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
       subjectMap.set(pupil.id, centi)
     }
 
-    const attendance = attendanceFailure(
-      inputsByPupil.get(pupil.id),
-      settings.attendanceRequired,
-    )
+    const attendance = attendanceFailure(inputsByPupil.get(pupil.id))
 
     if (attendance) {
       failures.push(attendance)
@@ -1126,16 +1086,25 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
     }
   }
 
-  const grading = preparedSubjects[0]?.submission?.grading ?? null
+  // Any accepted subject supplies the snapshot grading scale. When no accepted
+  // submission exists yet, keep a labelled fallback scale with no bands so the
+  // report still renders subject placeholders without inventing grades.
+  const gradingSource =
+    preparedSubjects.find((item) => item.submission !== null)?.submission ??
+    null
+  const grading: ReportGradingSnapshot = gradingSource
+    ? gradingSource.grading
+    : { id: null, name: 'Not available', bands: [] }
   const builds: PupilReportBuild[] = data.pupils.map((pupil) => {
     const entry = preparedByPupil.get(pupil.id)!
     const failures = entry.failures
+    // Missing or non-accepted subjects are tolerated as placeholder rows. Only
+    // corrupt/invalid stored data (or a class with no active subjects) blocks
+    // generation.
     const eligible =
-      failures.length === 0 &&
-      entry.prepared.size === preparedSubjects.length &&
-      preparedSubjects.length > 0
+      failures.length === 0 && preparedSubjects.length > 0
 
-    if (!eligible || !grading) {
+    if (!eligible) {
       const first = failures[0] ?? {
         code: 'RESULTS_INCOMPLETE',
         message: 'The report cannot be generated because results are incomplete.',
@@ -1151,7 +1120,38 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
     }
 
     const subjectRows: SnapshotSubjectRow[] = preparedSubjects.map((item) => {
-      const prepared = entry.prepared.get(item.subject.id)!
+      const prepared = entry.prepared.get(item.subject.id)
+
+      if (!prepared) {
+        const submission = item.submission
+        const policy = submission?.policy ?? null
+        const gradingSnapshot = submission?.grading ?? null
+
+        return {
+          subjectId: item.subject.id,
+          name: item.subject.name,
+          code: item.subject.code,
+          classScore: null,
+          examScore: null,
+          totalScore: null,
+          subjectPosition: null,
+          grade: null,
+          remark: null,
+          weights: submission?.weights ?? null,
+          policyId: policy?.id ?? null,
+          policyName: policy?.name ?? null,
+          policyVersion: policy?.version ?? null,
+          calculationMode: policy?.calculationMode ?? null,
+          policyIsDefault: policy?.isDefault ?? false,
+          gradingSchemeId: earlyYears ? null : (gradingSnapshot?.id ?? null),
+          gradingSchemeName: earlyYears
+            ? submission
+              ? 'Early Years Performance Scale'
+              : null
+            : (gradingSnapshot?.name ?? null),
+        }
+      }
+
       const policy = prepared.policy
       const gradingSnapshot = prepared.grading
 
@@ -1189,16 +1189,22 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
       }
     })
 
-    const totals = subjectRows
-      .map((row) => row.totalScore)
-      .filter((value): value is string => value !== null)
-      .map((value) => decimalToCenti(value)!)
+    // Totals, averages and aggregates are only meaningful when every active
+    // subject has a complete accepted final score. Any placeholder keeps them
+    // unavailable rather than summing a partial set.
+    const allSubjectsComplete =
+      subjectRows.length > 0 &&
+      subjectRows.every((row) => row.totalScore !== null)
+    const totals = allSubjectsComplete
+      ? subjectRows.map((row) => decimalToCenti(row.totalScore!)!)
+      : []
     const totalCenti = totals.reduce((sum, value) => sum + value, 0)
     const average = averageCenti(totalCenti, totals.length)
-    const examTotals = subjectRows
-      .map((row) => row.examScore)
-      .filter((value): value is string => value !== null)
-      .map((value) => decimalToCenti(value)!)
+    const examTotals =
+      allSubjectsComplete &&
+      subjectRows.every((row) => row.examScore !== null)
+        ? subjectRows.map((row) => decimalToCenti(row.examScore!)!)
+        : []
     const examTotalCenti = examTotals.reduce((sum, value) => sum + value, 0)
     const bestSix = [...totals].sort((a, b) => b - a).slice(0, 6)
     const bestSixTotal = bestSix.reduce((sum, value) => sum + value, 0)
@@ -1206,19 +1212,21 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
 
     let aggregateValue: string | null = null
 
-    switch (settings.aggregatePolicy) {
-      case 'SUM_ALL_SUBJECTS':
-        aggregateValue = centiToNumber(totalCenti).toFixed(2)
-        break
-      case 'BEST_SIX_TOTAL':
-        aggregateValue = centiToNumber(bestSixTotal).toFixed(2)
-        break
-      case 'BEST_SIX_AVERAGE':
-        aggregateValue = centiToNumber(bestSixAverage).toFixed(2)
-        break
-      case 'NONE':
-        aggregateValue = null
-        break
+    if (allSubjectsComplete) {
+      switch (settings.aggregatePolicy) {
+        case 'SUM_ALL_SUBJECTS':
+          aggregateValue = centiToNumber(totalCenti).toFixed(2)
+          break
+        case 'BEST_SIX_TOTAL':
+          aggregateValue = centiToNumber(bestSixTotal).toFixed(2)
+          break
+        case 'BEST_SIX_AVERAGE':
+          aggregateValue = centiToNumber(bestSixAverage).toFixed(2)
+          break
+        case 'NONE':
+          aggregateValue = null
+          break
+      }
     }
 
     const input = inputsByPupil.get(pupil.id)
@@ -1236,13 +1244,28 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
       classPosition,
     )
 
-    const sbaWeights = new Set(subjectRows.map((row) => row.weights.sba))
-    const examWeights = new Set(subjectRows.map((row) => row.weights.exam))
+    const sbaWeights = new Set(
+      subjectRows
+        .map((row) => row.weights?.sba)
+        .filter((value): value is string => value !== undefined),
+    )
+    const examWeights = new Set(
+      subjectRows
+        .map((row) => row.weights?.exam)
+        .filter((value): value is string => value !== undefined),
+    )
     const calculationModes = new Set(
-      subjectRows.map((row) => row.calculationMode),
+      subjectRows
+        .map((row) => row.calculationMode)
+        .filter(
+          (value): value is Exclude<ReportCalculationMode, null> =>
+            value !== null,
+        ),
     )
     const distinctGradingIds = new Set(
-      subjectRows.map((row) => row.gradingSchemeId),
+      subjectRows
+        .map((row) => row.gradingSchemeId)
+        .filter((id): id is string => Boolean(id)),
     )
 
     return {
@@ -1295,8 +1318,8 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
           sequence: data.academicTerm.sequence,
         },
         document: {
-          closingDate: data.academicTerm.endsOn.trim(),
-          reopeningDate: data.nextTerm?.startsOn.trim() ?? null,
+          closingDate: calendarDates.closingDate,
+          reopeningDate: calendarDates.reopeningDate,
           headteacherLabel: settings.headteacherLabel,
           signatureObjectKey:
             data.school.signatureObjectKey ?? settings.signatureObjectKey,
@@ -1323,13 +1346,23 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
           subjectCount: subjectRows.length,
           earlyYears,
           sbaWeight:
-            sbaWeights.size === 1 ? [...sbaWeights][0]! : 'MIXED',
+            sbaWeights.size === 0
+              ? null
+              : sbaWeights.size === 1
+                ? [...sbaWeights][0]!
+                : 'MIXED',
           examWeight:
-            examWeights.size === 1 ? [...examWeights][0]! : 'MIXED',
+            examWeights.size === 0
+              ? null
+              : examWeights.size === 1
+                ? [...examWeights][0]!
+                : 'MIXED',
           calculationMode:
-            calculationModes.size === 1
-              ? [...calculationModes][0]!
-              : 'MIXED',
+            calculationModes.size === 0
+              ? null
+              : calculationModes.size === 1
+                ? [...calculationModes][0]!
+                : 'MIXED',
           mixedSubjectWeights: sbaWeights.size > 1 || examWeights.size > 1,
           aggregate: {
             policy: settings.aggregatePolicy,
@@ -1350,14 +1383,17 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
                 name: 'Early Years Performance Scale',
                 bands: EARLY_YEARS_SCALE.map((band) => ({ ...band })),
               }
-            : {
-                id: distinctGradingIds.size === 1 ? grading.id : null,
-                name:
-                  distinctGradingIds.size === 1
-                    ? grading.name
-                    : 'Mixed grading schemes',
-                bands: grading.bands,
-              },
+            : distinctGradingIds.size > 1
+              ? {
+                  id: null,
+                  name: 'Mixed grading schemes',
+                  bands: [],
+                }
+              : {
+                  id: distinctGradingIds.size === 1 ? grading.id : null,
+                  name: grading.name,
+                  bands: grading.bands,
+                },
         },
         remarks: {
           teacher: text(input?.teacherRemarks),

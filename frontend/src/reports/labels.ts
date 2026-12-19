@@ -112,6 +112,49 @@ export function releaseTone(
   }
 }
 
+export const FAILURE_STAGE_LABELS: Record<string, string> = {
+  VALIDATION: 'Input validation',
+  DATA_RETRIEVAL: 'Data retrieval',
+  CALCULATION: 'Calculation',
+  PDF_GENERATION: 'PDF generation',
+  STORAGE: 'Private storage',
+  PERSISTENCE: 'Persistence',
+  GENERATION: 'Report generation',
+}
+
+export const FAILURE_CATEGORY_LABELS: Record<string, string> = {
+  MISSING_INPUT: 'Missing input — placeholder rendered',
+  INVALID_DATA: 'Invalid data — correction required',
+  INFRASTRUCTURE: 'Infrastructure / technical',
+}
+
+export function failureStageLabel(stage: string | null | undefined): string {
+  if (!stage) return 'Unknown stage'
+  return FAILURE_STAGE_LABELS[stage] ?? stage
+}
+
+export function failureCategoryLabel(
+  category: string | null | undefined,
+): string {
+  if (!category) return 'Unclassified'
+  return FAILURE_CATEGORY_LABELS[category] ?? category
+}
+
+export function failureCategoryTone(
+  category: string | null | undefined,
+): 'neutral' | 'success' | 'warning' | 'info' {
+  switch (category) {
+    case 'INFRASTRUCTURE':
+      return 'warning'
+    case 'MISSING_INPUT':
+      return 'info'
+    case 'INVALID_DATA':
+      return 'warning'
+    default:
+      return 'neutral'
+  }
+}
+
 export const RELEASE_STATUS_DESCRIPTIONS: Record<
   ReportReleaseStatus,
   string

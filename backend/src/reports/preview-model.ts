@@ -264,7 +264,11 @@ const STANDARD_THEME: ReportPreviewTheme = {
   red: '#9b1c1c',
 }
 
-function percent(value: string): string {
+function percent(value: string | null): string {
+  if (value === null || value === '') {
+    return 'N/A'
+  }
+
   return value.includes('%') ? value : `${value}%`
 }
 

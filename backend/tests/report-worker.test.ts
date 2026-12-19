@@ -612,11 +612,14 @@ describe('durable report generation worker', () => {
       'pupil-0003',
       'pupil-0005',
     ])
-    expect(
-      runtime.repository.failures.filter(
-        (failure) => failure.batchId === request.batch.id,
-      ),
-    ).toHaveLength(0)
+    const retryFailures = runtime.repository.failures.filter(
+      (failure) => failure.batchId === request.batch.id,
+    )
+    expect(retryFailures.filter((failure) => failure.clearedAt === null)).toHaveLength(0)
+    expect(retryFailures).toHaveLength(3)
+    expect(retryFailures.every((failure) => failure.clearedAt !== null)).toBe(
+      true,
+    )
     expect(
       runtime.repository.audits.filter(
         (audit) =>
@@ -632,15 +635,12 @@ describe('durable report generation worker', () => {
     ])
   })
 
-  it('keeps eligibility failures non-retryable until records are corrected and Generate re-evaluates them', async () => {
+  it('marks invalid-data failures non-retryable until records are corrected, then retries only the failed pupil', async () => {
     const pupils = makePupils(2)
     pupils[1] = {
       ...pupils[1]!,
-      scores: {
-        'sub-math': '70.00',
-        'sub-english': '60.00',
-        'sub-science': null,
-      },
+      daysOpened: 60,
+      daysAttended: 61,
     }
     const runtime = createReportRuntime({
       data: makeReportData({ pupils }),
@@ -665,52 +665,48 @@ describe('durable report generation worker', () => {
     })
     expect(generated.batch.releaseStatus).toBe('APPROVED')
     expect(generated.batch.retryableFailureCount).toBe(0)
-    expect(generated.batch.failureCodes).toContain('RESULT_MISSING')
-
-    await expect(
-      runtime.workflow.retry(
-        runtime.platformActor,
-        request.batch.id,
-        runtime.platformReleaseAudit,
-      ),
-    ).rejects.toMatchObject({
-      statusCode: 400,
-      message: expect.stringMatching(/no generation failures/i),
+    expect(generated.batch.failureCodes).toContain('ATTENDANCE_INVALID')
+    const failure = runtime.repository.failures.find(
+      (item) => item.batchId === request.batch.id,
+    )!
+    expect(failure).toMatchObject({
+      pupilId: 'pupil-0002',
+      code: 'ATTENDANCE_INVALID',
+      stage: 'VALIDATION',
+      category: 'INVALID_DATA',
+      retryable: false,
+      missingInput: false,
+      attemptCount: 1,
     })
+    expect(failure.lastAttemptAt).toBeInstanceOf(Date)
     expect(runtime.repository.versions.size).toBe(1)
     expect(runtime.releaseRepository.transitions).toHaveLength(0)
 
-    // Correcting the record and choosing Generate clears all failures and
-    // re-evaluates the pupil without duplicating the successful report.
-    runtime.data.scores.push(
-      ...makeReportData({
-        pupils: [
-          {
-            ...pupils[1]!,
-            id: 'pupil-0002',
-            scores: {
-              'sub-math': '70.00',
-              'sub-english': '60.00',
-              'sub-science': '55.00',
-            },
-          },
-        ],
-      }).scores,
-    )
-    const regenerated = await runtime.workflow.generate(
+    // Correcting the contradictory attendance input and retrying the existing
+    // batch regenerates only the failed pupil without touching pupil 1.
+    const input = runtime.data.inputs.find(
+      (item) => item.pupilId === 'pupil-0002',
+    )!
+    input.daysAttended = 57
+    const retried = await runtime.workflow.retry(
       runtime.platformActor,
       request.batch.id,
       runtime.platformReleaseAudit,
     )
-    expect(regenerated.batch.generationStatus).toBe('COMPLETED')
-    expect(regenerated.batch.progress).toMatchObject({
+    expect(retried.batch.generationStatus).toBe('COMPLETED')
+    expect(retried.batch.progress).toMatchObject({
       status: 'COMPLETED',
       generated: 2,
       failed: 0,
       percentage: 100,
     })
-    expect(regenerated.batch.releaseStatus).toBe('RELEASED')
+    expect(retried.batch.releaseStatus).toBe('RELEASED')
     expect(runtime.repository.versions.size).toBe(2)
+    expect(
+      runtime.repository.failures.find(
+        (item) => item.batchId === request.batch.id,
+      )!.clearedAt,
+    ).not.toBeNull()
   })
 
   it('skips reusable released reports, persists skip events, and re-evaluates a stale fingerprint', async () => {

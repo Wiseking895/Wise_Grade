@@ -20,6 +20,11 @@ import type {
   ReportVersionRecord,
 } from './repository.js'
 import { blocksNewTermRequest } from './request-guard.js'
+import {
+  failureDiagnosticFor,
+  type ReportFailureStage,
+} from './failure-diagnostics.js'
+import type { ReportFailureRecordInput } from './repository.js'
 
 type Tx = Prisma.TransactionClient
 
@@ -65,6 +70,51 @@ function fullName(pupil: {
     .join(' ')
     .replace(/\s+/g, ' ')
     .trim()
+}
+
+function mapFailureRow(
+  row: {
+    id: string
+    batchId: string
+    classId: string
+    pupilId: string | null
+    pupilName: string | null
+    code: string
+    message: string
+    stage: string | null
+    category: string | null
+    retryable: boolean
+    missingInput: boolean
+    attemptCount: number
+    lastAttemptAt: Date | null
+    clearedAt: Date | null
+    createdAt: Date
+  },
+  pupilNameFallback: string | null,
+): ReportFailureRecord {
+  const diagnostic = failureDiagnosticFor(
+    row.code,
+    (row.stage as ReportFailureStage | null) ?? undefined,
+  )
+
+  return {
+    id: row.id,
+    batchId: row.batchId,
+    classId: row.classId,
+    pupilId: row.pupilId,
+    pupilName: row.pupilName ?? pupilNameFallback,
+    code: row.code,
+    message: row.message,
+    stage: row.stage ?? diagnostic.stage,
+    category: row.category ?? diagnostic.category,
+    retryable: row.retryable || diagnostic.retryable,
+    missingInput: row.missingInput || diagnostic.missingInput,
+    attemptCount: row.attemptCount,
+    lastAttemptAt: row.lastAttemptAt ?? row.createdAt,
+    clearedAt: row.clearedAt,
+    createdAt: row.createdAt,
+    guidance: diagnostic.guidance,
+  }
 }
 
 function mapSettings(row: {
@@ -1348,17 +1398,46 @@ export function createPrismaReportRepository(): ReportRepository {
             )
           }
 
-          const retryable = await tx.reportGenerationFailure.findMany({
-            where: {
-              schoolId: actor.schoolId,
-              batchId,
-              code: 'GENERATION_FAILED',
-            },
-            select: { id: true, pupilId: true },
-          })
+          const requestedPupilIds =
+            input.pupilIds && input.pupilIds.length > 0
+              ? new Set(input.pupilIds)
+              : null
+          const allActiveFailures =
+            await tx.reportGenerationFailure.findMany({
+              where: {
+                schoolId: actor.schoolId,
+                batchId,
+                clearedAt: null,
+              },
+              select: { id: true, pupilId: true },
+            })
+
+          if (requestedPupilIds !== null) {
+            const missing = [...requestedPupilIds].filter(
+              (pupilId) =>
+                !allActiveFailures.some(
+                  (failure) => failure.pupilId === pupilId,
+                ),
+            )
+
+            if (missing.length > 0) {
+              throw new HttpError(
+                404,
+                'The selected pupil has no active generation failure to retry.',
+              )
+            }
+          }
+
+          const activeFailures = allActiveFailures.filter(
+            (failure) =>
+              requestedPupilIds === null ||
+              (failure.pupilId !== null &&
+                requestedPupilIds.has(failure.pupilId)),
+          )
 
           if (
-            retryable.length === 0 &&
+            activeFailures.length === 0 &&
+            requestedPupilIds === null &&
             !(row.status === 'FAILED' && row.fatalError)
           ) {
             throw new HttpError(
@@ -1367,15 +1446,24 @@ export function createPrismaReportRepository(): ReportRepository {
             )
           }
 
-          await tx.reportGenerationFailure.deleteMany({
-            where: {
-              schoolId: actor.schoolId,
-              batchId,
-              code: 'GENERATION_FAILED',
-            },
-          })
+          // Soft-clear every selected active failure row (all active rows for
+          // a batch retry, only the selected pupil's rows for an individual
+          // retry). Legacy eligibility codes are retryable now that missing
+          // inputs render as placeholders, while genuinely invalid data will
+          // be recorded again with diagnostics if it still fails after retry.
+          if (activeFailures.length > 0) {
+            await tx.reportGenerationFailure.updateMany({
+              where: {
+                schoolId: actor.schoolId,
+                batchId,
+                clearedAt: null,
+                id: { in: activeFailures.map((failure) => failure.id) },
+              },
+              data: { clearedAt: new Date() },
+            })
+          }
           const distinctPupils = new Set(
-            retryable
+            activeFailures
               .map((failure) => failure.pupilId)
               .filter((pupilId): pupilId is string => Boolean(pupilId)),
           ).size
@@ -1392,8 +1480,13 @@ export function createPrismaReportRepository(): ReportRepository {
             )
           }
 
-          await tx.reportGenerationFailure.deleteMany({
-            where: { schoolId: actor.schoolId, batchId },
+          await tx.reportGenerationFailure.updateMany({
+            where: {
+              schoolId: actor.schoolId,
+              batchId,
+              clearedAt: null,
+            },
+            data: { clearedAt: new Date() },
           })
           failedCount = 0
         }
@@ -1531,6 +1624,7 @@ export function createPrismaReportRepository(): ReportRepository {
           class: { select: { name: true } },
           academicTerm: { select: { name: true } },
           failures: {
+            where: { clearedAt: null },
             orderBy: [{ createdAt: 'asc' }],
             include: {
               pupil: {
@@ -1569,16 +1663,12 @@ export function createPrismaReportRepository(): ReportRepository {
         ...mapReportBatch(row),
         className: row.class?.name ?? null,
         academicTermName: row.academicTerm.name,
-        failures: row.failures.map((failure) => ({
-          id: failure.id,
-          batchId: failure.batchId,
-          classId: failure.classId,
-          pupilId: failure.pupilId,
-          pupilName: failure.pupil ? fullName(failure.pupil) : null,
-          code: failure.code,
-          message: failure.message,
-          createdAt: failure.createdAt,
-        })),
+        failures: row.failures.map((failure) =>
+          mapFailureRow(
+            failure,
+            failure.pupil ? fullName(failure.pupil) : null,
+          ),
+        ),
         versions: row.versions.map((version) => ({
           id: version.id,
           reportCardId: version.reportCardId,
@@ -1615,12 +1705,16 @@ export function createPrismaReportRepository(): ReportRepository {
       }
 
       const prisma = getPrismaClient()
-      await prisma.reportGenerationFailure.deleteMany({
+      // Soft-clear rather than delete so attempt counts, lastAttemptAt and
+      // audit history survive a retry that later succeeds.
+      await prisma.reportGenerationFailure.updateMany({
         where: {
           schoolId: actor.schoolId,
           batchId,
           pupilId: { in: pupilIds },
+          clearedAt: null,
         },
+        data: { clearedAt: new Date() },
       })
     },
 
@@ -1654,31 +1748,62 @@ export function createPrismaReportRepository(): ReportRepository {
       return mapReportBatch(row)
     },
 
-    async recordFailure(actor, input) {
+    async recordFailure(actor, input: ReportFailureRecordInput) {
       const prisma = getPrismaClient()
-      const row = await prisma.reportGenerationFailure.create({
-        data: {
-          schoolId: actor.schoolId,
-          batchId: input.batchId,
+      const diagnostic = failureDiagnosticFor(
+        input.code,
+        (input.stage as ReportFailureStage | null) ?? undefined,
+      )
+      const now = new Date()
+
+      return prisma.$transaction(async (tx) => {
+        const lockKey = `report-failure:${actor.schoolId}:${input.batchId}:${input.pupilId ?? 'batch'}`
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`
+
+        const existing = await tx.reportGenerationFailure.findFirst({
+          where: {
+            schoolId: actor.schoolId,
+            batchId: input.batchId,
+            pupilId: input.pupilId,
+          },
+          orderBy: [{ lastAttemptAt: 'desc' }, { createdAt: 'desc' }],
+        })
+
+        const data = {
           academicYearId: input.academicYearId,
           academicTermId: input.academicTermId,
           classId: input.classId,
-          pupilId: input.pupilId,
           code: input.code,
           message: input.message,
-        },
-      })
+          stage: diagnostic.stage,
+          category: diagnostic.category,
+          retryable: diagnostic.retryable,
+          missingInput: diagnostic.missingInput,
+          lastAttemptAt: now,
+          pupilName: input.pupilName ?? existing?.pupilName ?? null,
+          clearedAt: null,
+        }
 
-      return {
-        id: row.id,
-        batchId: row.batchId,
-        classId: row.classId,
-        pupilId: row.pupilId,
-        pupilName: null,
-        code: row.code,
-        message: row.message,
-        createdAt: row.createdAt,
-      }
+        const row = existing
+          ? await tx.reportGenerationFailure.update({
+              where: { id: existing.id },
+              data: {
+                ...data,
+                attemptCount: { increment: 1 },
+              },
+            })
+          : await tx.reportGenerationFailure.create({
+              data: {
+                schoolId: actor.schoolId,
+                batchId: input.batchId,
+                pupilId: input.pupilId,
+                ...data,
+                attemptCount: 1,
+              },
+            })
+
+        return mapFailureRow(row, null)
+      })
     },
 
     async saveGeneratedReport(actor, input, auditContext) {
@@ -1964,6 +2089,7 @@ export function createPrismaReportRepository(): ReportRepository {
           class: { select: { name: true } },
           academicTerm: { select: { name: true } },
           failures: {
+            where: { clearedAt: null },
             orderBy: [{ createdAt: 'asc' }],
             include: {
               pupil: {
@@ -1998,16 +2124,12 @@ export function createPrismaReportRepository(): ReportRepository {
         return null
       }
 
-      const failures: ReportFailureRecord[] = row.failures.map((failure) => ({
-        id: failure.id,
-        batchId: failure.batchId,
-        classId: failure.classId,
-        pupilId: failure.pupilId,
-        pupilName: failure.pupil ? fullName(failure.pupil) : null,
-        code: failure.code,
-        message: failure.message,
-        createdAt: failure.createdAt,
-      }))
+      const failures: ReportFailureRecord[] = row.failures.map((failure) =>
+        mapFailureRow(
+          failure,
+          failure.pupil ? fullName(failure.pupil) : null,
+        ),
+      )
 
       return {
         ...mapReportBatch(row),

@@ -13,10 +13,15 @@ import type {
   ReportReleaseBatchRecord,
   ReportReleaseEligibility,
   ReportReleaseEligibilityIssue,
+  ReportReleaseFailureRecord,
   ReportReleaseOverview,
   ReportReleaseRepository,
 } from './release-repository.js'
 import type { ReportReleaseStatus } from './repository.js'
+import {
+  failureDiagnosticFor,
+  type ReportFailureStage,
+} from './failure-diagnostics.js'
 
 export type ReportProgressStatus =
   | 'PENDING'
@@ -101,10 +106,22 @@ export interface ReportReleaseVersionSummary {
 }
 
 export interface ReportReleaseFailureSummary {
+  id: string | null
+  batchId: string
+  classId: string | null
+  className: string | null
   pupilId: string | null
   pupilName: string | null
   code: string
   message: string
+  stage: string
+  category: string
+  retryable: boolean
+  missingInput: boolean
+  attemptCount: number
+  lastAttemptAt: Date | null
+  clearedAt: Date | null
+  guidance: string
 }
 
 export interface ReportReleaseBatchDetail extends ReportReleaseBatchSummary {
@@ -125,6 +142,44 @@ export interface ReportReleaseServiceOptions {
   verificationConcurrency?: number
   /** Overall budget for one eligibility file-verification pass. */
   verificationTimeoutMs?: number
+}
+
+function activeFailures(
+  failures: ReportReleaseFailureRecord[],
+): ReportReleaseFailureRecord[] {
+  return failures.filter((failure) => failure.clearedAt == null)
+}
+
+function normalizeFailure(
+  failure: ReportReleaseFailureRecord,
+  batchId: string,
+): ReportReleaseFailureSummary {
+  const diagnostic = failureDiagnosticFor(
+    failure.code,
+    failure.stage as ReportFailureStage | null | undefined,
+  )
+
+  return {
+    id: failure.id ?? null,
+    batchId: failure.batchId ?? batchId,
+    classId: failure.classId ?? null,
+    className: failure.className ?? null,
+    pupilId: failure.pupilId,
+    pupilName: failure.pupilName,
+    code: failure.code,
+    message: failure.message,
+    stage: failure.stage ?? diagnostic.stage,
+    // Stored category/retryable/missing-input can be stale on rows written
+    // before deterministic classification; the persisted code and stage are
+    // authoritative so operators always see the matching guidance.
+    category: diagnostic.category,
+    retryable: diagnostic.retryable,
+    missingInput: diagnostic.missingInput,
+    attemptCount: Math.max(1, failure.attemptCount ?? 1),
+    lastAttemptAt: failure.lastAttemptAt ?? null,
+    clearedAt: failure.clearedAt ?? null,
+    guidance: diagnostic.guidance,
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -992,7 +1047,9 @@ export class ReportReleaseService {
       )
     }
 
-    if (batch.failedCount > 0) {
+    const failures = activeFailures(record.failures)
+
+    if (batch.failedCount > 0 || failures.length > 0) {
       add(
         'GENERATION_FAILURES',
         'Some reports in this batch failed to generate.',
@@ -1193,12 +1250,15 @@ export class ReportReleaseService {
         : Math.round(Math.min(100, Math.max(0, (completedUnits / totalEligible) * 100)))
     const lastProgressUpdate =
       record.lastProgressUpdate ?? batch.updatedAt ?? batch.createdAt
-    const failureCodes = [...new Set(record.failures.map((failure) => failure.code))]
-    // Only a rendering, storage or persistence error is safe to retry. An
-    // eligibility failure is resolved by correcting records and regenerating.
-    const retryableFailureCount = record.failures.filter(
-      (failure) =>
-        failure.code === 'GENERATION_FAILED' && failure.pupilId !== null,
+    const failures = activeFailures(record.failures).map((failure) =>
+      normalizeFailure(failure, batch.id),
+    )
+    const failureCodes = [...new Set(failures.map((failure) => failure.code))]
+    // Only failures safely retryable without editing academic records are
+    // counted here: infrastructure errors and legacy missing-input failures
+    // that now render placeholders. Invalid/corrupt data must be corrected.
+    const retryableFailureCount = failures.filter(
+      (failure) => failure.retryable && failure.pupilId !== null,
     ).length
 
     return {
@@ -1277,12 +1337,9 @@ export class ReportReleaseService {
         generatedAt: version.generatedAt,
         releaseStatus: record.batch.releaseStatus,
       })),
-      failures: record.failures.map((failure) => ({
-        pupilId: failure.pupilId,
-        pupilName: failure.pupilName,
-        code: failure.code,
-        message: failure.message,
-      })),
+      failures: activeFailures(record.failures).map((failure) =>
+        normalizeFailure(failure, record.batch.id),
+      ),
     }
   }
 }

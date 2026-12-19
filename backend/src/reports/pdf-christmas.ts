@@ -1104,8 +1104,8 @@ function tableHeaderCells(
         sba: state.snapshot.academic.sbaWeight,
         exam: state.snapshot.academic.examWeight,
       }
-  const percent = (value: string) =>
-    value.includes('%') ? value : `${value}%`
+  const percent = (value: string | null) =>
+    value ? (value.includes('%') ? value : `${value}%`) : 'N/A'
   const sublabels: Partial<Record<AcademicColumnKey, string>> = {
     classScore: `(${percent(weights.sba)})`,
     examScore: `(${percent(weights.exam)})`,

@@ -59,6 +59,7 @@ import {
 } from './preview-model.js'
 import { loadChristmasFigures } from './christmas.js'
 import { reportDateOrderError } from './report-dates.js'
+import type { ReportFailureStage } from './failure-diagnostics.js'
 
 export interface UploadReportAssetInput {
   kind: 'EMBLEM' | 'CREST' | 'SIGNATURE'
@@ -300,7 +301,7 @@ function safeFailureMessage(error: unknown): string {
     return error.message.slice(0, 1000)
   }
 
-  return 'Report generation failed'
+  return 'An unexpected technical error interrupted report generation. Retry the failed pupil; successful reports are preserved and no data was changed.'
 }
 
 /**
@@ -349,6 +350,65 @@ export class ReportService {
       ...options,
       template: options.template ?? this.template,
     })
+  }
+
+  /**
+   * Verifies that an uploaded report object exists in private storage with the
+   * expected size and content. Uses a metadata probe first; when the adapter
+   * cannot report a checksum (legacy/local objects) it falls back to reading
+   * the bytes once and comparing their SHA-256. Success is only persisted
+   * after this check passes.
+   */
+  private async verifyStoredPdf(
+    storageKey: string,
+    expected: { data: Buffer; checksum: string; byteSize: number },
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const stat = await this.storage.statObject(storageKey, { signal })
+
+    if (!stat) {
+      throw new HttpError(
+        500,
+        'Uploaded report PDF could not be found in private storage during verification',
+      )
+    }
+
+    if (stat.byteSize !== expected.byteSize) {
+      throw new HttpError(
+        500,
+        `Uploaded report PDF size verification failed (expected ${expected.byteSize} bytes, stored ${stat.byteSize})`,
+      )
+    }
+
+    if (stat.checksum !== null) {
+      if (stat.checksum.toLowerCase() !== expected.checksum.toLowerCase()) {
+        throw new HttpError(
+          500,
+          'Uploaded report PDF checksum verification failed in private storage',
+        )
+      }
+      return
+    }
+
+    const stored = await this.storage.getObject(storageKey, { signal })
+
+    if (!stored) {
+      throw new HttpError(
+        500,
+        'Uploaded report PDF disappeared from private storage before verification',
+      )
+    }
+
+    if (
+      stored.length !== expected.byteSize ||
+      stored.length !== expected.data.length ||
+      sha256(stored) !== expected.checksum
+    ) {
+      throw new HttpError(
+        500,
+        'Uploaded report PDF integrity verification failed in private storage',
+      )
+    }
   }
 
   async getSettings(
@@ -898,8 +958,10 @@ export class ReportService {
           academicTermId: input.academicTermId,
           classId: data.class.id,
           pupilId: build.pupil.id,
+          pupilName,
           code: failure.code,
           message: failure.message,
+          stage: 'VALIDATION',
         })
 
         failedCount += 1
@@ -915,7 +977,14 @@ export class ReportService {
         continue
       }
 
+      let phase: ReportFailureStage = 'DATA_RETRIEVAL'
+      let uploaded = false
+      let putAttempted = false
+      const versionId = randomUUID()
+      const storageKey = `schools/${actor.schoolId}/reports/${input.academicTermId}/${build.pupil.id}/${versionId}.pdf`
+
       try {
+        phase = 'DATA_RETRIEVAL'
         const skipped = await this.canSkipGeneration(
           actor,
           input.academicTermId,
@@ -937,47 +1006,54 @@ export class ReportService {
           continue
         }
 
-        const versionId = randomUUID()
+        phase = 'DATA_RETRIEVAL'
         const assets = await this.loadAssets(build.snapshot)
+        phase = 'PDF_GENERATION'
         const pdf = await this.render(build.snapshot, assets)
-        const storageKey = `schools/${actor.schoolId}/reports/${input.academicTermId}/${build.pupil.id}/${versionId}.pdf`
-
+        phase = 'STORAGE'
+        putAttempted = true
         await this.storage.putObject(storageKey, pdf.data, 'application/pdf')
-
-        try {
-          const saved = await this.repository.saveGeneratedReport(
-            actor,
-            {
-              versionId,
-              batchId: batch.id,
-              academicYearId: input.academicYearId,
-              academicTermId: input.academicTermId,
-              classId: data.class.id,
-              pupilId: build.pupil.id,
-              snapshot: build.snapshot,
-              storageKey,
-              checksum: pdf.checksum,
-              byteSize: pdf.byteSize,
-              pageCount: pdf.pageCount,
-            },
-            audit,
-          )
-
-          generatedCount += 1
-          results.push({
-            pupilId: build.pupil.id,
-            pupilName,
+        uploaded = true
+        await this.verifyStoredPdf(storageKey, pdf)
+        phase = 'PERSISTENCE'
+        const saved = await this.repository.saveGeneratedReport(
+          actor,
+          {
+            versionId,
+            batchId: batch.id,
+            academicYearId: input.academicYearId,
+            academicTermId: input.academicTermId,
             classId: data.class.id,
-            status: 'GENERATED',
-            version: saved.version,
-            failureCode: null,
-            failureMessage: null,
-          })
-        } catch (error) {
+            pupilId: build.pupil.id,
+            snapshot: build.snapshot,
+            storageKey,
+            checksum: pdf.checksum,
+            byteSize: pdf.byteSize,
+            pageCount: pdf.pageCount,
+          },
+          audit,
+        )
+
+        if (saved.id !== versionId) {
           await this.storage.deleteObject(storageKey).catch(() => undefined)
-          throw error
+          uploaded = false
         }
+
+        generatedCount += 1
+        results.push({
+          pupilId: build.pupil.id,
+          pupilName,
+          classId: data.class.id,
+          status: 'GENERATED',
+          version: saved.version,
+          failureCode: null,
+          failureMessage: null,
+        })
       } catch (error) {
+        if (uploaded || putAttempted) {
+          await this.storage.deleteObject(storageKey).catch(() => undefined)
+        }
+
         const message = safeFailureMessage(error)
 
         await this.repository
@@ -987,8 +1063,10 @@ export class ReportService {
             academicTermId: input.academicTermId,
             classId: data.class.id,
             pupilId: build.pupil.id,
+            pupilName,
             code: 'GENERATION_FAILED',
             message,
+            stage: phase,
           })
           .catch(() => undefined)
 
@@ -1101,8 +1179,15 @@ export class ReportService {
       (total, item) => total + item.eligiblePupilCount,
       0,
     )
+    // Missing optional/incomplete inputs are tolerated at generation time,
+    // but a term with no accepted academic result at all has not completed
+    // academic review and must never produce a report request.
+    const acceptedResultCount = classes.reduce(
+      (total, item) => total + item.acceptedResultCount,
+      0,
+    )
 
-    if (eligiblePupilCount === 0) {
+    if (eligiblePupilCount === 0 || acceptedResultCount === 0) {
       throw new HttpError(
         400,
         'No accepted academic results are available for this term. Complete academic review and acceptance before requesting report generation.',
@@ -1512,8 +1597,10 @@ export class ReportService {
         academicTermId: batch.academicTermId,
         classId: data.class.id,
         pupilId: build.pupil.id,
+        pupilName,
         code: failure.code,
         message: failure.message,
+        stage: 'VALIDATION',
       })
 
       return {
@@ -1529,10 +1616,12 @@ export class ReportService {
 
     let uploaded = false
     let putAttempted = false
+    let phase: ReportFailureStage = 'DATA_RETRIEVAL'
     const versionId = randomUUID()
     const storageKey = `schools/${actor.schoolId}/reports/${batch.academicTermId}/${build.pupil.id}/${versionId}.pdf`
 
     try {
+      phase = 'DATA_RETRIEVAL'
       const reusable = await raceWithAbort(
         this.findReusableFinalReport(
           actor,
@@ -1570,17 +1659,20 @@ export class ReportService {
         }
       }
 
+      phase = 'DATA_RETRIEVAL'
       const assets = await raceWithAbort(
         this.loadAssets(build.snapshot, true, signal),
         signal,
       )
       throwIfAborted(signal)
+      phase = 'PDF_GENERATION'
       const pdf = await raceWithAbort(
         this.render(build.snapshot, assets),
         signal,
       )
       throwIfAborted(signal)
 
+      phase = 'STORAGE'
       putAttempted = true
       await raceWithAbort(
         this.storage.putObject(storageKey, pdf.data, 'application/pdf', {
@@ -1589,8 +1681,13 @@ export class ReportService {
         signal,
       )
       uploaded = true
+      await raceWithAbort(
+        this.verifyStoredPdf(storageKey, pdf, signal),
+        signal,
+      )
       throwIfAborted(signal)
 
+      phase = 'PERSISTENCE'
       const saved = await this.repository.saveGeneratedReport(
         actor,
         {
@@ -1655,8 +1752,10 @@ export class ReportService {
         academicTermId: batch.academicTermId,
         classId: data.class.id,
         pupilId: build.pupil.id,
+        pupilName,
         code: 'GENERATION_FAILED',
         message,
+        stage: phase,
       })
 
       return {
@@ -1677,11 +1776,13 @@ export class ReportService {
     audit: ReportAuditContext,
     mode: 'generate' | 'retry',
     requestedPupilCount?: number,
+    pupilIds?: string[],
   ): Promise<ReportBatchClaimResult> {
     return this.repository.claimBatchGeneration(actor, batchId, {
       mode,
       audit,
       requestedPupilCount,
+      pupilIds,
     })
   }
 
@@ -1789,7 +1890,7 @@ export class ReportService {
     actor: ReportActor,
     batchId: string,
     audit: ReportAuditContext,
-    options: { retry?: boolean } = {},
+    options: { retry?: boolean; pupilIds?: string[] } = {},
   ): Promise<GenerateReportsResult> {
     const batch = await this.getBatch(actor, batchId)
 
@@ -1811,15 +1912,44 @@ export class ReportService {
         )
       }
 
+      const requestedPupilIds =
+        options.pupilIds && options.pupilIds.length > 0
+          ? new Set(options.pupilIds)
+          : null
+      const activeFailures = batch.failures.filter(
+        (failure) => failure.clearedAt == null,
+      )
       const failedPupils = new Set(
-        batch.failures
-          .filter((failure) => failure.code === 'GENERATION_FAILED')
+        activeFailures
+          .filter(
+            (failure) =>
+              failure.pupilId !== null &&
+              (requestedPupilIds === null ||
+                requestedPupilIds.has(failure.pupilId)),
+          )
           .map((failure) => failure.pupilId)
           .filter((pupilId): pupilId is string => Boolean(pupilId)),
       )
 
+      if (requestedPupilIds !== null) {
+        const missing = [...requestedPupilIds].filter(
+          (pupilId) => !failedPupils.has(pupilId),
+        )
+
+        if (missing.length > 0) {
+          throw new HttpError(
+            400,
+            'The selected pupil has no active generation failure to retry.',
+          )
+        }
+      }
+
       if (failedPupils.size === 0) {
-        if (batch.status !== 'FAILED' || !batch.fatalError) {
+        if (
+          requestedPupilIds !== null ||
+          batch.status !== 'FAILED' ||
+          !batch.fatalError
+        ) {
           throw new HttpError(
             400,
             'This request has no generation failures to retry. Correct the records and use Generate Reports to re-evaluate eligibility.',
@@ -1831,7 +1961,15 @@ export class ReportService {
         // rerun of the original pupils instead of remaining stuck.
       } else {
         const classIds = [
-          ...new Set(batch.failures.map((failure) => failure.classId)),
+          ...new Set(
+            activeFailures
+              .filter(
+                (failure) =>
+                  failure.pupilId !== null &&
+                  failedPupils.has(failure.pupilId),
+              )
+              .map((failure) => failure.classId),
+          ),
         ]
         const datasets = await this.loadClassDatasets(
           actor,
@@ -1864,7 +2002,10 @@ export class ReportService {
           actor,
           batchId,
           'REPORT_GENERATION_RETRIED',
-          { pupilCount: targets.length },
+          {
+            pupilCount: targets.length,
+            ...(requestedPupilIds ? { pupilIds: [...requestedPupilIds] } : {}),
+          },
         )
 
         return this.runIntoBatch(actor, batch, targets, audit, {
@@ -1964,6 +2105,7 @@ export class ReportService {
     )
     const remainingFailedPupils = new Set(
       batch.failures
+        .filter((failure) => failure.clearedAt == null)
         .map((failure) => failure.pupilId)
         .filter(
           (pupilId): pupilId is string =>
@@ -2089,8 +2231,10 @@ export class ReportService {
           academicTermId: batch.academicTermId,
           classId: data.class.id,
           pupilId: build.pupil.id,
+          pupilName,
           code: failure.code,
           message: failure.message,
+          stage: 'VALIDATION',
         })
 
         failedCount += 1
@@ -2106,7 +2250,14 @@ export class ReportService {
         continue
       }
 
+      let phase: ReportFailureStage = 'DATA_RETRIEVAL'
+      let uploaded = false
+      let putAttempted = false
+      const versionId = randomUUID()
+      const storageKey = `schools/${actor.schoolId}/reports/${batch.academicTermId}/${build.pupil.id}/${versionId}.pdf`
+
       try {
+        phase = 'DATA_RETRIEVAL'
         const reusable = options.reusableVersions?.get(build.pupil.id)
         const skipped =
           reusable !== undefined
@@ -2134,47 +2285,54 @@ export class ReportService {
           continue
         }
 
-        const versionId = randomUUID()
+        phase = 'DATA_RETRIEVAL'
         const assets = await this.loadAssets(build.snapshot)
+        phase = 'PDF_GENERATION'
         const pdf = await this.render(build.snapshot, assets)
-        const storageKey = `schools/${actor.schoolId}/reports/${batch.academicTermId}/${build.pupil.id}/${versionId}.pdf`
-
+        phase = 'STORAGE'
+        putAttempted = true
         await this.storage.putObject(storageKey, pdf.data, 'application/pdf')
-
-        try {
-          const saved = await this.repository.saveGeneratedReport(
-            actor,
-            {
-              versionId,
-              batchId: batch.id,
-              academicYearId: batch.academicYearId,
-              academicTermId: batch.academicTermId,
-              classId: data.class.id,
-              pupilId: build.pupil.id,
-              snapshot: build.snapshot,
-              storageKey,
-              checksum: pdf.checksum,
-              byteSize: pdf.byteSize,
-              pageCount: pdf.pageCount,
-            },
-            audit,
-          )
-
-          generatedCount += 1
-          results.push({
-            pupilId: build.pupil.id,
-            pupilName,
+        uploaded = true
+        await this.verifyStoredPdf(storageKey, pdf)
+        phase = 'PERSISTENCE'
+        const saved = await this.repository.saveGeneratedReport(
+          actor,
+          {
+            versionId,
+            batchId: batch.id,
+            academicYearId: batch.academicYearId,
+            academicTermId: batch.academicTermId,
             classId: data.class.id,
-            status: 'GENERATED',
-            version: saved.version,
-            failureCode: null,
-            failureMessage: null,
-          })
-        } catch (error) {
+            pupilId: build.pupil.id,
+            snapshot: build.snapshot,
+            storageKey,
+            checksum: pdf.checksum,
+            byteSize: pdf.byteSize,
+            pageCount: pdf.pageCount,
+          },
+          audit,
+        )
+
+        if (saved.id !== versionId) {
           await this.storage.deleteObject(storageKey).catch(() => undefined)
-          throw error
+          uploaded = false
         }
+
+        generatedCount += 1
+        results.push({
+          pupilId: build.pupil.id,
+          pupilName,
+          classId: data.class.id,
+          status: 'GENERATED',
+          version: saved.version,
+          failureCode: null,
+          failureMessage: null,
+        })
       } catch (error) {
+        if (uploaded || putAttempted) {
+          await this.storage.deleteObject(storageKey).catch(() => undefined)
+        }
+
         const message = safeFailureMessage(error)
 
         await this.repository
@@ -2184,8 +2342,10 @@ export class ReportService {
             academicTermId: batch.academicTermId,
             classId: data.class.id,
             pupilId: build.pupil.id,
+            pupilName,
             code: 'GENERATION_FAILED',
             message,
+            stage: phase,
           })
           .catch(() => undefined)
 
@@ -3052,7 +3212,7 @@ export class ReportService {
     const batch = await this.getBatch(actor, batchId)
 
     const retryable = batch.failures.filter(
-      (failure) => failure.code === 'GENERATION_FAILED',
+      (failure) => failure.clearedAt == null && failure.pupilId !== null,
     )
 
     if (retryable.length === 0) {
@@ -3063,6 +3223,42 @@ export class ReportService {
     }
 
     return [await this.generateIntoBatch(actor, batchId, audit, { retry: true })]
+  }
+
+  /**
+   * Retries a single failed pupil inside the existing batch. Successful
+   * versions, other pupils' failure rows and the batch id are preserved.
+   */
+  async retryFailedPupil(
+    actor: ReportActor,
+    batchId: string,
+    pupilId: string,
+    audit: ReportAuditContext,
+  ): Promise<GenerateReportsResult> {
+    const batch = await this.getBatch(actor, batchId)
+    const active = batch.failures.some(
+      (failure) =>
+        failure.clearedAt == null && failure.pupilId === pupilId,
+    )
+
+    if (!active) {
+      throw new HttpError(
+        404,
+        'The selected pupil has no active generation failure to retry.',
+      )
+    }
+
+    if (batch.status === 'RUNNING') {
+      throw new HttpError(
+        409,
+        'Report generation is already running for this request.',
+      )
+    }
+
+    return this.generateIntoBatch(actor, batchId, audit, {
+      retry: true,
+      pupilIds: [pupilId],
+    })
   }
 
   /**

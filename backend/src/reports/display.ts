@@ -132,11 +132,11 @@ export function reportHeading(snapshot: ReportSnapshot): string {
 
 export function withWeight(
   score: string | null,
-  weight: string,
+  weight: string | null,
   mixed: boolean,
 ): string {
   const value = display(score)
-  return mixed ? `${value} (${weight}%)` : value
+  return mixed && weight ? `${value} (${weight}%)` : value
 }
 
 export function academicRowValues(
@@ -147,8 +147,8 @@ export function academicRowValues(
 
   return {
     subject: subject.name,
-    classScore: withWeight(subject.classScore, subject.weights.sba, mixed),
-    examScore: withWeight(subject.examScore, subject.weights.exam, mixed),
+    classScore: withWeight(subject.classScore, subject.weights?.sba ?? null, mixed),
+    examScore: withWeight(subject.examScore, subject.weights?.exam ?? null, mixed),
     totalScore: display(subject.totalScore),
     grade: safeText(subject.grade),
     remark: subject.remark ?? '',

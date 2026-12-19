@@ -31,14 +31,19 @@ import {
   listPlatformReportBatches,
   listPlatformReportSchools,
   retryPlatformReportBatch,
+  retryPlatformReportPupil,
 } from '../../reports/api'
 import {
   PROGRESS_STATUS_LABELS,
   RELEASE_STATUS_LABELS,
+  failureCategoryLabel,
+  failureCategoryTone,
+  failureStageLabel,
   progressTone,
 } from '../../reports/labels'
 import type {
   ReportReleaseBatchSummary,
+  ReportReleaseFailureSummary,
   ReportReleaseOverview,
   ReportReleaseStatus,
   ReportReleaseVersionSummary,
@@ -105,31 +110,42 @@ function academicReviewTone(
 }
 
 /**
- * Retry is reserved for infrastructure failures (PDF rendering, private
- * storage or persistence). Eligibility failures are resolved by correcting
- * records and using Generate Reports, which re-evaluates the live data.
+ * Retry is available whenever failed pupils remain on an approved batch. The
+ * backend retries only failed pupils and re-evaluates each one: infrastructure
+ * failures, and legacy missing-input failures now rendered with placeholders,
+ * can recover without editing records; invalid-data failures explain the exact
+ * correction required and will fail again with diagnostics until it is made.
  */
 function isRetryable(
   batch: Pick<
     ReportReleaseBatchSummary,
-    'retryableFailureCount' | 'fatalError' | 'progress'
-  >,
+    'retryableFailureCount' | 'failedCount' | 'fatalError' | 'progress'
+  > & { failures?: ReportReleaseFailureSummary[] },
 ): boolean {
   return (
-    batch.retryableFailureCount > 0 ||
+    batch.failedCount > 0 ||
+    batch.progress.failed > 0 ||
+    (batch.failures?.length ?? 0) > 0 ||
     (batch.progress.status === 'FAILED' && Boolean(batch.fatalError))
   )
 }
 
 /**
- * Some failures are eligibility blocks, not infrastructure faults. They can
- * only be resolved by correcting records and re-running Generate, so Generate
- * must stay available even when the same batch also has retryable failures.
+ * Some failures need source-data correction (invalid/corrupt records) rather
+ * than a blind retry. The Retry Failed Reports action remains available after
+ * correction, but the UI calls out that these pupils need attention first.
  */
 function needsEligibilityCorrection(
-  batch: ReportReleaseBatchSummary,
+  batch: ReportReleaseBatchSummary & {
+    failures?: ReportReleaseFailureSummary[]
+  },
 ): boolean {
-  return !batch.fatalError && batch.failedCount > batch.retryableFailureCount
+  const failed = Math.max(batch.failedCount, batch.progress.failed)
+  return (
+    !batch.fatalError &&
+    failed > batch.retryableFailureCount &&
+    (batch.failures?.length ?? 0) > 0
+  )
 }
 
 function canGenerateBatch(batch: ReportReleaseBatchSummary): boolean {
@@ -627,15 +643,71 @@ export default function PlatformReportsPage() {
     }
   }
 
+  async function retryFailedPupil(failure: ReportReleaseFailureSummary) {
+    if (!detail || !failure.pupilId) return
+
+    setActionBusy(true)
+    setError(null)
+    setNotice(null)
+
+    const label = failure.pupilName ?? 'the selected pupil'
+    const token = await ensureReauth(
+      PLATFORM_REAUTH_PURPOSE.sensitive,
+      `Retrying ${label} regenerates only that failed report. Confirm your identity to continue.`,
+    )
+
+    if (!token) {
+      setActionBusy(false)
+      return
+    }
+
+    try {
+      const outcome = await retryPlatformReportPupil(
+        detail.id,
+        failure.pupilId,
+        token,
+      )
+      setNotice(
+        isActiveProgress(outcome.batch.progress.status)
+          ? `Retry queued for ${label}. Only the selected failed pupil is regenerated; progress refreshes automatically.`
+          : outcome.batch.releaseStatus === 'RELEASED'
+            ? `Retry finished for ${label}. All reports are generated and available to the school.`
+            : `Retry finished for ${label}. ${outcome.batch.failedCount} report${
+                outcome.batch.failedCount === 1 ? '' : 's'
+              } still need attention.`,
+      )
+      await refreshAll()
+    } catch (cause) {
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : 'The individual report retry failed.',
+      )
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
   const selectedBatch =
     batches.find((batch) => batch.id === selectedBatchId) ?? null
   const canGenerate = detail ? canGenerateBatch(detail) : false
   const canRetry = detail
     ? detail.releaseStatus === 'APPROVED' &&
       !isActiveProgress(detail.progress.status) &&
-      isRetryable(detail) &&
-      !needsEligibilityCorrection(detail)
+      isRetryable(detail)
     : false
+  const failureStats = detail
+    ? detail.failures.reduce(
+        (counts, failure) => {
+          if (failure.category === 'MISSING_INPUT') counts.missingInput += 1
+          else if (failure.category === 'INVALID_DATA') counts.invalidData += 1
+          else counts.infrastructure += 1
+          if (failure.retryable) counts.retryable += 1
+          return counts
+        },
+        { missingInput: 0, invalidData: 0, infrastructure: 0, retryable: 0 },
+      )
+    : null
 
   function rowAction(batch: ReportReleaseBatchSummary) {
     if (isActiveProgress(batch.progress.status)) {
@@ -660,11 +732,7 @@ export default function PlatformReportsPage() {
       )
     }
 
-    if (
-      batch.releaseStatus === 'APPROVED' &&
-      isRetryable(batch) &&
-      !needsEligibilityCorrection(batch)
-    ) {
+    if (batch.releaseStatus === 'APPROVED' && isRetryable(batch)) {
       return (
         <button
           type="button"
@@ -672,7 +740,7 @@ export default function PlatformReportsPage() {
           className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-[#7a5400] hover:bg-gradely-gold/10"
         >
           <RefreshCw aria-hidden="true" className="size-4" />
-          Retry
+          Retry failed
         </button>
       )
     }
@@ -962,6 +1030,7 @@ export default function PlatformReportsPage() {
                         />
                       </div>
                       <p className="mt-1 text-xs text-gradely-muted">
+                        {batch.requestedPupilCount} requested ·{' '}
                         {batch.progress.percentage}% · {batch.progress.processing}{' '}
                         processing · {batch.progress.remaining} remaining ·{' '}
                         {batch.progress.failed} failed
@@ -1134,32 +1203,145 @@ export default function PlatformReportsPage() {
             </p>
           ) : detail.failedCount > 0 ||
             detail.progress.status === 'PARTIALLY_FAILED' ||
-            detail.progress.status === 'FAILED' ? (
+            detail.progress.status === 'FAILED' ||
+            detail.failures.length > 0 ? (
             <div className="mt-4 space-y-2">
               <p className="flex items-center gap-2 text-sm font-semibold text-[#7a5400]">
                 <TriangleAlert aria-hidden="true" className="size-4" />
                 {detail.generatedCount} of {detail.requestedPupilCount} reports
-                generated.{' '}
+                generated; {detail.failedCount} failed.{' '}
                 {needsEligibilityCorrection(detail)
-                  ? 'The remaining pupils are not yet eligible. Correct the academic or attendance records listed below, then use Generate Reports so eligibility is re-evaluated.'
-                  : 'Retry regenerates only the pupils whose PDF rendering or storage failed; successful reports are never duplicated.'}
+                  ? 'Some failures need the source data corrected as explained below, then use Retry Failed Reports (or Generate Reports) so each pupil is re-evaluated.'
+                  : 'Retry Failed Reports regenerates only the pupils that failed; successful reports and existing versions are never duplicated.'}
               </p>
-              {detail.failures.length > 0 ? (
-                <ul className="space-y-1 rounded-lg bg-gradely-gold/10 px-3 py-2 text-xs text-[#7a5400]">
-                  {detail.failures.map((failure, index) => (
-                    <li
-                      key={`${failure.pupilId ?? 'batch'}-${
-                        failure.code
-                      }-${index}`}
-                    >
-                      <span className="font-semibold">
-                        {failure.pupilName ?? 'Batch'}:
-                      </span>{' '}
-                      {failure.message}
-                    </li>
-                  ))}
-                </ul>
-              ) : null}
+              {detail.failures.length > 0 && failureStats ? (
+                <div className="rounded-xl border border-gradely-gold/30 bg-gradely-gold/5 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-xs font-extrabold uppercase tracking-wide text-[#7a5400]">
+                      Failure details
+                    </h4>
+                    <p className="text-[11px] text-gradely-muted">
+                      {detail.failures.length} active failure
+                      {detail.failures.length === 1 ? '' : 's'} ·{' '}
+                      {failureStats.retryable} retryable without edits ·{' '}
+                      {failureStats.missingInput} missing input ·{' '}
+                      {failureStats.invalidData} invalid data ·{' '}
+                      {failureStats.infrastructure} infrastructure
+                    </p>
+                  </div>
+                  <ul className="mt-3 space-y-2">
+                    {detail.failures.map((failure, index) => (
+                      <li
+                        key={
+                          failure.id ??
+                          `${failure.pupilId ?? failure.batchId ?? 'batch'}-${
+                            failure.code
+                          }-${index}`
+                        }
+                        className="rounded-lg border border-slate-200 bg-white p-3 text-xs"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div>
+                            <p className="font-bold text-gradely-text">
+                              {failure.pupilName ?? 'Batch-level failure'}
+                              {failure.pupilId ? (
+                                <span className="ml-2 font-mono text-[11px] font-normal text-gradely-muted">
+                                  {failure.pupilId}
+                                </span>
+                              ) : null}
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-gradely-muted">
+                              Batch{' '}
+                              <span className="font-mono">
+                                {failure.batchId ?? detail.id}
+                              </span>{' '}
+                              · Class{' '}
+                              {failure.className ??
+                                failure.classId ??
+                                detail.className ??
+                                'All eligible classes'}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge tone={failureCategoryTone(failure.category)}>
+                              {failureCategoryLabel(failure.category)}
+                            </Badge>
+                            {failure.missingInput ? (
+                              <Badge tone="info">Missing input tolerated</Badge>
+                            ) : null}
+                            {failure.retryable ? (
+                              <Badge tone="success">Retryable</Badge>
+                            ) : (
+                              <Badge tone="warning">Correct data first</Badge>
+                            )}
+                          </div>
+                        </div>
+                        <p className="mt-2 text-gradely-text">
+                          {failure.message}
+                        </p>
+                        <dl className="mt-2 grid gap-1 text-[11px] text-gradely-muted sm:grid-cols-2">
+                          <div>
+                            <dt className="inline font-semibold">Stage: </dt>
+                            <dd className="inline">
+                              {failureStageLabel(failure.stage)}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="inline font-semibold">Code: </dt>
+                            <dd className="inline font-mono">{failure.code}</dd>
+                          </div>
+                          <div>
+                            <dt className="inline font-semibold">Attempts: </dt>
+                            <dd className="inline">
+                              {Math.max(1, failure.attemptCount ?? 1)}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="inline font-semibold">
+                              Last attempt:{' '}
+                            </dt>
+                            <dd className="inline">
+                              {failure.lastAttemptAt
+                                ? formatDateTime(failure.lastAttemptAt)
+                                : 'Not recorded'}
+                            </dd>
+                          </div>
+                        </dl>
+                        <p className="mt-2 rounded-md bg-gradely-blue/5 px-2 py-1.5 text-[11px] text-gradely-navy">
+                          <span className="font-semibold">
+                            Required correction:{' '}
+                          </span>
+                          {failure.guidance}
+                        </p>
+                        {failure.pupilId &&
+                        detail.releaseStatus === 'APPROVED' &&
+                        !isActiveProgress(detail.progress.status) ? (
+                          <div className="mt-2 flex justify-end">
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              disabled={actionBusy}
+                              onClick={() => void retryFailedPupil(failure)}
+                            >
+                              <RefreshCw
+                                aria-hidden="true"
+                                className="size-3.5"
+                              />
+                              Retry pupil
+                            </Button>
+                          </div>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <p className="rounded-lg bg-gradely-gold/10 px-3 py-2 text-xs text-[#7a5400]">
+                  The batch reports a failure count but no per-pupil diagnostic
+                  rows are available yet. Refresh, or inspect the batch event
+                  history before retrying.
+                </p>
+              )}
             </div>
           ) : detail.releaseStatus === 'APPROVED' ? (
             <p className="mt-4 flex items-center gap-2 text-sm font-semibold text-gradely-navy">
@@ -1301,7 +1483,7 @@ export default function PlatformReportsPage() {
               onClick={() => setConfirmAction('retry')}
             >
               <RefreshCw aria-hidden="true" className="size-4" />
-              Retry failed reports
+              Retry Failed Reports
             </Button>
             {detail.releaseStatus === 'RELEASED' ? (
               <p className="flex items-center gap-2 text-sm font-semibold text-[#137026]">

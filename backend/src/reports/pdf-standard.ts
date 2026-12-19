@@ -1261,7 +1261,8 @@ function drawAcademicColumnHeader(
   const weights = snapshot.academic.mixedSubjectWeights
     ? { sba: 'SBA', exam: 'EXAM' }
     : { sba: snapshot.academic.sbaWeight, exam: snapshot.academic.examWeight }
-  const percent = (value: string) => (value.includes('%') ? value : `${value}%`)
+  const percent = (value: string | null) =>
+    value ? (value.includes('%') ? value : `${value}%`) : 'N/A'
   const headings: Record<AcademicColumnKey, string> = {
     subject: 'SUBJECT',
     classScore: 'CLASS SCORE',

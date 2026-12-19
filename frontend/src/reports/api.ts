@@ -660,6 +660,27 @@ export function retryPlatformReportBatch(
   )
 }
 
+/**
+ * Retries one failed pupil inside the existing batch. Successful versions and
+ * other pupils' outcomes are preserved and counters refresh afterwards.
+ */
+export function retryPlatformReportPupil(
+  batchId: string,
+  pupilId: string,
+  reauthToken?: string,
+) {
+  return apiRequest<ReportRequestActionResult>(
+    `/api/platform/reports/batches/${batchId}/pupils/${encodeURIComponent(
+      pupilId,
+    )}/retry`,
+    {
+      method: 'POST',
+      body: {},
+      headers: reauthToken ? { 'X-Platform-Reauth': reauthToken } : undefined,
+    },
+  )
+}
+
 export const PLATFORM_REPORT_STATUS_FILTERS: ReportReleaseStatus[] = [
   'GENERATED',
   'PENDING_PLATFORM_REVIEW',

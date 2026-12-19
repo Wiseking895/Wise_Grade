@@ -110,10 +110,23 @@ const batchInclude = {
     orderBy: [{ generatedAt: 'asc' }, { version: 'asc' }],
   },
   failures: {
+    where: { clearedAt: null },
     select: {
+      id: true,
+      batchId: true,
+      classId: true,
       pupilId: true,
+      pupilName: true,
       code: true,
       message: true,
+      stage: true,
+      category: true,
+      retryable: true,
+      missingInput: true,
+      attemptCount: true,
+      lastAttemptAt: true,
+      clearedAt: true,
+      class: { select: { name: true } },
       pupil: {
         select: {
           firstName: true,
@@ -268,10 +281,23 @@ async function mapBatchRow(
     invoice: await invoiceForBatch(prisma, row),
     versions: row.versions.map(mapVersion),
     failures: row.failures.map((failure) => ({
+      id: failure.id,
+      batchId: failure.batchId,
+      classId: failure.classId,
+      className: failure.class?.name ?? null,
       pupilId: failure.pupilId,
-      pupilName: failure.pupil ? fullName(failure.pupil) : null,
+      pupilName:
+        failure.pupilName ??
+        (failure.pupil ? fullName(failure.pupil) : null),
       code: failure.code,
       message: failure.message,
+      stage: failure.stage,
+      category: failure.category,
+      retryable: failure.retryable,
+      missingInput: failure.missingInput,
+      attemptCount: failure.attemptCount,
+      lastAttemptAt: failure.lastAttemptAt,
+      clearedAt: failure.clearedAt,
     })),
     processingCount: progress.processingCount,
     ...(progress.totalEligible === null

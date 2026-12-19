@@ -68,8 +68,14 @@ export async function resolvePrinterAuth(
     throw printerSessionError()
   }
 
-  // Activity tracking must never block or fail a valid request.
-  void repository.touchSession(session.sessionId).catch(() => undefined)
+  // Activity tracking is awaited so the update cannot outlive a serverless
+  // invocation, but a persistence failure must never fail a valid printer
+  // request.
+  try {
+    await repository.touchSession(session.sessionId)
+  } catch {
+    // Best-effort activity tracking; printer authentication already succeeded.
+  }
 
   return session
 }

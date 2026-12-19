@@ -239,40 +239,54 @@ describe('report and register position parity', () => {
     expect(afterPositions).toEqual([2, 1, 3])
   })
 
-  it('does not finalize positions for submitted or draft results', () => {
-    const submitted = buildReportSet(
-      makeReportData({
-        pupils,
-        submissions: ['sub-math', 'sub-english', 'sub-science'].map(
-          (subjectId) => ({
-            subjectId,
-            status: 'SUBMITTED',
-            policySnapshot: null,
-            gradingSnapshot: null,
-            reviewedAt: null,
-          }),
-        ),
-      }),
-    )
+  it('does not finalize positions or totals for submitted or draft results', () => {
+    for (const status of ['SUBMITTED', 'DRAFT'] as const) {
+      const built = buildReportSet(
+        makeReportData({
+          pupils,
+          submissions: ['sub-math', 'sub-english', 'sub-science'].map(
+            (subjectId) => ({
+              subjectId,
+              status,
+              policySnapshot: null,
+              gradingSnapshot: null,
+              reviewedAt: null,
+            }),
+          ),
+        }),
+      )
 
-    expect(submitted.builds.every((item) => item.snapshot === null)).toBe(true)
-
-    const draft = buildReportSet(
-      makeReportData({
-        pupils,
-        submissions: ['sub-math', 'sub-english', 'sub-science'].map(
-          (subjectId) => ({
-            subjectId,
-            status: 'DRAFT',
-            policySnapshot: null,
-            gradingSnapshot: null,
-            reviewedAt: null,
-          }),
-        ),
-      }),
-    )
-
-    expect(draft.builds.every((item) => item.snapshot === null)).toBe(true)
+      // Non-accepted subjects are rendered as placeholders: no marks, grades,
+      // totals, aggregates or finalized positions are invented for them.
+      expect(built.eligibleCount).toBe(3)
+      expect(built.classRankings).toEqual([])
+      for (const item of built.builds) {
+        expect(item.eligible).toBe(true)
+        expect(item.failure).toBeNull()
+        const snapshot = item.snapshot!
+        expect(snapshot.source.acceptedSubmissions).toBe(0)
+        expect(snapshot.academic.subjects).toHaveLength(3)
+        for (const subject of snapshot.academic.subjects) {
+          expect(subject).toMatchObject({
+            classScore: null,
+            examScore: null,
+            totalScore: null,
+            grade: null,
+            subjectPosition: null,
+          })
+        }
+        expect(snapshot.academic.total).toBeNull()
+        expect(snapshot.academic.average).toBeNull()
+        expect(snapshot.academic.examTotal).toBeNull()
+        expect(snapshot.academic.aggregate).toMatchObject({
+          value: null,
+          display: 'N/A',
+        })
+        expect(snapshot.document.classPosition).toBeNull()
+        expect(snapshot.document.classPositionDisplay).toBe('N/A')
+        expect(snapshot.ranking.classPosition).toBeNull()
+      }
+    }
   })
 
   it('keeps a released snapshot position unchanged when current results change', () => {

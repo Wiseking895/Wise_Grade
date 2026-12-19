@@ -290,7 +290,41 @@ export class ReportWorkflowService {
       )
     }
 
-    return this.claimAndRun(actor, detail, audit, true)
+    return this.claimAndRun(actor, detail, audit, true, undefined)
+  }
+
+  /**
+   * Retries one failed pupil inside the existing batch without touching
+   * successful versions, other pupils' failures, the batch id or counters
+   * belonging to other pupils.
+   */
+  async retryPupil(
+    actor: PlatformReportActor,
+    batchId: string,
+    pupilId: string,
+    audit: ReportReleaseAuditContext,
+  ): Promise<ReportRequestActionResult> {
+    const detail = await this.releases.getPlatformBatch(batchId)
+
+    if (detail.releaseStatus !== 'APPROVED') {
+      throw new HttpError(
+        409,
+        'Only an accepted request with pending generation can be retried.',
+      )
+    }
+
+    if (detail.generationStatus === 'RUNNING') {
+      return { batch: await this.withClasses(detail), results: [] }
+    }
+
+    if (detail.generationStatus === 'COMPLETED') {
+      throw new HttpError(
+        409,
+        'This request has already generated every required report.',
+      )
+    }
+
+    return this.claimAndRun(actor, detail, audit, true, [pupilId])
   }
 
   private async claimAndRun(
@@ -298,9 +332,10 @@ export class ReportWorkflowService {
     detail: ReportReleaseBatchDetail,
     audit: ReportReleaseAuditContext,
     retry: boolean,
+    pupilIds?: string[],
   ): Promise<ReportRequestActionResult> {
     if (typeof this.reports.claimBatchGeneration !== 'function') {
-      return this.generateSynchronously(actor, detail, audit, retry)
+      return this.generateSynchronously(actor, detail, audit, retry, pupilIds)
     }
 
     const reportAudit: ReportAuditContext = {
@@ -324,6 +359,8 @@ export class ReportWorkflowService {
       detail.id,
       reportAudit,
       retry ? 'retry' : 'generate',
+      undefined,
+      pupilIds,
     )
 
     if (claim.outcome !== 'CLAIMED') {
@@ -375,6 +412,7 @@ export class ReportWorkflowService {
     detail: ReportReleaseBatchDetail,
     audit: ReportReleaseAuditContext,
     retry: boolean,
+    pupilIds?: string[],
   ): Promise<ReportRequestActionResult> {
     const reportAudit: ReportAuditContext = {
       actorUserId: audit.actorUserId,
@@ -395,7 +433,7 @@ export class ReportWorkflowService {
         reportActor,
         detail.id,
         reportAudit,
-        { retry },
+        { retry, ...(pupilIds ? { pupilIds } : {}) },
       )
     } catch (error) {
       const message =

@@ -360,5 +360,45 @@ export function createPlatformReportsRouter(
     },
   )
 
+  router.post(
+    '/batches/:batchId/pupils/:pupilId/retry',
+    writeLimiter,
+    reauth,
+    async (req, res, next) => {
+      try {
+        const pupilId = routeParam(req, 'pupilId')
+        const outcome = await workflow.retryPupil(
+          { userId: requireAuth(req).user.id },
+          routeParam(req, 'batchId'),
+          pupilId,
+          auditFromRequest(req),
+        )
+        if (
+          outcome.batch.generationStatus === 'RUNNING' ||
+          outcome.batch.generationStatus === 'PENDING'
+        ) {
+          await notifyBatch(
+            'REPORT_GENERATION_RETRIED',
+            'INFO',
+            `Report generation retry queued for ${outcome.batch.schoolName}`,
+            outcome.batch,
+            `pupil-retry-queued:${pupilId}`,
+          )
+        } else {
+          await notifyBatch(
+            'REPORT_GENERATION_RETRIED',
+            outcome.batch.releaseStatus === 'RELEASED' ? 'SUCCESS' : 'WARNING',
+            `Report generation retried for ${outcome.batch.schoolName}`,
+            outcome.batch,
+            `pupil-retry:${pupilId}:${outcome.batch.generatedCount}:${outcome.batch.failedCount}`,
+          )
+        }
+        res.status(200).json({ data: outcome })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
   return router
 }

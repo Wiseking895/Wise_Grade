@@ -134,12 +134,27 @@ export class SyncedReleaseRepository extends FakeReportReleaseRepository {
       })
 
     const failures = this.reports.failures
-      .filter((failure) => failure.batchId === batchId)
+      .filter(
+        (failure) =>
+          failure.batchId === batchId && failure.clearedAt === null,
+      )
       .map((failure) => ({
+        id: failure.id,
+        batchId: failure.batchId,
+        classId: failure.classId,
+        className:
+          data?.class.id === failure.classId ? data.class.name : null,
         pupilId: failure.pupilId,
         pupilName: failure.pupilName,
         code: failure.code,
         message: failure.message,
+        stage: failure.stage,
+        category: failure.category,
+        retryable: failure.retryable,
+        missingInput: failure.missingInput,
+        attemptCount: failure.attemptCount,
+        lastAttemptAt: failure.lastAttemptAt,
+        clearedAt: failure.clearedAt,
       }))
 
     const progressActions = new Set([

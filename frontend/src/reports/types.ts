@@ -174,6 +174,14 @@ export interface ReportFailure {
   code: string
   message: string
   createdAt: string
+  stage?: string | null
+  category?: string | null
+  retryable?: boolean
+  missingInput?: boolean
+  attemptCount?: number
+  lastAttemptAt?: string | null
+  clearedAt?: string | null
+  guidance?: string
 }
 
 export interface ReportBatch {
@@ -371,10 +379,22 @@ export interface ReportReleaseVersionSummary {
 }
 
 export interface ReportReleaseFailureSummary {
+  id: string | null
+  batchId: string
+  classId: string | null
+  className: string | null
   pupilId: string | null
   pupilName: string | null
   code: string
   message: string
+  stage: string
+  category: string
+  retryable: boolean
+  missingInput: boolean
+  attemptCount: number
+  lastAttemptAt: string | null
+  clearedAt: string | null
+  guidance: string
 }
 
 export interface ReportReleaseBatchDetail extends ReportReleaseBatchSummary {
