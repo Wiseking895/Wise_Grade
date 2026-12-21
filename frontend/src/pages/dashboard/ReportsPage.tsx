@@ -42,6 +42,7 @@ import {
   listReportCards,
   listReportClasses,
   listReportRequests,
+  listReportRefreshTasks,
   submitReportRequest,
 } from '../../reports/api'
 import {
@@ -55,6 +56,7 @@ import type {
   ReportCard,
   ReportClass,
   ReportCollectionPlan,
+  ReportRefreshTask,
   ReportReleaseBatchSummary,
   ReportRequestClassSummary,
 } from '../../reports/types'
@@ -113,6 +115,7 @@ export default function ReportsPage() {
   const [classes, setClasses] = useState<ReportClass[]>([])
   const [classId, setClassId] = useState('')
   const [cards, setCards] = useState<ReportCard[]>([])
+  const [refreshTasks, setRefreshTasks] = useState<ReportRefreshTask[]>([])
   const [requestDetail, setRequestDetail] = useState<{
     batch: ReportBatchDetail
     classes: ReportRequestClassSummary[]
@@ -216,16 +219,20 @@ export default function ReportsPage() {
 
     try {
       setLoading(true)
-      const [requestList, cardList] = await Promise.all([
+      const [requestList, cardList, refreshList] = await Promise.all([
         listReportRequests(schoolId, selected.termId),
         listReportCards(schoolId, {
           academicTermId: selected.termId,
           classId: classId || undefined,
           releasedOnly: true,
         }),
+        listReportRefreshTasks(schoolId, {
+          academicTermId: selected.termId,
+        }).catch(() => ({ tasks: [] as ReportRefreshTask[] })),
       ])
 
       setCards(cardList.cards)
+      setRefreshTasks(refreshList.tasks)
 
       const current = activeRequest(requestList.requests)
 
@@ -252,6 +259,68 @@ export default function ReportsPage() {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void loadWorkspace()
   }, [loadWorkspace])
+
+  // Only the newest persisted task per report card describes its current
+  // refresh state; older failed/awaiting rows are historical audit entries.
+  const latestRefreshByCard = new Map<string, ReportRefreshTask>()
+
+  for (const task of refreshTasks) {
+    if (!latestRefreshByCard.has(task.reportCardId)) {
+      latestRefreshByCard.set(task.reportCardId, task)
+    }
+  }
+
+  const latestRefreshTasks = [...latestRefreshByCard.values()]
+  const hasActiveRefresh = latestRefreshTasks.some((task) =>
+    ['PENDING', 'QUEUED', 'RUNNING'].includes(task.status),
+  )
+
+  useEffect(() => {
+    if (!schoolId || !selectedTermId || !hasActiveRefresh) {
+      return
+    }
+
+    let cancelled = false
+
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const response = await listReportRefreshTasks(schoolId, {
+            academicTermId: selectedTermId,
+          })
+          if (cancelled) return
+          setRefreshTasks(response.tasks)
+          const stillActive = response.tasks.some((task) =>
+            ['PENDING', 'QUEUED', 'RUNNING'].includes(task.status),
+          )
+          if (!stillActive) {
+            setPlanRefreshKey((current) => current + 1)
+            await loadWorkspace()
+          }
+        } catch {
+          // Transient poll failure: the next persisted check retries.
+        }
+      })()
+    }, 4000)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [schoolId, selectedTermId, hasActiveRefresh, refreshTasks, loadWorkspace])
+
+  const refreshByCard = latestRefreshByCard
+  const activeRefreshCount = latestRefreshTasks.filter((task) =>
+    ['PENDING', 'QUEUED', 'RUNNING'].includes(task.status),
+  ).length
+  const awaitingAcceptanceCount = latestRefreshTasks.filter((task) =>
+    (task.error ?? '').startsWith('AWAITING_ACCEPTANCE'),
+  ).length
+  const failedRefreshCount = latestRefreshTasks.filter(
+    (task) =>
+      task.status === 'FAILED' &&
+      !(task.error ?? '').startsWith('AWAITING_ACCEPTANCE'),
+  ).length
 
   const currentRequest = requestDetail?.batch ?? null
   // Requests created from accepted results are auto-approved for generation.
@@ -836,6 +905,39 @@ export default function ReportsPage() {
           </div>
         </div>
 
+        {activeRefreshCount > 0 ||
+        awaitingAcceptanceCount > 0 ||
+        failedRefreshCount > 0 ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="border-b border-gradely-gold/30 bg-gradely-gold/10 px-5 py-3 text-xs text-[#7a5400]"
+          >
+            {activeRefreshCount > 0
+              ? `${activeRefreshCount} released report${
+                  activeRefreshCount === 1 ? '' : 's'
+                } updated in the school or assessment records and ${
+                  activeRefreshCount === 1 ? 'is' : 'are'
+                } being regenerated in the background. The latest released version is shown until the verified replacement is ready.`
+              : null}
+            {activeRefreshCount > 0 &&
+            (awaitingAcceptanceCount > 0 || failedRefreshCount > 0)
+              ? ' '
+              : null}
+            {awaitingAcceptanceCount > 0
+              ? `${awaitingAcceptanceCount} report${
+                  awaitingAcceptanceCount === 1 ? '' : 's'
+                } awaiting School Admin academic acceptance before the final report can be replaced.`
+              : null}
+            {awaitingAcceptanceCount > 0 && failedRefreshCount > 0 ? ' ' : null}
+            {failedRefreshCount > 0
+              ? `${failedRefreshCount} stale report refresh${
+                  failedRefreshCount === 1 ? '' : 'es'
+                } failed; the previous released report is preserved and retry is automatic.`
+              : null}
+          </div>
+        ) : null}
+
         {printLocation === 'school' ? (
           <div className="border-b border-slate-200 bg-gradely-blue/5 px-4 py-4 sm:px-5">
             <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
@@ -975,6 +1077,37 @@ export default function ReportsPage() {
                         {card.versionCount} saved version
                         {card.versionCount === 1 ? '' : 's'}
                       </p>
+                      {(() => {
+                        const task = refreshByCard.get(card.id)
+                        if (!task) return null
+                        if (
+                          ['PENDING', 'QUEUED', 'RUNNING'].includes(task.status)
+                        ) {
+                          return (
+                            <span className="mt-1 inline-flex rounded-full bg-gradely-blue/10 px-2 py-0.5 text-[11px] font-semibold text-gradely-navy">
+                              Regenerating latest version
+                            </span>
+                          )
+                        }
+                        if (
+                          task.status === 'FAILED' &&
+                          (task.error ?? '').startsWith('AWAITING_ACCEPTANCE')
+                        ) {
+                          return (
+                            <span className="mt-1 inline-flex rounded-full bg-gradely-gold/20 px-2 py-0.5 text-[11px] font-semibold text-[#7a5400]">
+                              Awaiting acceptance
+                            </span>
+                          )
+                        }
+                        if (task.status === 'FAILED') {
+                          return (
+                            <span className="mt-1 inline-flex rounded-full bg-red-100 px-2 py-0.5 text-[11px] font-semibold text-red-700">
+                              Refresh failed · previous version kept
+                            </span>
+                          )
+                        }
+                        return null
+                      })()}
                     </td>
                     <td className="px-5 py-3 font-mono text-xs whitespace-nowrap text-gradely-muted">
                       {card.admissionNumber}

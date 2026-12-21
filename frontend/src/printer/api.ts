@@ -5,6 +5,7 @@ import {
 } from '../reports/api'
 import type {
   CreatedPrinterGrant,
+  PrinterArchiveJob,
   PrinterClass,
   PrinterGrant,
   PrinterPlan,
@@ -109,6 +110,36 @@ export function fetchPrinterPrint(classId?: string): Promise<ReportBundle> {
 export function fetchPrinterArchive(classId?: string): Promise<ReportBundle> {
   return fetchReportBundle(
     `/api/printer/reports/archive${queryString({ classId })}`,
+    'application/zip',
+  )
+}
+
+export function createPrinterArchiveJob(classId?: string) {
+  return apiRequest<{ job: PrinterArchiveJob }>(
+    '/api/printer/reports/archive/jobs',
+    { method: 'POST', body: { classId: classId || null } },
+  )
+}
+
+export function getPrinterArchiveJob(jobId: string) {
+  return apiRequest<{ job: PrinterArchiveJob }>(
+    `/api/printer/reports/archive/jobs/${encodeURIComponent(jobId)}`,
+  )
+}
+
+export function retryPrinterArchiveJob(jobId: string) {
+  return apiRequest<{ job: PrinterArchiveJob }>(
+    `/api/printer/reports/archive/jobs/${encodeURIComponent(jobId)}/retry`,
+    { method: 'POST', body: {} },
+  )
+}
+
+export function downloadPrinterArchiveJob(
+  jobId: string,
+  token: string,
+): Promise<ReportBundle> {
+  return fetchReportBundle(
+    `/api/printer/reports/archive/jobs/${encodeURIComponent(jobId)}/download${queryString({ token })}`,
     'application/zip',
   )
 }

@@ -40,6 +40,7 @@ import type {
   ReportSettingsRecord,
   ReportTiePolicy,
   PublicReportSettings,
+  ReportVersionRecord,
   ReportVersionSummary,
   StoredObject,
 } from './repository.js'
@@ -250,6 +251,13 @@ export interface ReportArchiveResult {
   excluded: ReportCollectionExclusion[]
 }
 
+/** One exact released report version resolved for durable archive packaging. */
+export interface ReportArchiveSource {
+  card: ReportCardRecord
+  version: ReportVersionRecord
+  storageKey: string
+}
+
 export interface ReportServiceOptions {
   repository: ReportRepository
   storage: StorageAdapter
@@ -265,8 +273,33 @@ export interface ReportServiceOptions {
 const ALLOWED_ASSET_MIME_TYPES = new Set(['image/png', 'image/jpeg'])
 const MAX_ASSET_BYTES = 512 * 1024
 
+function systemActor(schoolId: string): ReportActor {
+  return {
+    schoolId,
+    userId: '',
+    membershipId: null,
+    role: 'PLATFORM_SUPER_ADMIN',
+  }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * The single latest-version rule used by preview, individual PDF, combined
+ * PDF, ZIP and archive jobs: the highest version number whose batch is
+ * RELEASED. A newer unreleased draft never masks the latest final report.
+ */
+function latestReleasedVersion<
+  T extends {
+    version: number
+    releaseStatus: ReportVersionSummary['releaseStatus']
+  },
+>(versions: T[]): T | undefined {
+  return [...versions]
+    .sort((left, right) => right.version - left.version)
+    .find((version) => version.releaseStatus === 'RELEASED')
 }
 
 function fullName(pupil: {
@@ -2516,7 +2549,10 @@ export class ReportService {
 
     const selected =
       version === undefined
-        ? detail.versions[0]
+        ? (latestReleasedVersion(detail.versions) ??
+          [...detail.versions].sort(
+            (left, right) => right.version - left.version,
+          )[0])
         : detail.versions.find((item) => item.version === version)
 
     if (!selected) {
@@ -2584,7 +2620,10 @@ export class ReportService {
 
     const selected =
       version === undefined
-        ? detail.versions[0]
+        ? (latestReleasedVersion(detail.versions) ??
+          [...detail.versions].sort(
+            (left, right) => right.version - left.version,
+          )[0])
         : detail.versions.find((item) => item.version === version)
 
     if (!selected) {
@@ -2826,9 +2865,9 @@ export class ReportService {
 
     for (const card of cards) {
       const detail = await this.repository.getCard(actor, card.id)
-      const selected = detail?.versions.find(
-        (version) => version.releaseStatus === 'RELEASED',
-      )
+      const selected = detail
+        ? latestReleasedVersion(detail.versions)
+        : undefined
 
       if (!selected || !isSnapshot(selected.snapshot)) {
         continue
@@ -2923,9 +2962,9 @@ export class ReportService {
       }
 
       const detail = await this.repository.getCard(actor, card.id)
-      const selected = detail?.versions.find(
-        (version) => version.releaseStatus === 'RELEASED',
-      )
+      const selected = detail
+        ? latestReleasedVersion(detail.versions)
+        : undefined
 
       if (!selected) {
         excluded.push({
@@ -3177,6 +3216,341 @@ export class ReportService {
       checksum: sha256(data),
       included,
       excluded,
+    }
+  }
+
+  /**
+   * Resolves the exact released report version set for durable packaging.
+   *
+   * This is a read-only, metadata-only pass: it verifies the latest released
+   * version for every included card and returns snapshots so a background
+   * worker can later package them without recomputing report data or creating
+   * new report versions.
+   */
+  async resolveArchiveSources(
+    actor: ReportActor,
+    filter: { academicTermId: string; classId?: string },
+  ): Promise<{
+    items: ReportArchiveSource[]
+    excluded: ReportCollectionExclusion[]
+  }> {
+    const { items, excluded } = await this.collectReleasedCards(actor, filter)
+    const sources: ReportArchiveSource[] = []
+    const finalExcluded = [...excluded]
+
+    for (const { card, version } of items) {
+      const found = await this.repository.getVersion(
+        actor,
+        card.id,
+        version.version,
+      )
+
+      if (!found || !isSnapshot(found.version.snapshot)) {
+        finalExcluded.push({
+          reportCardId: card.id,
+          pupilName: card.pupilName,
+          admissionNumber: card.admissionNumber,
+          className: card.className,
+          currentVersion: card.currentVersion,
+          reason: 'The released report snapshot could not be read.',
+        })
+        continue
+      }
+
+      sources.push({
+        card: found.card,
+        version: found.version,
+        storageKey: found.storageKey,
+      })
+    }
+
+    return { items: sources, excluded: finalExcluded }
+  }
+
+  /**
+   * Returns the released rendering of one exact version as bytes suitable for
+   * ZIP packaging. A previously cached released copy is integrity-checked
+   * first; otherwise the PDF is rendered from the immutable snapshot and the
+   * cached copy is recorded without changing the historical version.
+   */
+  async renderArchiveEntry(
+    actor: ReportActor,
+    source: ReportArchiveSource,
+  ): Promise<{ data: Buffer; pageCount: number; checksum: string }> {
+    // The pinned source version's stored PDF must still exist and match the
+    // checksum captured in the manifest. A missing/corrupt source is an
+    // explicit failure, never an opportunity to silently regenerate history.
+    const sourceStat = await this.storage.statObject(source.storageKey)
+    let sourceVerified = false
+
+    if (sourceStat) {
+      if (
+        sourceStat.byteSize !== source.version.byteSize ||
+        (sourceStat.checksum !== null &&
+          sourceStat.checksum.toLowerCase() !==
+            source.version.checksum.toLowerCase())
+      ) {
+        throw new HttpError(
+          500,
+          `Stored report PDF for ${source.card.pupilName} failed integrity verification.`,
+        )
+      }
+      sourceVerified = sourceStat.checksum !== null
+    }
+
+    if (!sourceVerified) {
+      const sourceBytes = await this.storage.getObject(source.storageKey)
+
+      if (!sourceBytes) {
+        throw new HttpError(
+          404,
+          `Stored report PDF for ${source.card.pupilName} is missing from private storage.`,
+        )
+      }
+
+      if (
+        sourceBytes.length !== source.version.byteSize ||
+        sha256(sourceBytes) !== source.version.checksum
+      ) {
+        throw new HttpError(
+          500,
+          `Stored report PDF for ${source.card.pupilName} failed integrity verification.`,
+        )
+      }
+    }
+
+    const cachedKey = source.version.releasedStorageKey
+
+    if (
+      cachedKey &&
+      source.version.releasedChecksum &&
+      source.version.releasedByteSize
+    ) {
+      const cached = await this.storage.getObject(cachedKey)
+
+      if (
+        cached &&
+        cached.length === source.version.releasedByteSize &&
+        sha256(cached) === source.version.releasedChecksum
+      ) {
+        return {
+          data: cached,
+          pageCount: source.version.pageCount,
+          checksum: source.version.releasedChecksum,
+        }
+      }
+    }
+
+    if (!isSnapshot(source.version.snapshot)) {
+      throw new HttpError(500, 'The stored report snapshot is invalid')
+    }
+
+    const assets = await this.loadAssets(source.version.snapshot)
+    const rendered = await this.render(source.version.snapshot, assets, {
+      released: true,
+    })
+
+    if (
+      !cachedKey &&
+      source.version.releasedStorageKey == null &&
+      this.repository.setReleasedArtifact
+    ) {
+      const key = `schools/${actor.schoolId}/released-reports/${source.card.id}/v${source.version.version}.pdf`
+
+      try {
+        const stored = await this.storage.putObject(
+          key,
+          rendered.data,
+          'application/pdf',
+        )
+        await this.repository.setReleasedArtifact(actor, source.version.id, {
+          storageKey: stored.key,
+          checksum: stored.checksum,
+          byteSize: stored.byteSize,
+        })
+      } catch {
+        // Caching is an optimisation; the archive entry is still valid.
+      }
+    }
+
+    return {
+      data: rendered.data,
+      pageCount: rendered.pageCount,
+      checksum: rendered.checksum,
+    }
+  }
+
+  /**
+   * Lists released report cards for central stale detection. Passing no term
+   * scans every released card in the school so school-wide identity, signature
+   * and session-date changes reach all affected terms.
+   */
+  async releasedCardsForRefresh(
+    schoolId: string,
+    filter: {
+      academicYearId?: string
+      academicTermId?: string
+      classId?: string
+      pupilId?: string
+    },
+  ): Promise<ReportCardRecord[]> {
+    const actor = systemActor(schoolId)
+    const cards = await this.repository.listCards(actor, {
+      academicTermId: filter.academicTermId,
+      classId: filter.classId,
+      releasedOnly: true,
+      accessibleClassIds: null,
+    })
+
+    return cards.filter(
+      (card) =>
+        (!filter.academicYearId ||
+          card.academicYearId === filter.academicYearId) &&
+        (!filter.classId || card.classId === filter.classId) &&
+        (!filter.pupilId || card.pupilId === filter.pupilId),
+    )
+  }
+
+  /**
+   * Builds live snapshots for one class/term for stale comparison. Uses the
+   * exact same buildReportSet rules as report generation; never invents
+   * marks or bypasses accepted-result requirements.
+   */
+  async liveSnapshotsForRefresh(
+    schoolId: string,
+    input: {
+      academicYearId: string
+      academicTermId: string
+      classId: string
+    },
+  ): Promise<
+    Map<
+      string,
+      {
+        snapshot: ReportSnapshot | null
+        failure: EligibilityFailure | null
+        fingerprint: string
+      }
+    >
+  > {
+    const actor = systemActor(schoolId)
+    const data = await this.repository.loadGenerationData(actor, {
+      academicYearId: input.academicYearId,
+      academicTermId: input.academicTermId,
+      classId: input.classId,
+    })
+    const built = buildReportSet(data)
+    const result = new Map<
+      string,
+      {
+        snapshot: ReportSnapshot | null
+        failure: EligibilityFailure | null
+        fingerprint: string
+      }
+    >()
+
+    for (const item of built.builds) {
+      result.set(item.pupil.id, {
+        snapshot: item.snapshot,
+        failure: item.failure,
+        fingerprint: item.snapshot?.fingerprint ?? '',
+      })
+    }
+
+    return result
+  }
+
+  async latestReleasedForRefresh(
+    schoolId: string,
+    reportCardId: string,
+  ): Promise<{
+    card: ReportCardRecord
+    version: ReportVersionRecord
+    snapshot: ReportSnapshot
+    storageKey: string
+  } | null> {
+    const actor = systemActor(schoolId)
+    const detail = await this.repository.getCard(actor, reportCardId)
+
+    if (!detail) {
+      return null
+    }
+
+    const selected = latestReleasedVersion(detail.versions)
+
+    if (!selected || !isSnapshot(selected.snapshot)) {
+      return null
+    }
+
+    return {
+      card: detail.card,
+      version: selected,
+      snapshot: selected.snapshot,
+      storageKey: `schools/${schoolId}/reports/${detail.card.academicTermId}/${detail.card.pupilId}/${selected.id}.pdf`,
+    }
+  }
+
+  /**
+   * Browser-independent stale refresh: renders and stores a new RELEASED
+   * version inside the existing released batch only after storage verification.
+   * Historical versions remain untouched and the previous successful PDF stays
+   * latest if anything fails before persistence.
+   */
+  async regenerateReleasedVersion(
+    schoolId: string,
+    input: {
+      academicYearId: string
+      academicTermId: string
+      classId: string
+      pupilId: string
+      batchId: string
+      snapshot: ReportSnapshot
+      storageKeyPrefix?: string
+    },
+  ): Promise<ReportVersionRecord> {
+    const actor = systemActor(schoolId)
+    const audit: ReportAuditContext = {
+      actorUserId: null,
+      actorMembershipId: null,
+      ipAddress: null,
+      userAgent: null,
+    }
+    const versionId = randomUUID()
+    const storageKey =
+      input.storageKeyPrefix ??
+      `schools/${schoolId}/reports/${input.academicTermId}/${input.pupilId}/${versionId}.pdf`
+    const assets = await this.loadAssets(input.snapshot)
+    const pdf = await this.render(input.snapshot, assets, { released: true })
+
+    try {
+      await this.storage.putObject(storageKey, pdf.data, 'application/pdf')
+      await this.verifyStoredPdf(storageKey, pdf)
+      return await this.repository.saveGeneratedReport(
+        actor,
+        {
+          versionId,
+          batchId: input.batchId,
+          academicYearId: input.academicYearId,
+          academicTermId: input.academicTermId,
+          classId: input.classId,
+          pupilId: input.pupilId,
+          snapshot: input.snapshot,
+          storageKey,
+          checksum: pdf.checksum,
+          byteSize: pdf.byteSize,
+          pageCount: pdf.pageCount,
+          allowNewVersion: true,
+          releasedArtifact: {
+            storageKey,
+            checksum: pdf.checksum,
+            byteSize: pdf.byteSize,
+          },
+        },
+        audit,
+      )
+    } catch (error) {
+      await this.storage.deleteObject(storageKey).catch(() => undefined)
+      throw error
     }
   }
 

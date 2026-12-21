@@ -1569,6 +1569,10 @@ model ReportCardVersion {
 
   generatedByMembershipId String?  @db.Uuid
   generatedAt             DateTime @default(now())
+  /// Set when the version artifact itself was rendered as a released copy (stale-refresh versions). Legacy versions keep null and use a cached released copy.
+  releasedStorageKey      String?  @db.VarChar(512)
+  releasedChecksum        String?  @db.VarChar(64)
+  releasedByteSize        Int?
 
   school      School                 @relation(fields: [schoolId], references: [id], onDelete: Cascade)
   reportCard  ReportCard             @relation(fields: [reportCardId], references: [id], onDelete: Cascade)
@@ -2172,3 +2176,98 @@ model PrinterAccessSession {
   @@index([grantId, revokedAt])
   @@index([expiresAt])
 }
+
+// ---------------------------------------------------------------------------
+// Durable external-printer archive jobs and central stale-report refreshes
+// ---------------------------------------------------------------------------
+
+enum PrinterArchiveStatus {
+  PREPARING
+  COLLECTING
+  COMPRESSING
+  READY
+  DOWNLOADING
+  FAILED
+  EXPIRED
+}
+
+/// A durable, resumable ZIP packaging job owned by one printer session and
+/// pinned to one exact set of released report versions.
+model PrinterArchiveJob {
+  id              String               @id @db.VarChar(64)
+  schoolId        String               @db.Uuid
+  grantId         String               @db.Uuid
+  sessionId       String               @db.Uuid
+  academicYearId  String               @db.Uuid
+  academicTermId  String               @db.Uuid
+  classId         String?              @db.Uuid
+  scopeKey        String               @db.VarChar(160)
+  status          PrinterArchiveStatus @default(PREPARING)
+  versionSetHash  String               @db.VarChar(64)
+  manifest        Json
+  fileName        String               @db.VarChar(200)
+  totalEntries    Int                  @default(0)
+  completedEntries Int                 @default(0)
+  totalBytes      Int                  @default(0)
+  completedBytes  Int                  @default(0)
+  includedCount   Int                  @default(0)
+  excludedCount   Int                  @default(0)
+  checksum        String?              @db.VarChar(64)
+  byteSize        Int?
+  objectKey       String?              @db.VarChar(512)
+  centralKey      String?              @db.VarChar(512)
+  error           String?              @db.VarChar(1000)
+  attempts        Int                  @default(0)
+  downloadTokenHash String?            @db.VarChar(64)
+  downloadExpiresAt DateTime?
+  workerLeaseUntil  DateTime?
+  workerOwner       String?            @db.VarChar(64)
+  expiresAt       DateTime
+  startedAt       DateTime?
+  completedAt     DateTime?
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+
+  @@index([schoolId, academicTermId, status])
+  @@index([schoolId, scopeKey, versionSetHash, status])
+  @@index([expiresAt])
+}
+
+enum ReportRefreshStatus {
+  PENDING
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+  SUPERSEDED
+}
+
+/// Durable stale-report refresh request. Created when an authorised source-data
+/// change makes a released report's snapshot fingerprint differ from live data.
+model ReportRefreshTask {
+  id                String              @id @default(uuid()) @db.Uuid
+  schoolId          String              @db.Uuid
+  academicYearId    String              @db.Uuid
+  academicTermId    String              @db.Uuid
+  classId           String              @db.Uuid
+  pupilId           String              @db.Uuid
+  reportCardId      String              @db.Uuid
+  batchId           String?             @db.Uuid
+  reason            String              @db.VarChar(200)
+  dedupeKey         String              @unique @db.VarChar(200)
+  sourceFingerprint String              @db.VarChar(64)
+  previousVersion   Int?
+  newVersion        Int?
+  status            ReportRefreshStatus @default(PENDING)
+  attempts          Int                 @default(0)
+  lastError         String?             @db.VarChar(1000)
+  requestedAt       DateTime            @default(now())
+  startedAt         DateTime?
+  completedAt       DateTime?
+  updatedAt         DateTime            @updatedAt
+
+  @@index([schoolId, academicTermId, status])
+  @@index([reportCardId, requestedAt])
+  @@index([status, requestedAt])
+}
+

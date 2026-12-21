@@ -13,6 +13,10 @@ import FormField from '../../components/FormField'
 import { ApiError } from '../../lib/api'
 import { formatDate, formatDateTime } from '../../lib/format'
 import {
+  INVALID_CALENDAR_DATE_MESSAGE,
+  isValidIsoDate,
+} from '../../reports/report-dates'
+import {
   getSchoolSessionSettings,
   updateSchoolSessionSettings,
 } from '../../schools/api'
@@ -84,6 +88,14 @@ export default function SchoolSessionSettingsPage() {
 
     if (form.reopeningDate === '' || form.closingDate === '') {
       setFormError('Both the reopening and closing dates are required.')
+      return
+    }
+
+    if (
+      !isValidIsoDate(form.reopeningDate) ||
+      !isValidIsoDate(form.closingDate)
+    ) {
+      setFormError(INVALID_CALENDAR_DATE_MESSAGE)
       return
     }
 

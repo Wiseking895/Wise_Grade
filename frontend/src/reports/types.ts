@@ -279,6 +279,33 @@ export interface ReportCardDetail {
   input: ReportInput | null
 }
 
+export type ReportRefreshStatus =
+  | 'PENDING'
+  | 'QUEUED'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'SUPERSEDED'
+
+export interface ReportRefreshTask {
+  id: string
+  reportCardId: string
+  pupilId: string
+  academicYearId: string
+  academicTermId: string
+  classId: string
+  previousVersion: number | null
+  newVersion: number | null
+  status: ReportRefreshStatus
+  reason: string
+  error: string | null
+  attempts: number
+  requestedAt: string
+  startedAt: string | null
+  completedAt: string | null
+  updatedAt: string
+}
+
 export interface ReportCollectionItem {
   reportCardId: string
   pupilName: string

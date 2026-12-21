@@ -334,6 +334,9 @@ function mapVersion(
     generatedAt: Date
     snapshot: unknown
     batch: { releaseStatus: string } | null
+    releasedStorageKey: string | null
+    releasedChecksum: string | null
+    releasedByteSize: number | null
   },
   generatedByName: string | null,
 ): ReportVersionRecord {
@@ -351,6 +354,9 @@ function mapVersion(
     generatedAt: row.generatedAt,
     generatedByName,
     snapshot: row.snapshot,
+    releasedStorageKey: row.releasedStorageKey,
+    releasedChecksum: row.releasedChecksum,
+    releasedByteSize: row.releasedByteSize,
   }
 }
 
@@ -855,6 +861,8 @@ export function createPrismaReportRepository(): ReportRepository {
           signatureObjectKey: true,
           signatureName: true,
           signatureDesignation: true,
+          closingDate: true,
+          reopeningDate: true,
         },
       })
 
@@ -1058,7 +1066,11 @@ export function createPrismaReportRepository(): ReportRepository {
       ])
 
       const data: ReportGenerationData = {
-        school,
+        school: {
+          ...school,
+          closingDate: dateOnly(school.closingDate),
+          reopeningDate: dateOnly(school.reopeningDate),
+        },
         academicYear: {
           id: year.id,
           name: year.name,
@@ -1819,17 +1831,19 @@ export function createPrismaReportRepository(): ReportRepository {
         const lockKey = `report-version:${actor.schoolId}:${input.batchId}:${input.pupilId}`
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`
 
-        const existing = await tx.reportCardVersion.findFirst({
-          where: {
-            schoolId: actor.schoolId,
-            batchId: input.batchId,
-            reportCard: { pupilId: input.pupilId },
-          },
-          include: versionGeneratorInclude,
-        })
+        if (!input.allowNewVersion) {
+          const existing = await tx.reportCardVersion.findFirst({
+            where: {
+              schoolId: actor.schoolId,
+              batchId: input.batchId,
+              reportCard: { pupilId: input.pupilId },
+            },
+            include: versionGeneratorInclude,
+          })
 
-        if (existing) {
-          return mapVersion(existing, generatorName(existing))
+          if (existing) {
+            return mapVersion(existing, generatorName(existing))
+          }
         }
 
         const card = await tx.reportCard.upsert({
@@ -1871,6 +1885,9 @@ export function createPrismaReportRepository(): ReportRepository {
             byteSize: input.byteSize,
             pageCount: input.pageCount,
             generatedByMembershipId: actor.membershipId,
+            releasedStorageKey: input.releasedArtifact?.storageKey ?? null,
+            releasedChecksum: input.releasedArtifact?.checksum ?? null,
+            releasedByteSize: input.releasedArtifact?.byteSize ?? null,
           },
           include: versionGeneratorInclude,
         })
@@ -1895,11 +1912,24 @@ export function createPrismaReportRepository(): ReportRepository {
       })
     },
 
+    async setReleasedArtifact(actor, versionId, artifact) {
+      await getPrismaClient().reportCardVersion.updateMany({
+        where: { id: versionId, schoolId: actor.schoolId },
+        data: {
+          releasedStorageKey: artifact.storageKey,
+          releasedChecksum: artifact.checksum,
+          releasedByteSize: artifact.byteSize,
+        },
+      })
+    },
+
     async listCards(actor, filter) {
       const prisma = getPrismaClient()
       const where: Prisma.ReportCardWhereInput = {
         schoolId: actor.schoolId,
-        academicTermId: filter.academicTermId,
+        ...(filter.academicTermId
+          ? { academicTermId: filter.academicTermId }
+          : {}),
         ...(filter.classId ? { classId: filter.classId } : {}),
         ...(filter.accessibleClassIds
           ? { classId: { in: filter.accessibleClassIds } }

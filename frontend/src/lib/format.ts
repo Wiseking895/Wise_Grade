@@ -2,6 +2,9 @@ const dateFormatter = new Intl.DateTimeFormat('en-GB', {
   day: 'numeric',
   month: 'short',
   year: 'numeric',
+  // Date-only strings (YYYY-MM-DD) are calendar dates, never instants. Render
+  // them in UTC so a negative-offset browser cannot show the previous day.
+  timeZone: 'UTC',
 })
 
 const dateTimeFormatter = new Intl.DateTimeFormat('en-GB', {
@@ -15,9 +18,25 @@ const dateTimeFormatter = new Intl.DateTimeFormat('en-GB', {
 export function formatDate(value: string | null | undefined): string {
   if (!value) return '—'
 
-  const date = new Date(`${value.slice(0, 10)}T00:00:00`)
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(value.trim())
 
-  return Number.isNaN(date.getTime()) ? '—' : dateFormatter.format(date)
+  if (!match) return '—'
+
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const date = new Date(Date.UTC(year, month - 1, day))
+
+  if (
+    Number.isNaN(date.getTime()) ||
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return '—'
+  }
+
+  return dateFormatter.format(date)
 }
 
 export function formatDateTime(value: string | null | undefined): string {

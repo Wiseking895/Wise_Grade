@@ -939,15 +939,17 @@ export class FakeReportRepository implements ReportRepository {
     input: SaveGeneratedReportInput,
     audit: ReportAuditContext,
   ) {
-    const existing = [...this.versions.values()].find((version) => {
-      if (version.batchId !== input.batchId) {
-        return false
-      }
-      const existingCard = [...this.cards.values()].find(
-        (item) => item.id === version.reportCardId,
-      )
-      return existingCard?.pupilId === input.pupilId
-    })
+    const existing = input.allowNewVersion
+      ? undefined
+      : [...this.versions.values()].find((version) => {
+          if (version.batchId !== input.batchId) {
+            return false
+          }
+          const existingCard = [...this.cards.values()].find(
+            (item) => item.id === version.reportCardId,
+          )
+          return existingCard?.pupilId === input.pupilId
+        })
 
     if (existing) {
       return this.withReleaseStatus(existing)
@@ -997,6 +999,9 @@ export class FakeReportRepository implements ReportRepository {
       schoolId: actor.schoolId,
       storageKey: input.storageKey,
       batchId: input.batchId,
+      releasedStorageKey: input.releasedArtifact?.storageKey ?? null,
+      releasedChecksum: input.releasedArtifact?.checksum ?? null,
+      releasedByteSize: input.releasedArtifact?.byteSize ?? null,
     }
 
     this.versions.set(key(card.id, String(versionNumber)), version)
@@ -1011,20 +1016,37 @@ export class FakeReportRepository implements ReportRepository {
   async listCards(
     actor: ReportActor,
     filter: {
-      academicTermId: string
+      academicTermId?: string
       classId?: string
       releasedOnly?: boolean
       accessibleClassIds: string[] | null
     },
   ) {
-    return [...this.cards.values()].filter(
-      (card) =>
-        card.schoolId === actor.schoolId &&
-        card.academicTermId === filter.academicTermId &&
-        (!filter.classId || card.classId === filter.classId) &&
-        (filter.accessibleClassIds === null ||
-          filter.accessibleClassIds.includes(card.classId)),
-    )
+    return [...this.cards.values()].filter((card) => {
+      if (card.schoolId !== actor.schoolId) return false
+      if (
+        filter.academicTermId &&
+        card.academicTermId !== filter.academicTermId
+      ) {
+        return false
+      }
+      if (filter.classId && card.classId !== filter.classId) return false
+      if (
+        filter.accessibleClassIds !== null &&
+        !filter.accessibleClassIds.includes(card.classId)
+      ) {
+        return false
+      }
+      if (filter.releasedOnly) {
+        const hasReleased = [...this.versions.values()].some(
+          (version) =>
+            version.reportCardId === card.id &&
+            this.withReleaseStatus(version).releaseStatus === 'RELEASED',
+        )
+        if (!hasReleased) return false
+      }
+      return true
+    })
   }
 
   async getCard(actor: ReportActor, reportCardId: string) {
@@ -1046,6 +1068,20 @@ export class FakeReportRepository implements ReportRepository {
       ) ?? null
 
     return { card, versions, input }
+  }
+
+  async setReleasedArtifact(
+    actor: ReportActor,
+    versionId: string,
+    artifact: { storageKey: string; checksum: string; byteSize: number },
+  ) {
+    for (const version of this.versions.values()) {
+      if (version.id === versionId && version.schoolId === actor.schoolId) {
+        version.releasedStorageKey = artifact.storageKey
+        version.releasedChecksum = artifact.checksum
+        version.releasedByteSize = artifact.byteSize
+      }
+    }
   }
 
   async getVersion(

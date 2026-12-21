@@ -32,6 +32,7 @@ import type {
   ReportRepository,
 } from './repository.js'
 import type { ReportService } from './service.js'
+import type { ReportRefreshService } from './refresh-service.js'
 import type { ReportWorkerService } from './worker-service.js'
 
 export interface ReportRecoveryTrigger {
@@ -72,6 +73,8 @@ export interface ReportRecoveryServiceOptions {
   reports: ReportService
   releases: ReportReleaseService
   worker?: ReportWorkerService
+  /** Central stale-report detection and background regeneration. */
+  refresh?: ReportRefreshService
   clock?: () => Date
   /** Bounded number of batches handled by one mutation-triggered pass. */
   triggerMaxBatches?: number
@@ -135,6 +138,7 @@ export class ReportRecoveryService {
   private readonly reports: ReportService
   private readonly releases: ReportReleaseService
   private readonly worker: ReportWorkerService | undefined
+  private readonly refresh: ReportRefreshService | undefined
   private readonly clock: () => Date
   private readonly triggerMaxBatches: number
   private readonly reconciliationMaxBatches: number
@@ -146,6 +150,7 @@ export class ReportRecoveryService {
     this.reports = options.reports
     this.releases = options.releases
     this.worker = options.worker
+    this.refresh = options.refresh
     this.clock = options.clock ?? (() => new Date())
     this.triggerMaxBatches = Math.max(
       1,
@@ -465,6 +470,7 @@ export class ReportRecoveryService {
       })
 
       if (candidates.length === 0) {
+        await this.detectStaleReports(trigger)
         return summary
       }
 
@@ -516,7 +522,24 @@ export class ReportRecoveryService {
       // and its own transactional semantics are authoritative.
     }
 
+    await this.detectStaleReports(trigger)
+
     return summary
+  }
+
+  /**
+   * Detects released reports whose rendered snapshot no longer matches live
+   * School Admin/assessment data and persists deduplicated refresh markers.
+   * Called by authorised source mutation routes through onSourceDataChanged.
+   */
+  async detectStaleReports(trigger: ReportRecoveryTrigger) {
+    if (!this.refresh) return null
+
+    try {
+      return await this.refresh.detectStale(trigger)
+    } catch {
+      return null
+    }
   }
 
   /**
@@ -553,6 +576,11 @@ export class ReportRecoveryService {
       })
 
       if (candidates.length === 0) {
+        try {
+          await this.refresh?.processPending({ budgetMs: 15_000 })
+        } catch {
+          // Stale refresh processing is bounded and best-effort.
+        }
         return summary
       }
 
@@ -610,6 +638,12 @@ export class ReportRecoveryService {
       }
     } catch {
       // Scheduled recovery never throws to the worker/cron endpoint.
+    }
+
+    try {
+      await this.refresh?.processPending({ budgetMs: 15_000 })
+    } catch {
+      // Stale refresh processing is bounded and best-effort.
     }
 
     return summary

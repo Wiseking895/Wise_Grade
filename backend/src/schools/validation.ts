@@ -4,6 +4,7 @@ import {
   ghanaMobileSchema,
   schoolLogoUploadSchema,
 } from '../auth/validation.js'
+import { isValidIsoDate } from '../reports/report-dates.js'
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
@@ -43,7 +44,7 @@ const optionalEmail = z
 const dateString = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use the YYYY-MM-DD format')
-  .refine((value) => !Number.isNaN(Date.parse(`${value}T00:00:00.000Z`)), {
+  .refine(isValidIsoDate, {
     message: 'Enter a valid date',
   })
 

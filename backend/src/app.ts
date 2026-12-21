@@ -46,6 +46,10 @@ import { createPrinterGrantsRouter } from './routes/printer-grants.js'
 import type { PrinterAccessRepository } from './printer/repository.js'
 import { createPrismaPrinterAccessRepository } from './printer/prisma-repository.js'
 import { PrinterAccessService } from './printer/service.js'
+import type { PrinterArchiveRepository } from './printer/archive-repository.js'
+import { createPrismaPrinterArchiveRepository } from './printer/archive-prisma-repository.js'
+import { createMemoryPrinterArchiveRepository } from './printer/archive-memory-repository.js'
+import { PrinterArchiveService } from './printer/archive-service.js'
 import {
   createPlatformReportsRouter,
   type PlatformReportsRouterOptions,
@@ -62,6 +66,10 @@ import { createPrismaReportReleaseRepository } from './reports/release-prisma-re
 import { ReportReleaseService } from './reports/release-service.js'
 import { ReportWorkflowService } from './reports/workflow-service.js'
 import { ReportRecoveryService } from './reports/recovery-service.js'
+import type { ReportRefreshTaskRepository } from './reports/refresh-repository.js'
+import { createMemoryReportRefreshTaskRepository } from './reports/refresh-memory-repository.js'
+import { createPrismaReportRefreshTaskRepository } from './reports/refresh-prisma-repository.js'
+import { ReportRefreshService } from './reports/refresh-service.js'
 import { ReportWorkerService } from './reports/worker-service.js'
 import {
   createPrismaBatchLeaseStore,
@@ -135,12 +143,18 @@ export interface AppOptions {
   reportWorkerService?: ReportWorkerService
   /** Optional grouped failure-recovery orchestration override for tests. */
   reportRecoveryService?: ReportRecoveryService
+  /** Inject central stale-report refresh persistence/service for tests. */
+  reportRefreshTaskRepository?: ReportRefreshTaskRepository
+  reportRefreshService?: ReportRefreshService
   reportBatchLeaseStore?: BatchLeaseStore
   platformReportRateLimits?: PlatformReportsRouterOptions
   /** Injectable External Printer Access persistence/service for HTTP tests. */
   printerAccessRepository?: PrinterAccessRepository
   printerAccessService?: PrinterAccessService
   printerAccessRateLimit?: PrinterRouterOptions['accessRateLimit']
+  /** Injectable durable archive persistence/service for HTTP tests. */
+  printerArchiveRepository?: PrinterArchiveRepository
+  printerArchiveService?: PrinterArchiveService
   /** Injectable Phase 6A persistence, private storage and payment provider. */
   billingRepository?: BillingRepository
   billingStorage?: StorageAdapter
@@ -226,6 +240,32 @@ export function createApp(options: AppOptions = {}): Express {
       reportService,
       reportStorage,
     )
+  const printerArchiveRepository =
+    options.printerArchiveRepository ??
+    (options.reportRepository
+      ? createMemoryPrinterArchiveRepository()
+      : createPrismaPrinterArchiveRepository())
+  const printerArchiveService =
+    options.printerArchiveService ??
+    new PrinterArchiveService({
+      repository: printerArchiveRepository,
+      reports: reportService,
+      storage: reportStorage,
+      audit: (entry) => printerAccessRepository.recordAudit(entry),
+      ...(options.reportRepository
+        ? {}
+        : {
+            onJobReadyToProcess: (jobId) => {
+              // Best-effort kick for long-running Node runtimes. Serverless
+              // continuations are driven by the protected cron reconcile.
+              setImmediate(() => {
+                void printerArchiveService
+                  .runWorker({ jobId, maxJobs: 1, timeBudgetMs: 30_000 })
+                  .catch(() => undefined)
+              })
+            },
+          }),
+    })
   const reportReleaseRepository =
     options.reportReleaseRepository ?? createPrismaReportReleaseRepository()
   const reportReleaseService =
@@ -252,6 +292,30 @@ export function createApp(options: AppOptions = {}): Express {
       releases: reportReleaseService,
       worker: reportWorkerService,
     })
+  const reportRefreshTaskRepository =
+    options.reportRefreshTaskRepository ??
+    (options.reportRepository || options.reportService
+      ? createMemoryReportRefreshTaskRepository()
+      : createPrismaReportRefreshTaskRepository())
+  const reportRefreshService =
+    options.reportRefreshService ??
+    new ReportRefreshService({
+      reports: reportService,
+      tasks: reportRefreshTaskRepository,
+      ...(options.reportRepository || options.reportService
+        ? {}
+        : {
+            onTasksQueued: () => {
+              // Best-effort immediate start for long-running Node runtimes;
+              // serverless continues via protected cron reconciliation.
+              setImmediate(() => {
+                void reportRefreshService
+                  .processPending({ limit: 5, budgetMs: 30_000 })
+                  .catch(() => undefined)
+              })
+            },
+          }),
+    })
   const reportRecoveryService =
     options.reportRecoveryService ??
     new ReportRecoveryService({
@@ -259,6 +323,7 @@ export function createApp(options: AppOptions = {}): Express {
       reports: reportService,
       releases: reportReleaseService,
       worker: reportWorkerService,
+      refresh: reportRefreshService,
     })
   const billingRepository =
     options.billingRepository ?? createPrismaBillingRepository()
@@ -457,7 +522,11 @@ export function createApp(options: AppOptions = {}): Express {
       printerAccessService,
       printerAccessRepository,
       allowedOrigins,
-      { accessRateLimit: options.printerAccessRateLimit },
+      {
+        accessRateLimit: options.printerAccessRateLimit,
+        archiveService: printerArchiveService,
+        archiveStorage: reportStorage,
+      },
     ),
   )
   app.use(
@@ -476,6 +545,7 @@ export function createApp(options: AppOptions = {}): Express {
       allowedOrigins,
       reportWorkflowService,
       reportRecoveryService,
+      reportRefreshService,
     ),
   )
   app.use(
@@ -596,11 +666,28 @@ export function createApp(options: AppOptions = {}): Express {
     '/api/internal/reports',
     createReportWorkerRouter(reportWorkerService, {
       secret: cronSecret,
-      reconcile: () =>
-        reportRecoveryService.handleReconciliation({
+      reconcile: async () => {
+        const recovery = await reportRecoveryService.handleReconciliation({
           maxBatches: 3,
           budgetMs: 8_000,
-        }),
+        })
+        let archiveJobs: Awaited<
+          ReturnType<PrinterArchiveService['runWorker']>
+        > = []
+        let expiredArchives = 0
+
+        try {
+          archiveJobs = await printerArchiveService.runWorker({
+            maxJobs: 4,
+            timeBudgetMs: 30_000,
+          })
+          expiredArchives = await printerArchiveService.cleanupExpired(20)
+        } catch {
+          // Archive maintenance is bounded and must never hide report results.
+        }
+
+        return { recovery, archiveJobs, expiredArchives }
+      },
     }),
   )
 
@@ -608,6 +695,10 @@ export function createApp(options: AppOptions = {}): Express {
   app.locals.calendarScheduler = calendarScheduler
   app.locals.reportWorkerService = reportWorkerService
   app.locals.reportRecoveryService = reportRecoveryService
+  app.locals.reportRefreshService = reportRefreshService
+  app.locals.reportRefreshTaskRepository = reportRefreshTaskRepository
+  app.locals.printerArchiveService = printerArchiveService
+  app.locals.printerArchiveRepository = printerArchiveRepository
   app.locals.platformOperations = platformOperations
   app.locals.platformNotifier = platformNotifier
   app.locals.emailService = emailService

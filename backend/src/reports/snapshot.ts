@@ -471,6 +471,23 @@ function calendarDatesFor(data: ReportGenerationData): {
   closingDate: string | null
   reopeningDate: string | null
 } {
+  // School Admin session settings are authoritative when both dates are real
+  // calendar dates in the correct order. Legacy schools without configured
+  // session dates keep the existing term/next-term fallback.
+  const schoolClosing = data.school.closingDate?.trim() ?? ''
+  const schoolReopening = data.school.reopeningDate?.trim() ?? ''
+
+  if (
+    isValidIsoDate(schoolClosing) &&
+    isValidIsoDate(schoolReopening) &&
+    schoolReopening > schoolClosing
+  ) {
+    return {
+      closingDate: schoolClosing,
+      reopeningDate: schoolReopening,
+    }
+  }
+
   const closingRaw = data.academicTerm.endsOn?.trim() ?? ''
   const closingValid = isValidIsoDate(closingRaw)
   const closingDate = closingValid ? closingRaw : null
@@ -589,13 +606,19 @@ function fingerprintFor(
       landmark: data.school.landmark,
       address: data.school.address,
       phone: data.school.phone,
+      email: data.school.email,
+      timezone: data.school.timezone,
       logo: data.school.logoObjectKey,
       signature: data.school.signatureObjectKey,
       signatureName: data.school.signatureName,
       signatureDesignation: data.school.signatureDesignation,
+      closingDate: data.school.closingDate ?? null,
+      reopeningDate: data.school.reopeningDate ?? null,
     },
     year: data.academicYear.id,
+    yearName: data.academicYear.name,
     term: data.academicTerm.id,
+    termName: data.academicTerm.name,
     calendar: {
       termStartsOn: data.academicTerm.startsOn,
       termEndsOn: data.academicTerm.endsOn,
@@ -604,6 +627,8 @@ function fingerprintFor(
       nextTermEndsOn: data.nextTerm?.endsOn ?? null,
     },
     class: data.class.id,
+    className: data.class.name,
+    classLevel: data.class.level,
     pupil: pupil.id,
     name: fullName(pupil),
     admissionNumber: pupil.admissionNumber,

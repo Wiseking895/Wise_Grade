@@ -171,6 +171,13 @@ export const reportCollectionQuerySchema = z
   })
   .strict()
 
+export const reportRefreshQuerySchema = z
+  .object({
+    academicTermId: uuid.optional(),
+    reportCardId: uuid.optional(),
+  })
+  .strict()
+
 export const reportInputQuerySchema = z
   .object({
     academicTermId: uuid,

@@ -438,8 +438,8 @@ describe('strict /api/auth/me session validation in the frontend', () => {
   })
 })
 
-describe('frontend Content-Security-Policy for Vercel Live feedback', () => {
-  it('allowlists only the Vercel feedback script without weakening script-src', async () => {
+describe('frontend Content-Security-Policy keeps the optional Vercel Toolbar script out', () => {
+  it('allows only self-hosted scripts and never the optional Vercel feedback script', async () => {
     const config = JSON.parse(await source('../vercel.json')) as {
       headers?: Array<{
         source: string
@@ -456,7 +456,7 @@ describe('frontend Content-Security-Policy for Vercel Live feedback', () => {
 
     assert.equal(
       csp,
-      "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; object-src 'none'; script-src 'self' https://vercel.live/_next-live/feedback/feedback.js; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; upgrade-insecure-requests",
+      "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; object-src 'none'; script-src 'self'; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; upgrade-insecure-requests",
     )
 
     const directives = new Map(
@@ -466,10 +466,7 @@ describe('frontend Content-Security-Policy for Vercel Live feedback', () => {
       }),
     )
 
-    assert.equal(
-      directives.get('script-src'),
-      "'self' https://vercel.live/_next-live/feedback/feedback.js",
-    )
+    assert.equal(directives.get('script-src'), "'self'")
     assert.equal(directives.get('script-src-attr'), "'none'")
     assert.doesNotMatch(directives.get('script-src') ?? '', /unsafe-inline/)
     assert.doesNotMatch(directives.get('script-src') ?? '', /unsafe-eval/)

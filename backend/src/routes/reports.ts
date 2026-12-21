@@ -33,6 +33,7 @@ import {
   triggerReportRecovery,
   type ReportRecoveryService,
 } from '../reports/recovery-service.js'
+import type { ReportRefreshService } from '../reports/refresh-service.js'
 import {
   classRankingsQuerySchema,
   reportAssetSchema,
@@ -43,6 +44,7 @@ import {
   reportInputSchema,
   reportRequestQuerySchema,
   reportRequestSchema,
+  reportRefreshQuerySchema,
   reportSettingsSchema,
   reportTermQuerySchema,
 } from '../reports/validation.js'
@@ -191,6 +193,7 @@ export function createReportsRouter(
   trustedOrigins: string[],
   workflow: ReportWorkflowService,
   recovery?: ReportRecoveryService,
+  refresh?: ReportRefreshService,
 ): Router {
   const router = Router()
   const authenticate = createAuthenticate(authRepository)
@@ -602,6 +605,54 @@ export function createReportsRouter(
   // -----------------------------------------------------------------------
   // Report list, preview and immutable versions
   // -----------------------------------------------------------------------
+
+  // Central stale-report regeneration status for the school workspace. Shows
+  // persisted markers/outcomes for affected released cards without exposing
+  // task internals for other schools.
+  router.get(
+    '/:schoolId/reports/refresh-tasks',
+    admin,
+    async (req, res, next) => {
+      try {
+        const query = parseQuery(reportRefreshQuerySchema, req.query)
+        const access = requireAccess(req)
+        const tasks = refresh
+          ? await refresh.listForScope({
+              schoolId: access.schoolId,
+              academicTermId: query.academicTermId,
+              reportCardId: query.reportCardId,
+              limit: 200,
+            })
+          : []
+
+        res.setHeader('Cache-Control', 'private, no-store')
+        res.status(200).json({
+          data: {
+            tasks: tasks.map((task) => ({
+              id: task.id,
+              reportCardId: task.reportCardId,
+              pupilId: task.pupilId,
+              academicYearId: task.academicYearId,
+              academicTermId: task.academicTermId,
+              classId: task.classId,
+              previousVersion: task.previousVersion,
+              newVersion: task.newVersion,
+              status: task.status,
+              reason: task.reason,
+              error: task.lastError,
+              attempts: task.attempts,
+              requestedAt: task.requestedAt,
+              startedAt: task.startedAt,
+              completedAt: task.completedAt,
+              updatedAt: task.updatedAt,
+            })),
+          },
+        })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
 
   router.get('/:schoolId/reports/cards', admin, async (req, res, next) => {
     try {

@@ -31,3 +31,9 @@ export const printerCollectionQuerySchema = z
     classId: uuid.optional(),
   })
   .strict()
+
+export const printerArchiveJobCreateSchema = z
+  .object({
+    classId: uuid.optional().nullable(),
+  })
+  .strict()

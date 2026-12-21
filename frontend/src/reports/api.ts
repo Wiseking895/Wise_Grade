@@ -26,6 +26,7 @@ import type {
   ReportReleaseOverview,
   ReportReleaseStatus,
   ReportRecoveryRetryResult,
+  ReportRefreshTask,
   RecoveryDashboard,
   ReportRequestActionResult,
   ReportRequestAdvanceResult,
@@ -331,6 +332,21 @@ export function listReportCards(
         academicTermId: query.academicTermId,
         classId: query.classId,
         releasedOnly: query.releasedOnly ? 'true' : undefined,
+      })}`,
+    ),
+  )
+}
+
+export function listReportRefreshTasks(
+  schoolId: string,
+  query: { academicTermId?: string; reportCardId?: string } = {},
+) {
+  return apiRequest<{ tasks: ReportRefreshTask[] }>(
+    reportPath(
+      schoolId,
+      `/refresh-tasks${queryString({
+        academicTermId: query.academicTermId,
+        reportCardId: query.reportCardId,
       })}`,
     ),
   )

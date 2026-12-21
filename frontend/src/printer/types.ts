@@ -71,3 +71,39 @@ export interface PrinterPlan {
   included: PrinterPlanItem[]
   excluded: PrinterPlanExclusion[]
 }
+
+export type PrinterArchiveStatus =
+  | 'PREPARING'
+  | 'COLLECTING'
+  | 'COMPRESSING'
+  | 'READY'
+  | 'DOWNLOADING'
+  | 'FAILED'
+  | 'EXPIRED'
+
+export interface PrinterArchiveJob {
+  id: string
+  status: PrinterArchiveStatus
+  stage: string
+  fileName: string
+  academicTermId: string
+  classId: string | null
+  versionSetHash: string
+  totalEntries: number
+  completedEntries: number
+  progress: number
+  includedCount: number
+  excludedCount: number
+  excluded: PrinterPlanExclusion[]
+  totalBytes: number
+  completedBytes: number
+  error: string | null
+  attempts: number
+  createdAt: string
+  updatedAt: string
+  expiresAt: string
+  completedAt: string | null
+  ready: boolean
+  downloadToken: string | null
+  downloadExpiresAt: string | null
+}

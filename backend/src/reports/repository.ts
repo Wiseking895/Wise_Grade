@@ -215,6 +215,13 @@ export interface ReportSchoolRecord {
   signatureObjectKey: string | null
   signatureName: string | null
   signatureDesignation: string | null
+  /**
+   * School Admin session dates (YYYY-MM-DD). When both are valid and ordered
+   * they are authoritative for the report calendar; legacy rows that have not
+   * configured a session keep `undefined`/null and fall back to term dates.
+   */
+  closingDate?: string | null
+  reopeningDate?: string | null
 }
 
 export interface ReportYearRecord {
@@ -422,6 +429,10 @@ export interface ReportVersionRecord {
   generatedAt: Date
   generatedByName: string | null
   snapshot: unknown
+  /** Private released-copy artifact cached without changing the snapshot. */
+  releasedStorageKey?: string | null
+  releasedChecksum?: string | null
+  releasedByteSize?: number | null
 }
 
 /**
@@ -443,6 +454,18 @@ export interface SaveGeneratedReportInput {
   checksum: string
   byteSize: number
   pageCount: number
+  /**
+   * Stale-report refreshes create a new immutable version inside the same
+   * released batch, so the normal one-version-per-batch idempotency check must
+   * be bypassed explicitly for this authorised path.
+   */
+  allowNewVersion?: boolean
+  /** Marks the version's own artifact as rendered without the draft band. */
+  releasedArtifact?: {
+    storageKey: string
+    checksum: string
+    byteSize: number
+  }
 }
 
 export interface StoredObject {
@@ -712,10 +735,24 @@ export interface ReportRepository {
     audit: ReportAuditContext,
   ): Promise<ReportVersionRecord>
 
+  /**
+   * Records a cached released rendering for an existing immutable version.
+   * Never changes its snapshot, checksum or version number.
+   */
+  setReleasedArtifact?(
+    actor: ReportActor,
+    versionId: string,
+    artifact: {
+      storageKey: string
+      checksum: string
+      byteSize: number
+    },
+  ): Promise<void>
+
   listCards(
     actor: ReportActor,
     filter: {
-      academicTermId: string
+      academicTermId?: string
       classId?: string
       releasedOnly?: boolean
       accessibleClassIds: string[] | null

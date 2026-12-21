@@ -11,6 +11,8 @@ import { noStore } from '../middleware/cache.js'
 import { requireTrustedOrigin } from '../middleware/csrf.js'
 import { createAuthenticatePrinter } from '../middleware/printer-authenticate.js'
 import { createRateLimiter } from '../middleware/rate-limit.js'
+import type { StorageAdapter } from '../storage/storage.js'
+import type { PrinterArchiveService } from '../printer/archive-service.js'
 import type { PrinterAccessRepository } from '../printer/repository.js'
 import {
   publicPrinterSession,
@@ -18,6 +20,7 @@ import {
 } from '../printer/service.js'
 import {
   printerAccessCodeSchema,
+  printerArchiveJobCreateSchema,
   printerCollectionQuerySchema,
 } from '../printer/validation.js'
 import {
@@ -29,6 +32,52 @@ import {
 export interface PrinterRouterOptions {
   /** Injectable code-entry limiter so tests never depend on wall-clock time. */
   accessRateLimit?: { windowMs: number; max: number }
+  /** Durable archive job orchestration; required for job endpoints. */
+  archiveService?: PrinterArchiveService
+  archiveStorage?: StorageAdapter
+}
+
+async function streamArchiveSegments(
+  res: import('express').Response,
+  storage: StorageAdapter,
+  keys: string[],
+  fileName: string,
+  byteSize: number,
+): Promise<void> {
+  res.status(200)
+  res.setHeader('Content-Type', 'application/zip')
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="${fileName.replace(/["\\]/g, '')}"`,
+  )
+  res.setHeader('Cache-Control', 'private, no-store')
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('Content-Length', String(byteSize))
+
+  for (const key of keys) {
+    const data = await storage.getObject(key)
+
+    if (!data) {
+      throw new HttpError(410, 'A packaged archive segment is no longer available.')
+    }
+
+    if (!res.write(data)) {
+      await new Promise<void>((resolve, reject) => {
+        const onDrain = () => {
+          res.off('close', onClose)
+          resolve()
+        }
+        const onClose = () => {
+          res.off('drain', onDrain)
+          reject(new HttpError(499, 'Download cancelled'))
+        }
+        res.once('drain', onDrain)
+        res.once('close', onClose)
+      })
+    }
+  }
+
+  res.end()
 }
 
 function parseQuery<T>(schema: z.ZodType<T>, query: unknown): T {
@@ -65,6 +114,8 @@ export function createPrinterRouter(
   router.use(noStore)
   const trustedOrigin = requireTrustedOrigin(trustedOrigins)
   const authenticate = createAuthenticatePrinter(repository)
+  const archiveService = options.archiveService
+  const archiveStorage = options.archiveStorage
   const accessLimiter = createRateLimiter({
     windowMs: options.accessRateLimit?.windowMs ?? 10 * 60 * 1000,
     max: options.accessRateLimit?.max ?? 10,
@@ -191,6 +242,153 @@ export function createPrinterRouter(
       next(error)
     }
   })
+
+  // Durable archive jobs: creation returns immediately with a pinned version
+  // manifest; a protected bounded worker packages releases in the background.
+  router.post(
+    '/reports/archive/jobs',
+    trustedOrigin,
+    authenticate,
+    async (req, res, next) => {
+      try {
+        if (!req.printerAuth) {
+          throw new HttpError(401, 'Authentication required')
+        }
+
+        if (!archiveService) {
+          throw new HttpError(
+            503,
+            'Durable report archives are not configured.',
+          )
+        }
+
+        const input = parseBody(
+          printerArchiveJobCreateSchema,
+          req.body ?? {},
+        )
+        const job = await archiveService.create(
+          req.printerAuth,
+          input.classId ?? undefined,
+        )
+
+        res.status(202).json({ data: { job } })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  router.get(
+    '/reports/archive/jobs/:jobId',
+    authenticate,
+    async (req, res, next) => {
+      try {
+        if (!req.printerAuth) {
+          throw new HttpError(401, 'Authentication required')
+        }
+
+        if (!archiveService) {
+          throw new HttpError(
+            503,
+            'Durable report archives are not configured.',
+          )
+        }
+
+        const job = await archiveService.status(
+          req.printerAuth,
+          String(req.params.jobId ?? ''),
+        )
+        res.status(200).json({ data: { job } })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  router.post(
+    '/reports/archive/jobs/:jobId/retry',
+    trustedOrigin,
+    authenticate,
+    async (req, res, next) => {
+      try {
+        if (!req.printerAuth) {
+          throw new HttpError(401, 'Authentication required')
+        }
+
+        if (!archiveService) {
+          throw new HttpError(
+            503,
+            'Durable report archives are not configured.',
+          )
+        }
+
+        const job = await archiveService.retry(
+          req.printerAuth,
+          String(req.params.jobId ?? ''),
+        )
+        res.status(202).json({ data: { job } })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  router.get(
+    '/reports/archive/jobs/:jobId/download',
+    authenticate,
+    async (req, res, next) => {
+      try {
+        if (!req.printerAuth) {
+          throw new HttpError(401, 'Authentication required')
+        }
+
+        if (!archiveService || !archiveStorage) {
+          throw new HttpError(
+            503,
+            'Durable report archives are not configured.',
+          )
+        }
+
+        const queryToken =
+          typeof req.query.token === 'string' ? req.query.token : null
+        const headerToken = req.get('x-archive-token') ?? null
+        const download = await archiveService.prepareDownload(
+          req.printerAuth,
+          String(req.params.jobId ?? ''),
+          queryToken ?? headerToken,
+        )
+
+        setReportBundleHeaders(res, {
+          included: download.job.includedCount,
+          excluded: download.job.manifest.excluded.map((item) => ({
+            pupilName: item.pupilName,
+            admissionNumber: item.admissionNumber,
+            reason: item.reason,
+          })),
+          fileName: download.fileName,
+        })
+
+        try {
+          await streamArchiveSegments(
+            res,
+            archiveStorage,
+            download.keys,
+            download.fileName,
+            download.byteSize,
+          )
+          await archiveService.finishDownload(download.job.id)
+        } catch (error) {
+          if (res.headersSent) {
+            res.destroy()
+            return
+          }
+          throw error
+        }
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
 
   router.get('/school-logo', authenticate, async (req, res, next) => {
     try {

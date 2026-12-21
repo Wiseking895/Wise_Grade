@@ -122,7 +122,17 @@ export default function ReportCardPage() {
   const selectedVersion =
     Number.isInteger(requestedVersion) && requestedVersion > 0
       ? requestedVersion
-      : (detail?.card.currentVersion ?? null)
+      : (detail?.versions
+          .filter((version) => version.releaseStatus === 'RELEASED')
+          .reduce<number | null>(
+            (latest, version) =>
+              latest === null || version.version > latest
+                ? version.version
+                : latest,
+            null,
+          ) ??
+          detail?.card.currentVersion ??
+          null)
   const selectedRecord =
     detail?.versions.find(
       (version) => version.version === selectedVersion,

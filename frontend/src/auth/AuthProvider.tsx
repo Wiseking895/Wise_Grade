@@ -141,6 +141,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let cancelled = false
 
+    // `/printer-access` is a public portal with its own restricted printer
+    // cookie. Probing the account session here produces a misleading 401 on
+    // every visit and is unrelated to the printer session.
+    if (window.location.pathname.startsWith('/printer-access')) {
+      setState(ANONYMOUS)
+      return () => {
+        cancelled = true
+      }
+    }
+
     loadAuthState().then((next) => {
       if (!cancelled) {
         setState(next)
