@@ -12,6 +12,8 @@ import type {
   ReportFailureRecord,
   ReportGenerationData,
   ReportInputRecord,
+  ReportRecoveryCandidate,
+  ReportRecoveryCandidateFilter,
   ReportReleaseStatus,
   ReportRepository,
   ReportRunnableBatch,
@@ -2149,6 +2151,147 @@ export function createPrismaReportRepository(): ReportRepository {
           ),
         })),
       } satisfies ReportBatchDetail
+    },
+
+    async listActiveFailureCandidates(
+      filter: ReportRecoveryCandidateFilter,
+    ): Promise<ReportRecoveryCandidate[]> {
+      const prisma = getPrismaClient()
+      const take = Math.min(
+        500,
+        Math.max(1, Math.floor(filter.limit ?? 200)),
+      )
+      const batchWhere: Prisma.ReportGenerationBatchWhereInput = {
+        ...(filter.schoolId ? { schoolId: filter.schoolId } : {}),
+        ...(filter.academicYearId
+          ? { academicYearId: filter.academicYearId }
+          : {}),
+        ...(filter.academicTermId
+          ? { academicTermId: filter.academicTermId }
+          : {}),
+        ...(filter.releaseStatuses && filter.releaseStatuses.length > 0
+          ? { releaseStatus: { in: filter.releaseStatuses } }
+          : {}),
+        ...(filter.batchStatuses && filter.batchStatuses.length > 0
+          ? { status: { in: filter.batchStatuses } }
+          : {}),
+      }
+      const where: Prisma.ReportGenerationFailureWhereInput = {
+        clearedAt: null,
+        ...(filter.batchId ? { batchId: filter.batchId } : {}),
+        ...(filter.pupilId ? { pupilId: filter.pupilId } : {}),
+        ...(filter.classId ? { classId: filter.classId } : {}),
+        ...(Object.keys(batchWhere).length > 0 ? { batch: batchWhere } : {}),
+      }
+
+      const rows = await prisma.reportGenerationFailure.findMany({
+        where,
+        orderBy: [{ lastAttemptAt: 'desc' }, { createdAt: 'desc' }],
+        take,
+        include: {
+          class: { select: { name: true } },
+          pupil: {
+            select: { firstName: true, lastName: true, otherNames: true },
+          },
+          batch: {
+            include: {
+              school: { select: { name: true } },
+              academicYear: { select: { name: true } },
+              academicTerm: { select: { name: true } },
+              class: { select: { name: true } },
+            },
+          },
+        },
+      })
+
+      if (rows.length === 0) {
+        return []
+      }
+
+      const batchIds = [...new Set(rows.map((row) => row.batchId))]
+      const audits = await prisma.auditLog.findMany({
+        where: {
+          entityType: 'ReportGenerationBatch',
+          entityId: { in: batchIds },
+          action: {
+            in: [
+              'REPORT_GENERATION_QUEUED',
+              'REPORT_GENERATION_RETRIED',
+              'REPORT_GENERATION_PROGRESS',
+            ],
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+        select: { entityId: true, metadata: true, createdAt: true },
+      })
+      const latestAudit = new Map<
+        string,
+        { metadata: unknown; createdAt: Date }
+      >()
+
+      for (const audit of audits) {
+        if (audit.entityId && !latestAudit.has(audit.entityId)) {
+          latestAudit.set(audit.entityId, {
+            metadata: audit.metadata,
+            createdAt: audit.createdAt,
+          })
+        }
+      }
+
+      return rows.map((row) => {
+        const failure = mapFailureRow(
+          row,
+          row.pupil ? fullName(row.pupil) : null,
+        )
+        const audit = latestAudit.get(row.batchId)
+        const metadata =
+          audit &&
+          typeof audit.metadata === 'object' &&
+          audit.metadata !== null &&
+          !Array.isArray(audit.metadata)
+            ? (audit.metadata as Record<string, unknown>)
+            : {}
+        const processingCount =
+          typeof metadata.processingCount === 'number' &&
+          Number.isFinite(metadata.processingCount)
+            ? Math.max(0, Math.floor(metadata.processingCount))
+            : 0
+        const totalEligible =
+          typeof metadata.totalEligible === 'number' &&
+          Number.isFinite(metadata.totalEligible)
+            ? Math.max(0, Math.floor(metadata.totalEligible))
+            : null
+        const lastProgressUpdate = audit?.createdAt ?? row.batch.updatedAt
+        const lastActivityCandidates = [
+          lastProgressUpdate,
+          failure.lastAttemptAt,
+          failure.createdAt,
+          row.batch.updatedAt,
+        ].filter((value): value is Date => value instanceof Date)
+        const lastActivityAt =
+          lastActivityCandidates.length > 0
+            ? new Date(
+                Math.max(
+                  ...lastActivityCandidates.map((value) => value.getTime()),
+                ),
+              )
+            : null
+
+        return {
+          failure,
+          batch: mapReportBatch(row.batch),
+          schoolName: row.batch.school.name,
+          academicYearName: row.batch.academicYear.name,
+          academicTermName: row.batch.academicTerm.name,
+          className:
+            row.class?.name ?? row.batch.class?.name ?? null,
+          pupilName: failure.pupilName,
+          processingCount,
+          totalEligible,
+          lastProgressUpdate,
+          lastActivityAt,
+        } satisfies ReportRecoveryCandidate
+      })
     },
   }
 

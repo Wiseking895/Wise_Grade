@@ -1,8 +1,10 @@
 import type {
   ReportAggregatePolicy,
   ReportBatchStatus,
+  ReportFailureClass,
   ReportGenerationScope,
   ReportProgressStatus,
+  ReportRecoveryState,
   ReportReleaseStatus,
   ReportTiePolicy,
 } from './types'
@@ -153,6 +155,52 @@ export function failureCategoryTone(
     default:
       return 'neutral'
   }
+}
+
+export const RECOVERY_STATE_LABELS: Record<ReportRecoveryState, string> = {
+  AWAITING_CORRECTION: 'Awaiting correction',
+  AWAITING_ACADEMIC_ACCEPTANCE: 'Awaiting academic acceptance',
+  READY_FOR_RETRY: 'Ready for automatic retry',
+  RETRY_QUEUED: 'Retry queued',
+  PROCESSING: 'Processing',
+  RETRY_SUCCEEDED: 'Retry successful',
+  RETRY_FAILED: 'Retry failed',
+  REQUIRES_MANUAL_INTERVENTION: 'Requires manual intervention',
+}
+
+export function recoveryStateLabel(state: ReportRecoveryState): string {
+  return RECOVERY_STATE_LABELS[state] ?? state
+}
+
+export function recoveryStateTone(
+  state: ReportRecoveryState,
+): 'neutral' | 'success' | 'warning' | 'info' {
+  switch (state) {
+    case 'RETRY_SUCCEEDED':
+      return 'success'
+    case 'READY_FOR_RETRY':
+    case 'RETRY_QUEUED':
+    case 'PROCESSING':
+      return 'info'
+    case 'AWAITING_CORRECTION':
+    case 'AWAITING_ACADEMIC_ACCEPTANCE':
+    case 'RETRY_FAILED':
+    case 'REQUIRES_MANUAL_INTERVENTION':
+      return 'warning'
+    default:
+      return 'neutral'
+  }
+}
+
+export const FAILURE_CLASS_LABELS: Record<ReportFailureClass, string> = {
+  A: 'Missing input — waits for correction',
+  B: 'Transient infrastructure — automatic backoff',
+  C: 'Permanent data/configuration — correction required',
+  D: 'Permission or academic acceptance — authorised action required',
+}
+
+export function failureClassLabel(failureClass: ReportFailureClass): string {
+  return FAILURE_CLASS_LABELS[failureClass] ?? failureClass
 }
 
 export const RELEASE_STATUS_DESCRIPTIONS: Record<

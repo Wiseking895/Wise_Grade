@@ -15,6 +15,7 @@ import type {
   ReportActor,
 } from '../reports/repository.js'
 import type { ReportReleaseAuditContext } from '../reports/release-repository.js'
+import type { ReportRecoveryService } from '../reports/recovery-service.js'
 import type {
   ReportReleaseBatchDetail,
   ReportReleaseService,
@@ -25,6 +26,7 @@ import {
   platformReportBatchesQuerySchema,
   reportClassesQuerySchema,
   reportEligibilityQuerySchema,
+  reportRecoveryDashboardQuerySchema,
 } from '../reports/validation.js'
 
 export interface PlatformReportsRouterOptions {
@@ -39,6 +41,12 @@ export interface PlatformReportsRouterOptions {
   notifier?: PlatformNotifier
   /** Reauthentication gate for release decisions. */
   requireReauth?: RequestHandler
+  /**
+   * Optional grouped failure recovery service. When omitted the legacy batch
+   * and pupil retry contracts remain fully available and recovery endpoints
+   * fail closed with 503.
+   */
+  recovery?: ReportRecoveryService
 }
 
 function actorKey(req: Request): string {
@@ -212,6 +220,25 @@ export function createPlatformReportsRouter(
     },
   )
 
+  // Grouped, live-evaluated failure recovery dashboard. Grouping and
+  // eligibility are computed from the persisted source data, never from the
+  // stored diagnostic code alone.
+  router.get('/recovery', async (req, res, next) => {
+    try {
+      const recovery = options.recovery
+
+      if (!recovery) {
+        throw new HttpError(503, 'Report recovery is not available.')
+      }
+
+      const query = parseQuery(reportRecoveryDashboardQuerySchema, req.query)
+      const dashboard = await recovery.getDashboard(query)
+      res.status(200).json({ data: { dashboard } })
+    } catch (error) {
+      next(error)
+    }
+  })
+
   router.get('/batches', async (req, res, next) => {
     try {
       const query = parseQuery(platformReportBatchesQuerySchema, req.query)
@@ -294,6 +321,55 @@ export function createPlatformReportsRouter(
             `${outcome.batch.generatedCount}:${outcome.batch.failedCount}`,
           )
         }
+        res.status(200).json({ data: outcome })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  // Retry only the failed pupils whose live state is eligible right now for
+  // one selected batch. Successful reports, unresolved failures, missing-input
+  // failures, unaccepted results and the original batch id are preserved.
+  router.post(
+    '/batches/:batchId/recovery/retry-eligible',
+    writeLimiter,
+    reauth,
+    async (req, res, next) => {
+      try {
+        const recovery = options.recovery
+
+        if (!recovery) {
+          throw new HttpError(503, 'Report recovery is not available.')
+        }
+
+        const auth = requireAuth(req)
+        const outcome = await recovery.retryEligible(
+          { userId: auth.user.id },
+          routeParam(req, 'batchId'),
+          auditFromRequest(req),
+        )
+
+        if (outcome.claimedPupilIds.length > 0) {
+          await notifyBatch(
+            'REPORT_GENERATION_RETRIED',
+            outcome.batch.releaseStatus === 'RELEASED'
+              ? 'SUCCESS'
+              : 'WARNING',
+            `Eligible failed reports retried for ${outcome.batch.schoolName}`,
+            outcome.batch,
+            `recovery-eligible:${outcome.claimedPupilIds.length}:${outcome.batch.generatedCount}:${outcome.batch.failedCount}`,
+          )
+        } else if (outcome.alreadyRunning) {
+          await notifyBatch(
+            'REPORT_GENERATION_RETRIED',
+            'INFO',
+            `Report generation is already running for ${outcome.batch.schoolName}`,
+            outcome.batch,
+            `recovery-already-running:${outcome.batch.failedCount}`,
+          )
+        }
+
         res.status(200).json({ data: outcome })
       } catch (error) {
         next(error)

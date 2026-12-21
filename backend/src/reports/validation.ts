@@ -252,6 +252,29 @@ export const platformReportBatchesQuerySchema = z
   })
   .strict()
 
+const recoveryFilterValue = z
+  .string()
+  .trim()
+  .min(1, 'Filter cannot be empty')
+  .max(200, 'Filter is too long')
+  .optional()
+
+/**
+ * Lenient identifier filters for the grouped recovery dashboard. Identifiers
+ * are opaque strings (tests and older fixtures may not use UUIDs); blank or
+ * malformed values are rejected rather than silently widening the scope.
+ */
+export const reportRecoveryDashboardQuerySchema = z
+  .object({
+    schoolId: recoveryFilterValue,
+    batchId: recoveryFilterValue,
+    academicYearId: recoveryFilterValue,
+    academicTermId: recoveryFilterValue,
+    classId: recoveryFilterValue,
+    pupilId: recoveryFilterValue,
+  })
+  .strict()
+
 export const reportReleaseReasonSchema = z
   .object({
     reason: z

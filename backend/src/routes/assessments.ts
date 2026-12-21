@@ -18,6 +18,10 @@ import {
 } from '../middleware/authorize.js'
 import { requireTrustedOrigin } from '../middleware/csrf.js'
 import { resolveClassTeacherClassId } from '../assessment/class-resolution.js'
+import {
+  triggerReportRecovery,
+  type ReportRecoveryService,
+} from '../reports/recovery-service.js'
 import type {
   AssessmentActor,
   AssessmentAuditContext,
@@ -134,6 +138,7 @@ export function createAssessmentsRouter(
   authRepository: AuthRepository,
   assessmentRepository: AssessmentRepository,
   trustedOrigins: string[],
+  recovery?: ReportRecoveryService,
 ): Router {
   const router = Router()
   const authenticate = createAuthenticate(authRepository)
@@ -255,6 +260,10 @@ export function createAssessmentsRouter(
           input.classTeacherEntryMode,
           auditFromRequest(req),
         )
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          reason: 'ASSESSMENT_SETTINGS_UPDATED',
+        })
         res.status(200).json({ data: { settings } })
       } catch (error) {
         next(error)
@@ -290,6 +299,11 @@ export function createAssessmentsRouter(
             input,
             auditFromRequest(req),
           )
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          classId: input.classId,
+          reason: 'CLASS_TEACHER_PERMISSION_GRANTED',
+        })
         res.status(201).json({ data: { permission } })
       } catch (error) {
         next(error)
@@ -308,6 +322,10 @@ export function createAssessmentsRouter(
           routeParam(req, 'permissionId'),
           auditFromRequest(req),
         )
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          reason: 'CLASS_TEACHER_PERMISSION_REVOKED',
+        })
         res.status(200).json({ data: { message: 'Permission revoked' } })
       } catch (error) {
         next(error)
@@ -389,6 +407,7 @@ export function createAssessmentsRouter(
 
   router.put('/:schoolId/assessments/score-entry', teacher, async (req, res, next) => {
     try {
+      const access = requireAccess(req)
       const input = parseBody(saveDraftSchema, req.body)
       const classId = await resolveClassIdForActor(req, input.classId)
       const scoreEntry = await assessmentRepository.saveDraft(
@@ -396,6 +415,12 @@ export function createAssessmentsRouter(
         { ...input, classId },
         auditFromRequest(req),
       )
+      await triggerReportRecovery(recovery, {
+        schoolId: access.schoolId,
+        academicTermId: input.academicTermId,
+        classId,
+        reason: 'SCORES_SAVED',
+      })
       res.status(200).json({ data: { scoreEntry } })
     } catch (error) {
       next(error)
@@ -407,6 +432,7 @@ export function createAssessmentsRouter(
     teacher,
     async (req, res, next) => {
       try {
+        const access = requireAccess(req)
         const input = parseBody(submitResultsSchema, req.body)
         const classId = await resolveClassIdForActor(req, input.classId)
         const submission = await assessmentRepository.submitResults(
@@ -414,6 +440,12 @@ export function createAssessmentsRouter(
           { ...input, classId },
           auditFromRequest(req),
         )
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          academicTermId: input.academicTermId,
+          classId,
+          reason: 'RESULTS_SUBMITTED',
+        })
         res.status(200).json({ data: { submission } })
       } catch (error) {
         next(error)
@@ -501,6 +533,12 @@ export function createAssessmentsRouter(
           input,
           auditFromRequest(req),
         )
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          academicTermId: input.academicTermId,
+          classId: input.classId,
+          reason: 'RESULTS_ACCEPTED',
+        })
         res.status(200).json({ data: { result } })
       } catch (error) {
         next(error)
@@ -602,6 +640,13 @@ export function createAssessmentsRouter(
           input,
           auditFromRequest(req),
         )
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          academicYearId: submission.academicYearId,
+          academicTermId: submission.academicTermId,
+          classId: submission.classId,
+          reason: 'SUBMISSION_REVIEWED',
+        })
         res.status(200).json({ data: { submission } })
       } catch (error) {
         next(error)

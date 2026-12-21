@@ -30,6 +30,10 @@ import type { ReportPreviewAssetKind } from '../reports/service.js'
 import type { ReportTemplate } from '../reports/pdf.js'
 import type { ReportWorkflowService } from '../reports/workflow-service.js'
 import {
+  triggerReportRecovery,
+  type ReportRecoveryService,
+} from '../reports/recovery-service.js'
+import {
   classRankingsQuerySchema,
   reportAssetSchema,
   reportClassesQuerySchema,
@@ -186,6 +190,7 @@ export function createReportsRouter(
   service: ReportService,
   trustedOrigins: string[],
   workflow: ReportWorkflowService,
+  recovery?: ReportRecoveryService,
 ): Router {
   const router = Router()
   const authenticate = createAuthenticate(authRepository)
@@ -238,11 +243,18 @@ export function createReportsRouter(
     async (req, res, next) => {
       try {
         const input = parseBody(reportSettingsSchema, req.body)
+        const actor = actorFromRequest(req)
         const settings = await service.updateSettings(
-          actorFromRequest(req),
+          actor,
           input,
           auditFromRequest(req),
         )
+        await triggerReportRecovery(recovery, {
+          schoolId: actor.schoolId,
+          academicYearId: input.academicYearId,
+          academicTermId: input.academicTermId,
+          reason: 'REPORT_SETTINGS_UPDATED',
+        })
         res.status(200).json({ data: { settings } })
       } catch (error) {
         next(error)
@@ -428,11 +440,20 @@ export function createReportsRouter(
   router.put('/:schoolId/reports/inputs', classTeacher, async (req, res, next) => {
     try {
       const input = parseBody(reportInputSchema, req.body)
+      const actor = actorFromRequest(req)
       const record = await service.upsertInput(
-        actorFromRequest(req),
+        actor,
         input,
         auditFromRequest(req),
       )
+      await triggerReportRecovery(recovery, {
+        schoolId: actor.schoolId,
+        academicYearId: input.academicYearId,
+        academicTermId: input.academicTermId,
+        classId: input.classId,
+        pupilId: input.pupilId,
+        reason: 'REPORT_INPUT_UPDATED',
+      })
       res.status(200).json({ data: { input: record } })
     } catch (error) {
       next(error)

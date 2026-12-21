@@ -465,6 +465,38 @@ export interface ReportFailureRecordInput {
   stage?: string | null
 }
 
+/**
+ * Bounded, index-friendly lookup of active (uncleared) generation failures
+ * joined with their batch/context names for grouped recovery dashboards and
+ * scheduled reconciliation. Never unbounded: callers pass a limit and the
+ * repository caps it.
+ */
+export interface ReportRecoveryCandidateFilter {
+  schoolId?: string
+  batchId?: string
+  academicYearId?: string
+  academicTermId?: string
+  classId?: string
+  pupilId?: string
+  releaseStatuses?: ReportReleaseStatus[]
+  batchStatuses?: ReportBatchStatus[]
+  limit?: number
+}
+
+export interface ReportRecoveryCandidate {
+  failure: ReportFailureRecord
+  batch: ReportBatchRecord
+  schoolName: string
+  academicYearName: string
+  academicTermName: string
+  className: string | null
+  pupilName: string | null
+  processingCount: number
+  totalEligible: number | null
+  lastProgressUpdate: Date | null
+  lastActivityAt: Date | null
+}
+
 export interface ReportBatchDetail extends ReportBatchRecord {
   className: string | null
   academicTermName: string
@@ -718,4 +750,13 @@ export interface ReportRepository {
     actor: ReportActor,
     batchId: string,
   ): Promise<ReportBatchDetail | null>
+
+  /**
+   * Lists active failures across batches within the optional tenant/scope
+   * filter, bounded by `limit` (capped by the repository). Ordered by most
+   * recent attempt so recovery workers and dashboards work on fresh failures.
+   */
+  listActiveFailureCandidates(
+    filter: ReportRecoveryCandidateFilter,
+  ): Promise<ReportRecoveryCandidate[]>
 }

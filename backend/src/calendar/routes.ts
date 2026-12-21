@@ -8,6 +8,10 @@ import {
   requireSchoolAccess,
 } from '../middleware/authorize.js'
 import { requireTrustedOrigin } from '../middleware/csrf.js'
+import {
+  triggerReportRecovery,
+  type ReportRecoveryService,
+} from '../reports/recovery-service.js'
 import type { CalendarService } from './service.js'
 import type { CalendarAuditActor } from './types.js'
 import {
@@ -102,6 +106,12 @@ export function createSchoolCalendarRouter(
 export interface PlatformCalendarRouterOptions {
   /** Sensitive reauthentication for reset and archive. */
   requireReauth?: RequestHandler
+  /**
+   * Optional failure-recovery service. Term/calendar corrections can resolve
+   * missing date failures, so authorised changes automatically re-evaluate
+   * matching failures without a browser action.
+   */
+  recovery?: ReportRecoveryService
 }
 
 /**
@@ -157,6 +167,12 @@ export function createPlatformCalendarRouter(
       const input = parseBody(academicYearCreateSchema, req.body)
       const year = await service.createYear(auditActor(req), schoolId, input)
 
+      await triggerReportRecovery(options.recovery, {
+        schoolId,
+        academicYearId: year.id,
+        reason: 'CALENDAR_YEAR_CREATED',
+      })
+
       res.status(201).json({ data: { year } })
     } catch (error) {
       next(error)
@@ -174,6 +190,12 @@ export function createPlatformCalendarRouter(
         yearId,
         input,
       )
+
+      await triggerReportRecovery(options.recovery, {
+        schoolId,
+        academicYearId: yearId,
+        reason: 'CALENDAR_YEAR_UPDATED',
+      })
 
       res.status(200).json({ data: { year } })
     } catch (error) {
@@ -197,6 +219,13 @@ export function createPlatformCalendarRouter(
           input,
         )
 
+        await triggerReportRecovery(options.recovery, {
+          schoolId,
+          academicYearId: yearId,
+          academicTermId: term.id,
+          reason: 'CALENDAR_TERM_UPDATED',
+        })
+
         res.status(200).json({ data: { term } })
       } catch (error) {
         next(error)
@@ -209,6 +238,12 @@ export function createPlatformCalendarRouter(
       const schoolId = routeParam(req, 'schoolId')
       const yearId = routeParam(req, 'yearId')
       const year = await service.activateYear(auditActor(req), schoolId, yearId)
+
+      await triggerReportRecovery(options.recovery, {
+        schoolId,
+        academicYearId: yearId,
+        reason: 'CALENDAR_YEAR_ACTIVATED',
+      })
 
       res.status(200).json({ data: { year } })
     } catch (error) {
@@ -227,6 +262,12 @@ export function createPlatformCalendarRouter(
           schoolId,
           yearId,
         )
+
+        await triggerReportRecovery(options.recovery, {
+          schoolId,
+          academicYearId: yearId,
+          reason: 'CALENDAR_YEAR_DEACTIVATED',
+        })
 
         res.status(200).json({ data: { year } })
       } catch (error) {
@@ -250,6 +291,12 @@ export function createPlatformCalendarRouter(
           input,
         )
 
+        await triggerReportRecovery(options.recovery, {
+          schoolId,
+          academicYearId: yearId,
+          reason: 'CALENDAR_YEAR_RESET',
+        })
+
         res.status(200).json({ data: result })
       } catch (error) {
         next(error)
@@ -269,6 +316,12 @@ export function createPlatformCalendarRouter(
           schoolId,
           yearId,
         )
+
+        await triggerReportRecovery(options.recovery, {
+          schoolId,
+          academicYearId: yearId,
+          reason: 'CALENDAR_YEAR_ARCHIVED',
+        })
 
         res.status(200).json({ data: { year } })
       } catch (error) {
@@ -302,6 +355,14 @@ export function createPlatformCalendarRouter(
         input.yearId,
         input.schoolIds,
       )
+
+      for (const schoolId of input.schoolIds ?? []) {
+        await triggerReportRecovery(options.recovery, {
+          schoolId,
+          academicYearId: input.yearId,
+          reason: 'CALENDAR_APPLIED',
+        })
+      }
 
       res.status(200).json({ data: { result } })
     } catch (error) {
@@ -338,6 +399,10 @@ export function createPlatformCalendarRouter(
     try {
       const schoolId = routeParam(req, 'schoolId')
       const result = await service.runSchool(schoolId, 'PLATFORM')
+      await triggerReportRecovery(options.recovery, {
+        schoolId,
+        reason: 'CALENDAR_SYNCED',
+      })
       res.status(200).json({ data: { result } })
     } catch (error) {
       next(error)
@@ -349,6 +414,11 @@ export function createPlatformCalendarRouter(
       const schoolId = routeParam(req, 'schoolId')
       const result = await service.runSchool(schoolId, 'PLATFORM')
       const calendar = await service.getSchoolCalendar(schoolId)
+
+      await triggerReportRecovery(options.recovery, {
+        schoolId,
+        reason: 'CALENDAR_SYNCED',
+      })
 
       res.status(200).json({ data: { calendar, result } })
     } catch (error) {
@@ -368,6 +438,12 @@ export function createPlatformCalendarRouter(
         termId,
         input,
       )
+
+      await triggerReportRecovery(options.recovery, {
+        schoolId,
+        academicTermId: termId,
+        reason: 'TERM_DATES_UPDATED',
+      })
 
       res.status(200).json({ data: { term } })
     } catch (error) {
@@ -396,6 +472,12 @@ export function createPlatformCalendarRouter(
           },
         )
       }
+
+      await triggerReportRecovery(options.recovery, {
+        schoolId,
+        academicTermId: termId,
+        reason: 'TERM_CLOSED',
+      })
 
       res.status(200).json({ data: { term: result.term } })
     } catch (error) {

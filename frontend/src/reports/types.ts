@@ -453,3 +453,112 @@ export interface PlatformReportBatchFilter {
   submittedFrom?: string
   submittedTo?: string
 }
+
+// ---------------------------------------------------------------------------
+// Grouped failure recovery
+// ---------------------------------------------------------------------------
+
+export type ReportFailureClass = 'A' | 'B' | 'C' | 'D'
+
+export type ReportRecoveryState =
+  | 'AWAITING_CORRECTION'
+  | 'AWAITING_ACADEMIC_ACCEPTANCE'
+  | 'READY_FOR_RETRY'
+  | 'RETRY_QUEUED'
+  | 'PROCESSING'
+  | 'RETRY_SUCCEEDED'
+  | 'RETRY_FAILED'
+  | 'REQUIRES_MANUAL_INTERVENTION'
+
+export interface RecoveryCounts {
+  activeFailures: number
+  recoverable: number
+  awaitingMissingInformation: number
+  awaitingAcademicAcceptance: number
+  requiresManualIntervention: number
+  retryQueued: number
+  processing: number
+}
+
+export interface RecoveryAssessment {
+  id: string | null
+  batchId: string
+  classId: string | null
+  className: string | null
+  pupilId: string | null
+  pupilName: string | null
+  code: string
+  message: string
+  stage: string
+  category: string
+  failureClass: ReportFailureClass
+  state: ReportRecoveryState
+  eligibleForRetry: boolean
+  automaticRetryEligible: boolean
+  requiresAcademicAcceptance: boolean
+  reason: string
+  guidance: string
+  attemptCount: number
+  lastAttemptAt: string | null
+  nextAutomaticAttemptAt: string | null
+}
+
+export interface RecoveryBatchSummary {
+  batchId: string
+  schoolId: string
+  schoolName: string
+  academicYearId: string
+  academicYearName: string
+  academicTermId: string
+  academicTermName: string
+  classId: string | null
+  className: string | null
+  batchStatus: ReportBatchStatus
+  releaseStatus: ReportReleaseStatus
+  requestedPupilCount: number
+  generatedCount: number
+  processingCount: number
+  failedCount: number
+  remainingCount: number
+  lastActivityAt: string | null
+  counts: RecoveryCounts
+  eligiblePupilIds: string[]
+  assessments: RecoveryAssessment[]
+}
+
+export interface RecoveryGroupSummary {
+  key: string
+  schoolId: string
+  schoolName: string
+  academicYearId: string
+  academicYearName: string
+  academicTermId: string
+  academicTermName: string
+  batches: RecoveryBatchSummary[]
+  counts: RecoveryCounts
+  lastActivityAt: string | null
+}
+
+export interface RecoveryDashboard {
+  groups: RecoveryGroupSummary[]
+  totals: RecoveryCounts
+  generatedAt: string
+}
+
+export interface PlatformReportRecoveryFilter {
+  schoolId?: string
+  batchId?: string
+  academicYearId?: string
+  academicTermId?: string
+  classId?: string
+  pupilId?: string
+}
+
+export interface ReportRecoveryRetryResult {
+  batch: ReportReleaseBatchDetail
+  eligiblePupilIds: string[]
+  claimedPupilIds: string[]
+  skippedPupilIds: string[]
+  outcome: 'CLAIMED' | 'ALREADY_RUNNING' | 'ALREADY_COMPLETED'
+  alreadyRunning: boolean
+}

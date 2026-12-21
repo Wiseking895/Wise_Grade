@@ -2046,6 +2046,7 @@ describe('durable report generation worker', () => {
     const config = JSON.parse(readFileSync(vercelPath, 'utf8')) as {
       routes: Array<{ src: string; dest: string }>
       functions: Record<string, { maxDuration?: number }>
+      crons: Array<{ path: string; schedule: string }>
     }
     expect(existsSync(workerEntryPath)).toBe(true)
     expect(config.routes[0]).toMatchObject({
@@ -2058,6 +2059,13 @@ describe('durable report generation worker', () => {
     })
     expect(config.functions['api/index.js']?.maxDuration).toBe(60)
     expect(config.functions['api/report-worker.js']?.maxDuration).toBe(60)
+    expect(config.crons).toEqual(
+      expect.arrayContaining([
+        { path: '/api/internal/calendar', schedule: '0 1 * * *' },
+        { path: '/api/internal/email', schedule: '0 2 * * *' },
+        { path: '/api/internal/reports', schedule: '*/10 * * * *' },
+      ]),
+    )
     expect(readFileSync(workerEntryPath, 'utf8')).toContain(
       'createServerlessHandler',
     )

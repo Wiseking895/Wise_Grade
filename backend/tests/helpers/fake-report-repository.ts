@@ -17,6 +17,8 @@ import type {
   ReportGenerationRequest,
   ReportInputRecord,
   ReportInputUpsert,
+  ReportRecoveryCandidate,
+  ReportRecoveryCandidateFilter,
   ReportRepository,
   ReportRunnableBatch,
   ReportSettingsInput,
@@ -1158,5 +1160,166 @@ export class FakeReportRepository implements ReportRepository {
       failures,
       versions,
     }
+  }
+
+  async listActiveFailureCandidates(
+    filter: ReportRecoveryCandidateFilter,
+  ): Promise<ReportRecoveryCandidate[]> {
+    const take = Math.min(500, Math.max(1, Math.floor(filter.limit ?? 200)))
+
+    const candidates = this.failures
+      .filter((failure) => failure.clearedAt === null)
+      .filter((failure) => {
+        if (filter.batchId && failure.batchId !== filter.batchId) return false
+        if (filter.pupilId && failure.pupilId !== filter.pupilId) return false
+        if (filter.classId && failure.classId !== filter.classId) return false
+
+        const batch = this.batches.get(failure.batchId)
+        if (!batch) return false
+        if (filter.schoolId && batch.schoolId !== filter.schoolId) return false
+        if (
+          filter.academicYearId &&
+          batch.academicYearId !== filter.academicYearId
+        ) {
+          return false
+        }
+        if (
+          filter.academicTermId &&
+          batch.academicTermId !== filter.academicTermId
+        ) {
+          return false
+        }
+        if (
+          filter.releaseStatuses &&
+          filter.releaseStatuses.length > 0 &&
+          !filter.releaseStatuses.includes(batch.releaseStatus)
+        ) {
+          return false
+        }
+        if (
+          filter.batchStatuses &&
+          filter.batchStatuses.length > 0 &&
+          !filter.batchStatuses.includes(batch.status)
+        ) {
+          return false
+        }
+        return true
+      })
+      .map((failure) => {
+        const batch = this.batches.get(failure.batchId)!
+        const classData =
+          this.data.find(
+            (item) =>
+              item.school.id === batch.schoolId &&
+              item.class.id === failure.classId,
+          ) ??
+          this.data.find(
+            (item) =>
+              item.school.id === batch.schoolId &&
+              item.class.id === batch.classId,
+          ) ??
+          this.data.find((item) => item.school.id === batch.schoolId)
+        const schoolName = classData?.school.name ?? 'School'
+        const academicYearName =
+          this.data.find(
+            (item) =>
+              item.school.id === batch.schoolId &&
+              item.academicYear.id === batch.academicYearId,
+          )?.academicYear.name ?? 'Academic year'
+        const academicTermName =
+          this.data.find(
+            (item) =>
+              item.school.id === batch.schoolId &&
+              item.academicTerm.id === batch.academicTermId,
+          )?.academicTerm.name ?? 'Term'
+        const className =
+          this.data.find(
+            (item) =>
+              item.school.id === batch.schoolId &&
+              item.class.id === failure.classId,
+          )?.class.name ??
+          this.data.find(
+            (item) =>
+              item.school.id === batch.schoolId &&
+              item.class.id === batch.classId,
+          )?.class.name ??
+          null
+        const pupil = failure.pupilId
+          ? this.data
+              .flatMap((item) => item.pupils)
+              .find((item) => item.id === failure.pupilId)
+          : undefined
+        const pupilName =
+          failure.pupilName ?? (pupil ? fullName(pupil) : null)
+
+        let latestAudit:
+          | {
+              action: string
+              metadata?: Record<string, unknown>
+              createdAt?: Date
+            }
+          | undefined
+        for (let index = this.audits.length - 1; index >= 0; index -= 1) {
+          const audit = this.audits[index]!
+          if (
+            audit.entityId === batch.id &&
+            (audit.action === 'REPORT_GENERATION_QUEUED' ||
+              audit.action === 'REPORT_GENERATION_RETRIED' ||
+              audit.action === 'REPORT_GENERATION_PROGRESS')
+          ) {
+            latestAudit = audit
+            break
+          }
+        }
+        const metadata = latestAudit?.metadata ?? {}
+        const processingCount =
+          typeof metadata.processingCount === 'number' &&
+          Number.isFinite(metadata.processingCount)
+            ? Math.max(0, Math.floor(metadata.processingCount))
+            : 0
+        const totalEligible =
+          typeof metadata.totalEligible === 'number' &&
+          Number.isFinite(metadata.totalEligible)
+            ? Math.max(0, Math.floor(metadata.totalEligible))
+            : null
+        const lastProgressUpdate = latestAudit?.createdAt ?? batch.updatedAt
+        const activityTimes = [
+          lastProgressUpdate,
+          failure.lastAttemptAt,
+          failure.createdAt,
+          batch.updatedAt,
+        ]
+          .filter((value): value is Date => value instanceof Date)
+          .map((value) => value.getTime())
+        const lastActivityAt =
+          activityTimes.length > 0 ? new Date(Math.max(...activityTimes)) : null
+
+        return {
+          failure: { ...failure, pupilName },
+          batch: { ...batch },
+          schoolName,
+          academicYearName,
+          academicTermName,
+          className,
+          pupilName,
+          processingCount,
+          totalEligible,
+          lastProgressUpdate,
+          lastActivityAt,
+        } satisfies ReportRecoveryCandidate
+      })
+
+    candidates.sort((left, right) => {
+      const leftAttempt =
+        left.failure.lastAttemptAt?.getTime() ??
+        left.failure.createdAt.getTime()
+      const rightAttempt =
+        right.failure.lastAttemptAt?.getTime() ??
+        right.failure.createdAt.getTime()
+      if (rightAttempt !== leftAttempt) return rightAttempt - leftAttempt
+      return right.failure.createdAt.getTime() - left.failure.createdAt.getTime()
+    })
+
+    return candidates.slice(0, take)
   }
 }

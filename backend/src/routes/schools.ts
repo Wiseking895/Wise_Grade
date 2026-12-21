@@ -64,6 +64,10 @@ import {
 } from '../email/links.js'
 import { generateOpaqueToken, hashToken } from '../auth/tokens.js'
 import { env } from '../config/env.js'
+import {
+  triggerReportRecovery,
+  type ReportRecoveryService,
+} from '../reports/recovery-service.js'
 
 function requireAccess(req: Request): MembershipRecord {
   if (!req.schoolAccess) {
@@ -155,6 +159,7 @@ export function createSchoolsRouter(
   trustedOrigins: string[],
   storage: StorageAdapter,
   email: EmailService = new NoopEmailService(),
+  recovery?: ReportRecoveryService,
 ): Router {
   const router = Router()
   const authenticate = createAuthenticate(authRepository)
@@ -685,6 +690,11 @@ export function createSchoolsRouter(
           auditContext(req),
         )
 
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          reason: 'SCHOOL_LOGO_UPDATED',
+        })
+
         res.status(200).json({ data: { school } })
       } catch (error) {
         // Keep the previous logo usable and remove the unused new object.
@@ -779,6 +789,11 @@ export function createSchoolsRouter(
             auditContext(req),
           )
 
+          await triggerReportRecovery(recovery, {
+            schoolId: access.schoolId,
+            reason: 'SCHOOL_SIGNATURE_UPDATED',
+          })
+
           res.status(200).json({
             data: {
               signature: publicSignature(access.schoolId, signature),
@@ -813,6 +828,11 @@ export function createSchoolsRouter(
             auditContext(req),
           )
 
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          reason: 'SCHOOL_SIGNATURE_DETAILS_UPDATED',
+        })
+
         res.status(200).json({
           data: { signature: publicSignature(access.schoolId, signature) },
         })
@@ -832,6 +852,11 @@ export function createSchoolsRouter(
           access.schoolId,
           auditContext(req),
         )
+
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          reason: 'SCHOOL_SIGNATURE_REMOVED',
+        })
 
         res.status(200).json({
           data: { signature: publicSignature(access.schoolId, null) },
@@ -858,6 +883,11 @@ export function createSchoolsRouter(
         },
         auditContext(req),
       )
+
+      await triggerReportRecovery(recovery, {
+        schoolId: access.schoolId,
+        reason: 'SCHOOL_PROFILE_UPDATED',
+      })
 
       res.status(200).json({ data: { school } })
     } catch (error) {
@@ -891,6 +921,11 @@ export function createSchoolsRouter(
         input,
         auditContext(req),
       )
+
+      await triggerReportRecovery(recovery, {
+        schoolId: access.schoolId,
+        reason: 'SESSION_SETTINGS_UPDATED',
+      })
 
       res.status(200).json({ data: { settings } })
     } catch (error) {
@@ -1082,6 +1117,11 @@ export function createSchoolsRouter(
         auditContext(req),
       )
 
+      await triggerReportRecovery(recovery, {
+        schoolId: access.schoolId,
+        reason: 'CLASS_REGISTERED',
+      })
+
       // The temporary password is only valid when this registration actually
       // created the account. The repository reports that authoritative fact,
       // so a concurrent request or an existing member can never be described
@@ -1117,6 +1157,11 @@ export function createSchoolsRouter(
           access.schoolId,
           auditContext(req),
         )
+
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          reason: 'DEFAULT_CLASSES_SEEDED',
+        })
 
         res.status(200).json({ data: { classes } })
       } catch (error) {
@@ -1217,6 +1262,12 @@ export function createSchoolsRouter(
           auditContext(req),
         )
 
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          classId,
+          reason: 'CLASS_SUBJECT_REGISTERED',
+        })
+
         if (result.invitation) {
           await sendSubjectAccessCode({
             schoolId: access.schoolId,
@@ -1246,6 +1297,12 @@ export function createSchoolsRouter(
           auditContext(req),
         )
 
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          classId,
+          reason: 'CLASS_SUBJECT_REMOVED',
+        })
+
         res.status(200).json({ data: { message: 'Subject removed from class' } })
       } catch (error) {
         next(error)
@@ -1268,6 +1325,12 @@ export function createSchoolsRouter(
           input,
           auditContext(req),
         )
+
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          classId,
+          reason: 'CLASS_SUBJECT_UPDATED',
+        })
 
         res.status(200).json({ data: { subject } })
       } catch (error) {
@@ -1344,6 +1407,12 @@ export function createSchoolsRouter(
           input,
           auditContext(req),
         )
+
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          classId: input.classId,
+          reason: 'PUPIL_CREATED',
+        })
 
         res.status(201).json({ data: { pupil } })
       } catch (error) {
@@ -1454,6 +1523,13 @@ export function createSchoolsRouter(
           auditContext(req),
         )
 
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          classId: existing.currentClassId,
+          pupilId,
+          reason: 'PUPIL_UPDATED',
+        })
+
         res.status(200).json({ data: { pupil } })
       } catch (error) {
         next(error)
@@ -1503,6 +1579,13 @@ export function createSchoolsRouter(
           auditContext(req),
         )
 
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          classId: input.classId,
+          pupilId,
+          reason: 'PUPIL_MOVED',
+        })
+
         res.status(201).json({ data: { pupil } })
       } catch (error) {
         next(error)
@@ -1544,6 +1627,13 @@ export function createSchoolsRouter(
           pupilId,
           auditContext(req),
         )
+
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          classId: existing.currentClassId,
+          pupilId,
+          reason: 'PUPIL_ARCHIVED',
+        })
 
         res.status(200).json({ data: { pupil } })
       } catch (error) {
@@ -1628,6 +1718,11 @@ export function createSchoolsRouter(
           auditContext(req),
         )
 
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          reason: 'PUPILS_MERGED',
+        })
+
         res.status(200).json({ data: result })
       } catch (error) {
         next(error)
@@ -1695,6 +1790,13 @@ export function createSchoolsRouter(
             },
             auditContext(req),
           )
+
+          await triggerReportRecovery(recovery, {
+            schoolId: access.schoolId,
+            classId: pupil.currentClassId ?? undefined,
+            pupilId,
+            reason: 'PUPIL_PHOTO_UPDATED',
+          })
 
           res.status(200).json({ data: { pupil: updated } })
         } catch (error) {
@@ -1785,6 +1887,13 @@ export function createSchoolsRouter(
           pupilId,
           auditContext(req),
         )
+
+        await triggerReportRecovery(recovery, {
+          schoolId: access.schoolId,
+          classId: pupil.currentClassId ?? undefined,
+          pupilId,
+          reason: 'PUPIL_PHOTO_REMOVED',
+        })
 
         res.status(200).json({ data: { pupil: updated } })
       } catch (error) {

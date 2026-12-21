@@ -20,6 +20,13 @@ export interface ReportWorkerRouterOptions {
    * `Authorization: Bearer $CRON_SECRET`; external pollers use the same header.
    */
   secret?: string
+  /**
+   * Optional bounded failure-recovery reconciliation invoked after the worker
+   * pass. Lets the protected cron/poller endpoint automatically resume
+   * corrections that happened outside an in-request trigger without a browser
+   * or Platform Admin session. Never receives the request secret.
+   */
+  reconcile?: () => Promise<unknown>
 }
 
 function optionalBatchId(value: unknown): string | undefined {
@@ -90,6 +97,16 @@ export function createReportWorkerRouter(
       const batchId = optionalBatchId(source.batchId)
       const maxBatches = optionalNumber(source.maxBatches, 'maxBatches')
       const outcome = await worker.run({ batchId, maxBatches })
+
+      if (options.reconcile) {
+        try {
+          await options.reconcile()
+        } catch {
+          // Reconciliation is bounded and best-effort; the durable worker
+          // result remains authoritative for the cron/poller response.
+        }
+      }
+
       res.status(200).json({ data: outcome })
     } catch (error) {
       next(error)

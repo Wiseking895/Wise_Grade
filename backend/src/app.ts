@@ -61,6 +61,7 @@ import type { ReportReleaseRepository } from './reports/release-repository.js'
 import { createPrismaReportReleaseRepository } from './reports/release-prisma-repository.js'
 import { ReportReleaseService } from './reports/release-service.js'
 import { ReportWorkflowService } from './reports/workflow-service.js'
+import { ReportRecoveryService } from './reports/recovery-service.js'
 import { ReportWorkerService } from './reports/worker-service.js'
 import {
   createPrismaBatchLeaseStore,
@@ -132,6 +133,8 @@ export interface AppOptions {
   reportReleaseService?: ReportReleaseService
   reportWorkflowService?: ReportWorkflowService
   reportWorkerService?: ReportWorkerService
+  /** Optional grouped failure-recovery orchestration override for tests. */
+  reportRecoveryService?: ReportRecoveryService
   reportBatchLeaseStore?: BatchLeaseStore
   platformReportRateLimits?: PlatformReportsRouterOptions
   /** Injectable External Printer Access persistence/service for HTTP tests. */
@@ -245,6 +248,14 @@ export function createApp(options: AppOptions = {}): Express {
   const reportWorkflowService =
     options.reportWorkflowService ??
     new ReportWorkflowService({
+      reports: reportService,
+      releases: reportReleaseService,
+      worker: reportWorkerService,
+    })
+  const reportRecoveryService =
+    options.reportRecoveryService ??
+    new ReportRecoveryService({
+      repository: reportRepository,
       reports: reportService,
       releases: reportReleaseService,
       worker: reportWorkerService,
@@ -409,6 +420,7 @@ export function createApp(options: AppOptions = {}): Express {
       allowedOrigins,
       reportStorage,
       emailService,
+      reportRecoveryService,
     ),
   )
   // One-shot, authenticated reverse geocoding for the location indicator. It is
@@ -428,6 +440,7 @@ export function createApp(options: AppOptions = {}): Express {
       authRepository,
       assessmentRepository,
       allowedOrigins,
+      reportRecoveryService,
     ),
   )
   app.use(
@@ -462,6 +475,7 @@ export function createApp(options: AppOptions = {}): Express {
       reportService,
       allowedOrigins,
       reportWorkflowService,
+      reportRecoveryService,
     ),
   )
   app.use(
@@ -514,6 +528,7 @@ export function createApp(options: AppOptions = {}): Express {
         requireReauth:
           options.platformReportRateLimits?.requireReauth ??
           requireSensitiveReauth,
+        recovery: reportRecoveryService,
       },
     ),
   )
@@ -523,7 +538,10 @@ export function createApp(options: AppOptions = {}): Express {
       authRepository,
       calendarService,
       allowedOrigins,
-      { requireReauth: requireSensitiveReauth },
+      {
+        requireReauth: requireSensitiveReauth,
+        recovery: reportRecoveryService,
+      },
     ),
   )
   // Administrator-only SMTP diagnostics. Mounted before the generic platform
@@ -576,12 +594,20 @@ export function createApp(options: AppOptions = {}): Express {
   )
   app.use(
     '/api/internal/reports',
-    createReportWorkerRouter(reportWorkerService, { secret: cronSecret }),
+    createReportWorkerRouter(reportWorkerService, {
+      secret: cronSecret,
+      reconcile: () =>
+        reportRecoveryService.handleReconciliation({
+          maxBatches: 3,
+          budgetMs: 8_000,
+        }),
+    }),
   )
 
   app.locals.calendarService = calendarService
   app.locals.calendarScheduler = calendarScheduler
   app.locals.reportWorkerService = reportWorkerService
+  app.locals.reportRecoveryService = reportRecoveryService
   app.locals.platformOperations = platformOperations
   app.locals.platformNotifier = platformNotifier
   app.locals.emailService = emailService

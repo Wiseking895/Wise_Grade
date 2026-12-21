@@ -8,6 +8,7 @@ import type {
   GenerateReportsInput,
   GenerateReportsResult,
   PlatformReportBatchFilter,
+  PlatformReportRecoveryFilter,
   PlatformReportSchoolScope,
   ReportAsset,
   ReportAssetKind,
@@ -24,6 +25,8 @@ import type {
   ReportReleaseBatchSummary,
   ReportReleaseOverview,
   ReportReleaseStatus,
+  ReportRecoveryRetryResult,
+  RecoveryDashboard,
   ReportRequestActionResult,
   ReportRequestAdvanceResult,
   ReportRequestClassSummary,
@@ -595,6 +598,46 @@ export function listPlatformReportBatches(filter: PlatformReportBatchFilter) {
 export function getPlatformReportBatch(batchId: string) {
   return apiRequest<{ batch: ReportRequestDetail }>(
     `/api/platform/reports/batches/${batchId}`,
+  )
+}
+
+/**
+ * Grouped school/year/term/batch failure recovery dashboard. The backend
+ * re-evaluates the live persisted inputs for every active failure, so the
+ * returned eligibility states are always current rather than stored guesses.
+ */
+export function getPlatformReportRecovery(
+  filter: PlatformReportRecoveryFilter = {},
+) {
+  return apiRequest<{ dashboard: RecoveryDashboard }>(
+    `/api/platform/reports/recovery${queryString({
+      schoolId: filter.schoolId,
+      batchId: filter.batchId,
+      academicYearId: filter.academicYearId,
+      academicTermId: filter.academicTermId,
+      classId: filter.classId,
+      pupilId: filter.pupilId,
+    })}`,
+  )
+}
+
+/**
+ * Retries only the failed pupils in one selected batch whose live state is
+ * eligible right now. Successful reports, versions, snapshots and the original
+ * batch id are preserved; missing information, unaccepted academic results and
+ * failures needing manual intervention are skipped.
+ */
+export function retryPlatformReportEligibleFailures(
+  batchId: string,
+  reauthToken?: string,
+) {
+  return apiRequest<ReportRecoveryRetryResult>(
+    `/api/platform/reports/batches/${batchId}/recovery/retry-eligible`,
+    {
+      method: 'POST',
+      body: {},
+      headers: reauthToken ? { 'X-Platform-Reauth': reauthToken } : undefined,
+    },
   )
 }
 

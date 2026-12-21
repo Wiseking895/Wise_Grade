@@ -28,20 +28,29 @@ import {
   generatePlatformReportBatch,
   getPlatformReportBatch,
   getPlatformReportOverview,
+  getPlatformReportRecovery,
   listPlatformReportBatches,
   listPlatformReportSchools,
   retryPlatformReportBatch,
+  retryPlatformReportEligibleFailures,
   retryPlatformReportPupil,
 } from '../../reports/api'
 import {
+  BATCH_STATUS_LABELS,
   PROGRESS_STATUS_LABELS,
+  RECOVERY_STATE_LABELS,
   RELEASE_STATUS_LABELS,
+  batchTone,
   failureCategoryLabel,
   failureCategoryTone,
+  failureClassLabel,
   failureStageLabel,
   progressTone,
+  recoveryStateTone,
 } from '../../reports/labels'
 import type {
+  RecoveryBatchSummary,
+  RecoveryDashboard,
   ReportReleaseBatchSummary,
   ReportReleaseFailureSummary,
   ReportReleaseOverview,
@@ -51,12 +60,40 @@ import type {
   ReportRequestClassSummary,
   ReportRequestDetail,
 } from '../../reports/types'
+import { ApiError } from '../../lib/api'
 import { formatDateTime } from '../../lib/format'
 import { usePlatformReauth } from '../../platform/reauth-context'
 import { PLATFORM_REAUTH_PURPOSE } from '../../platform/reauth-purpose'
 
 type StatusFilter = ReportReleaseStatus | ''
 type ConfirmAction = 'generate' | 'retry'
+
+interface EligibleConfirmState {
+  batchId: string
+  schoolName: string
+  eligibleCount: number
+  skippedCount: number
+  failedCount: number
+}
+
+function recoverySkippedCount(batch: RecoveryBatchSummary): number {
+  const eligible = new Set(batch.eligiblePupilIds)
+  const failedPupils = new Set<string>()
+
+  for (const assessment of batch.assessments) {
+    if (assessment.pupilId) failedPupils.add(assessment.pupilId)
+  }
+
+  let skipped = 0
+  for (const pupilId of failedPupils) {
+    if (!eligible.has(pupilId)) skipped += 1
+  }
+  return skipped
+}
+
+function isConflictError(cause: unknown): cause is ApiError {
+  return cause instanceof ApiError && cause.status === 409
+}
 
 const CLASS_STATUS_LABELS: Record<ReportRequestClassSummary['status'], string> = {
   PENDING: 'Not generated',
@@ -226,6 +263,8 @@ export default function PlatformReportsPage() {
     Awaited<ReturnType<typeof listPlatformReportSchools>>['schools']
   >([])
   const [batches, setBatches] = useState<ReportReleaseBatchSummary[]>([])
+  const [recovery, setRecovery] = useState<RecoveryDashboard | null>(null)
+  const [recoveryLoading, setRecoveryLoading] = useState(false)
   const [referenceLoading, setReferenceLoading] = useState(true)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -243,7 +282,10 @@ export default function PlatformReportsPage() {
   const [detailLoading, setDetailLoading] = useState(false)
 
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null)
+  const [eligibleConfirm, setEligibleConfirm] =
+    useState<EligibleConfirmState | null>(null)
   const [actionBusy, setActionBusy] = useState(false)
+  const [eligibleBusy, setEligibleBusy] = useState(false)
 
   const [previewOpen, setPreviewOpen] = useState(false)
   const [previewLabel, setPreviewLabel] = useState('')
@@ -254,6 +296,7 @@ export default function PlatformReportsPage() {
   const advanceTimerRef = useRef<number | null>(null)
   const advanceInFlightRef = useRef(false)
   const runnableBatchesRef = useRef<ReportReleaseBatchSummary[]>([])
+  const eligibleInFlightRef = useRef(false)
 
   const selectedSchool =
     schools.find((school) => school.id === schoolFilter) ?? null
@@ -335,6 +378,28 @@ export default function PlatformReportsPage() {
     }
   }, [selectedBatchId])
 
+  const loadRecovery = useCallback(async (silent = false) => {
+    try {
+      if (!silent) setRecoveryLoading(true)
+      const response = await getPlatformReportRecovery({
+        schoolId: schoolFilter || undefined,
+        academicYearId: yearFilter || undefined,
+        academicTermId: termFilter || undefined,
+      })
+      setRecovery(response.dashboard)
+    } catch (cause) {
+      if (!silent) {
+        setError(
+          cause instanceof Error
+            ? cause.message
+            : 'Could not load grouped failure recovery status.',
+        )
+      }
+    } finally {
+      if (!silent) setRecoveryLoading(false)
+    }
+  }, [schoolFilter, yearFilter, termFilter])
+
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void loadReference()
@@ -349,6 +414,11 @@ export default function PlatformReportsPage() {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void loadDetail()
   }, [loadDetail])
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void loadRecovery()
+  }, [loadRecovery])
 
   // Poll persisted progress while any background generation job is active.
   // Polling is silent so the page keeps showing the last confirmed progress
@@ -381,9 +451,10 @@ export default function PlatformReportsPage() {
       void loadReference(true)
       void loadBatches(true)
       if (selectedBatchId) void loadDetail(true)
+      void loadRecovery(true)
     }, 4000)
     return () => window.clearInterval(timer)
-  }, [hasActiveRun, selectedBatchId, loadReference, loadBatches, loadDetail])
+  }, [hasActiveRun, selectedBatchId, loadReference, loadBatches, loadDetail, loadRecovery])
 
   const applyAdvanceOutcome = useCallback(
     (outcome: ReportRequestAdvanceResult) => {
@@ -568,7 +639,12 @@ export default function PlatformReportsPage() {
   }
 
   async function refreshAll() {
-    await Promise.all([loadReference(), loadBatches(), loadDetail()])
+    await Promise.all([
+      loadReference(),
+      loadBatches(),
+      loadDetail(),
+      loadRecovery(),
+    ])
   }
 
   async function runAction(action: ConfirmAction) {
@@ -633,6 +709,33 @@ export default function PlatformReportsPage() {
       setConfirmAction(null)
       await refreshAll()
     } catch (cause) {
+      if (isConflictError(cause)) {
+        setConfirmAction(null)
+        setEligibleConfirm(null)
+        await refreshAll()
+        let currentBatch: ReportRequestDetail | null
+        try {
+          currentBatch = (await getPlatformReportBatch(detail.id)).batch
+        } catch {
+          currentBatch = null
+        }
+        if (currentBatch) {
+          const freshBatch = currentBatch
+          setDetail((current) =>
+            current && current.id === freshBatch.id ? freshBatch : current,
+          )
+          if (isRunnableRunningBatch(freshBatch)) {
+            setError(null)
+            setNotice(
+              `Report generation is already running for ${freshBatch.schoolName}. No duplicate request was created; bounded automatic continuation is resuming and progress refreshes until the request finishes.`,
+            )
+            return
+          }
+        }
+        setNotice(null)
+        setError(cause.message)
+        return
+      }
       setError(
         cause instanceof Error
           ? cause.message
@@ -678,6 +781,33 @@ export default function PlatformReportsPage() {
       )
       await refreshAll()
     } catch (cause) {
+      if (isConflictError(cause)) {
+        setConfirmAction(null)
+        setEligibleConfirm(null)
+        await refreshAll()
+        let currentBatch: ReportRequestDetail | null
+        try {
+          currentBatch = (await getPlatformReportBatch(detail.id)).batch
+        } catch {
+          currentBatch = null
+        }
+        if (currentBatch) {
+          const freshBatch = currentBatch
+          setDetail((current) =>
+            current && current.id === freshBatch.id ? freshBatch : current,
+          )
+          if (isRunnableRunningBatch(freshBatch)) {
+            setError(null)
+            setNotice(
+              `Report generation is already running for ${freshBatch.schoolName}. No duplicate request was created; bounded automatic continuation is resuming and progress refreshes until the request finishes.`,
+            )
+            return
+          }
+        }
+        setNotice(null)
+        setError(cause.message)
+        return
+      }
       setError(
         cause instanceof Error
           ? cause.message
@@ -708,6 +838,140 @@ export default function PlatformReportsPage() {
         { missingInput: 0, invalidData: 0, infrastructure: 0, retryable: 0 },
       )
     : null
+
+  const recoveryBatchList = recovery
+    ? recovery.groups.flatMap((group) => group.batches)
+    : []
+  const selectedRecoveryBatch = selectedBatchId
+    ? recoveryBatchList.find((batch) => batch.batchId === selectedBatchId) ?? null
+    : null
+
+  function startEligibleRetry(batch: RecoveryBatchSummary) {
+    if (actionBusy || eligibleBusy || eligibleInFlightRef.current) return
+    if (
+      batch.batchStatus === 'RUNNING' ||
+      batch.eligiblePupilIds.length === 0
+    ) {
+      return
+    }
+
+    setError(null)
+    setNotice(null)
+    setEligibleConfirm({
+      batchId: batch.batchId,
+      schoolName: batch.schoolName,
+      eligibleCount: batch.eligiblePupilIds.length,
+      skippedCount: recoverySkippedCount(batch),
+      failedCount: batch.failedCount,
+    })
+  }
+
+  async function runEligibleRetry() {
+    const target = eligibleConfirm
+    if (!target || actionBusy || eligibleBusy || eligibleInFlightRef.current) {
+      return
+    }
+
+    eligibleInFlightRef.current = true
+    setEligibleBusy(true)
+    setError(null)
+    setNotice(null)
+
+    let token: string | null | undefined
+    try {
+      token = await ensureReauth(
+        PLATFORM_REAUTH_PURPOSE.sensitive,
+        `Retrying all eligible failed reports in ${target.schoolName} rechecks each failed pupil's live eligibility and regenerates only those who can recover now. Confirm your identity to continue.`,
+      )
+      if (!token) return
+
+      const outcome = await retryPlatformReportEligibleFailures(
+        target.batchId,
+        token,
+      )
+      const claimed = outcome.claimedPupilIds.length
+      const skipped = outcome.skippedPupilIds.length
+
+      if (outcome.alreadyRunning || outcome.outcome === 'ALREADY_RUNNING') {
+        setNotice(
+          `Report generation is already running for ${outcome.batch.schoolName}. No duplicate retry was queued; bounded automatic continuation is resuming and progress refreshes until the request finishes.`,
+        )
+      } else if (claimed > 0) {
+        if (isActiveProgress(outcome.batch.progress.status)) {
+          setNotice(
+            `Retry queued for ${claimed} eligible failed report${
+              claimed === 1 ? '' : 's'
+            } in ${outcome.batch.schoolName}. Successful reports are preserved; bounded automatic continuation refreshes progress until the request finishes.`,
+          )
+        } else if (outcome.batch.releaseStatus === 'RELEASED') {
+          setNotice(
+            `Eligible failed reports retried successfully for ${outcome.batch.schoolName}. All reports are generated and available to the school.`,
+          )
+        } else if (outcome.batch.failedCount > 0) {
+          setNotice(
+            `Retried ${claimed} eligible failed report${
+              claimed === 1 ? '' : 's'
+            } for ${outcome.batch.schoolName}. ${outcome.batch.failedCount} failed report${
+              outcome.batch.failedCount === 1 ? '' : 's'
+            } still need attention${
+              skipped > 0
+                ? ` (${skipped} skipped because live eligibility was not met)`
+                : ''
+            }.`,
+          )
+        } else {
+          setNotice(
+            `Retried ${claimed} eligible failed report${
+              claimed === 1 ? '' : 's'
+            } for ${outcome.batch.schoolName}. Review the refreshed batch status.`,
+          )
+        }
+      } else {
+        setNotice(
+          `No eligible failed reports were queued for ${outcome.batch.schoolName}; batch status has been refreshed.`,
+        )
+      }
+
+      setEligibleConfirm(null)
+      await refreshAll()
+    } catch (cause) {
+      if (isConflictError(cause)) {
+        setEligibleConfirm(null)
+        setConfirmAction(null)
+        await refreshAll()
+        let currentBatch: ReportRequestDetail | null
+        try {
+          currentBatch = (await getPlatformReportBatch(target.batchId)).batch
+        } catch {
+          currentBatch = null
+        }
+        if (currentBatch) {
+          const freshBatch = currentBatch
+          if (selectedBatchId === freshBatch.id) {
+            setDetail(freshBatch)
+          }
+          if (isRunnableRunningBatch(freshBatch)) {
+            setError(null)
+            setNotice(
+              `Report generation is already running for ${freshBatch.schoolName}. No duplicate retry was queued; bounded automatic continuation is resuming and progress refreshes until the request finishes.`,
+            )
+            return
+          }
+        }
+        setNotice(null)
+        setError(cause.message)
+        return
+      }
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : 'The eligible failed-report retry failed.',
+      )
+    } finally {
+      eligibleInFlightRef.current = false
+      setEligibleBusy(false)
+    }
+  }
 
   function rowAction(batch: ReportReleaseBatchSummary) {
     if (isActiveProgress(batch.progress.status)) {
@@ -836,6 +1100,256 @@ export default function PlatformReportsPage() {
           {notice}
         </div>
       ) : null}
+
+      <Panel>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold text-gradely-text">
+              Failure recovery
+            </h2>
+            <p className="mt-0.5 text-xs text-gradely-muted">
+              Grouped by school, academic year, term and batch. Eligibility is
+              rechecked against the live source data and academic acceptance;
+              missing information, unaccepted results and manual-only failures
+              are never blindly retried.
+            </p>
+          </div>
+          <div className="text-right text-[11px] text-gradely-muted">
+            {recoveryLoading ? <p>Refreshing recovery status…</p> : null}
+            {recovery?.generatedAt ? (
+              <p>Last checked {formatDateTime(recovery.generatedAt)}</p>
+            ) : null}
+          </div>
+        </div>
+
+        {recovery ? (
+          <>
+            <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+              {[
+                ['Active failures', recovery.totals.activeFailures],
+                ['Recoverable now', recovery.totals.recoverable],
+                [
+                  'Awaiting missing information',
+                  recovery.totals.awaitingMissingInformation,
+                ],
+                [
+                  'Awaiting academic acceptance',
+                  recovery.totals.awaitingAcademicAcceptance,
+                ],
+                [
+                  'Manual intervention / retry failed',
+                  recovery.totals.requiresManualIntervention,
+                ],
+              ].map(([label, value]) => (
+                <div
+                  key={label}
+                  className="rounded-xl border border-slate-200 bg-gradely-light/60 px-3 py-2"
+                >
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-gradely-muted">
+                    {label}
+                  </p>
+                  <p className="mt-1 text-xl font-extrabold text-gradely-text">
+                    {value}
+                  </p>
+                </div>
+              ))}
+            </div>
+
+            {recovery.groups.length === 0 ? (
+              <p className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-gradely-muted">
+                No active failed reports match the current school, year or term
+                filters. Historical resolved failures are kept in audit history.
+              </p>
+            ) : (
+              <div className="mt-4 space-y-4">
+                {recovery.groups.map((group) => (
+                  <section
+                    key={group.key}
+                    className="rounded-xl border border-slate-200 p-4"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-extrabold text-gradely-text">
+                          {group.schoolName}
+                        </h3>
+                        <p className="mt-0.5 text-xs text-gradely-muted">
+                          {group.academicYearName} · {group.academicTermName}
+                        </p>
+                      </div>
+                      <p className="text-[11px] text-gradely-muted">
+                        {group.lastActivityAt
+                          ? `Last activity ${formatDateTime(group.lastActivityAt)}`
+                          : 'No recorded activity'}
+                      </p>
+                    </div>
+                    <p className="mt-2 text-[11px] text-gradely-muted">
+                      {group.counts.activeFailures} active failure
+                      {group.counts.activeFailures === 1 ? '' : 's'} ·{' '}
+                      {group.counts.recoverable} recoverable ·{' '}
+                      {group.counts.retryQueued} retry queued ·{' '}
+                      {group.counts.processing} processing ·{' '}
+                      {group.counts.awaitingMissingInformation} awaiting missing
+                      information · {group.counts.awaitingAcademicAcceptance}{' '}
+                      awaiting academic acceptance ·{' '}
+                      {group.counts.requiresManualIntervention} manual
+                      intervention or retry failed
+                    </p>
+
+                    <ul className="mt-3 space-y-3">
+                      {group.batches.map((batch) => (
+                        <li
+                          key={batch.batchId}
+                          className={`rounded-xl border p-3 ${
+                            selectedBatchId === batch.batchId
+                              ? 'border-gradely-navy/30 bg-gradely-blue/5'
+                              : 'border-slate-200 bg-white'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div>
+                              <p className="text-xs font-bold text-gradely-text">
+                                Batch{' '}
+                                <span className="font-mono font-normal text-gradely-muted">
+                                  {batch.batchId}
+                                </span>
+                              </p>
+                              <p className="mt-0.5 text-[11px] text-gradely-muted">
+                                {batch.className ?? 'All eligible classes'} ·{' '}
+                                {batch.schoolName}
+                              </p>
+                              <p className="mt-1 text-[11px] text-gradely-text">
+                                Requested {batch.requestedPupilCount} · Generated{' '}
+                                {batch.generatedCount} · Processing{' '}
+                                {batch.processingCount} · Failed{' '}
+                                {batch.failedCount} · Remaining{' '}
+                                {batch.remainingCount}
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Badge tone={batchTone(batch.batchStatus)}>
+                                {BATCH_STATUS_LABELS[batch.batchStatus]}
+                              </Badge>
+                              <Badge tone="neutral">
+                                {RELEASE_STATUS_LABELS[batch.releaseStatus]}
+                              </Badge>
+                              {batch.eligiblePupilIds.length > 0 ? (
+                                <Badge tone="success">
+                                  {batch.eligiblePupilIds.length} eligible
+                                </Badge>
+                              ) : null}
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => setSelectedBatchId(batch.batchId)}
+                              >
+                                Inspect batch
+                              </Button>
+                            </div>
+                          </div>
+
+                          <p className="mt-2 text-[11px] text-gradely-muted">
+                            Recoverable {batch.counts.recoverable} · Retry
+                            queued {batch.counts.retryQueued} · Processing{' '}
+                            {batch.counts.processing} · Awaiting correction{' '}
+                            {batch.counts.awaitingMissingInformation} · Awaiting
+                            academic acceptance{' '}
+                            {batch.counts.awaitingAcademicAcceptance} · Manual
+                            intervention{' '}
+                            {batch.counts.requiresManualIntervention} · Last
+                            activity{' '}
+                            {batch.lastActivityAt
+                              ? formatDateTime(batch.lastActivityAt)
+                              : 'none recorded'}
+                          </p>
+
+                          {batch.batchId === selectedBatchId &&
+                          batch.eligiblePupilIds.length > 0 &&
+                          batch.batchStatus !== 'RUNNING' ? (
+                            <div className="mt-3 rounded-lg border border-gradely-green/30 bg-gradely-green/10 p-3">
+                              <Button
+                                size="sm"
+                                disabled={actionBusy || eligibleBusy}
+                                onClick={() => startEligibleRetry(batch)}
+                              >
+                                <ShieldCheck
+                                  aria-hidden="true"
+                                  className="size-4"
+                                />
+                                RETRY ALL ELIGIBLE FAILED REPORTS
+                              </Button>
+                              <p className="mt-1.5 text-[11px] text-gradely-muted">
+                                Applies only to this selected school and batch.
+                                Rechecks the original cause and corrected inputs,
+                                retries only eligible failures, and preserves
+                                successful reports and versions.
+                              </p>
+                            </div>
+                          ) : null}
+
+                          {batch.assessments.length > 0 ? (
+                            <ul className="mt-3 space-y-1.5">
+                              {batch.assessments.map((assessment, index) => (
+                                <li
+                                  key={`${
+                                    assessment.id ??
+                                    `${assessment.pupilId ?? 'batch'}-${
+                                      assessment.code
+                                    }-${index}`
+                                  }`}
+                                  className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <p className="font-semibold text-gradely-text">
+                                      {assessment.pupilName ??
+                                        'Batch-level failure'}
+                                      {assessment.className ? (
+                                        <span className="ml-1 font-normal text-gradely-muted">
+                                          · {assessment.className}
+                                        </span>
+                                      ) : null}
+                                    </p>
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <Badge
+                                        tone={recoveryStateTone(assessment.state)}
+                                      >
+                                        {RECOVERY_STATE_LABELS[assessment.state]}
+                                      </Badge>
+                                      <Badge tone="neutral">
+                                        Class {assessment.failureClass}
+                                      </Badge>
+                                    </div>
+                                  </div>
+                                  <p className="mt-1 text-gradely-text">
+                                    {assessment.reason}
+                                  </p>
+                                  <p className="mt-0.5 text-[11px] text-gradely-muted">
+                                    {failureClassLabel(assessment.failureClass)} ·
+                                    Code {assessment.code} · Attempts{' '}
+                                    {assessment.attemptCount}
+                                    {assessment.nextAutomaticAttemptAt
+                                      ? ` · Next automatic attempt ${formatDateTime(
+                                          assessment.nextAutomaticAttemptAt,
+                                        )}`
+                                      : ''}
+                                  </p>
+                                </li>
+                              ))}
+                            </ul>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                ))}
+              </div>
+            )}
+          </>
+        ) : (
+          <p className="mt-3 text-xs text-gradely-muted">
+            Failure recovery status is not loaded yet.
+          </p>
+        )}
+      </Panel>
 
       <Panel>
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1493,6 +2007,47 @@ export default function PlatformReportsPage() {
             ) : null}
           </div>
 
+          {selectedRecoveryBatch &&
+          selectedRecoveryBatch.eligiblePupilIds.length > 0 &&
+          detail.releaseStatus === 'APPROVED' &&
+          detail.generationStatus !== 'RUNNING' ? (
+            <div className="mt-4 rounded-xl border border-gradely-green/30 bg-gradely-green/10 p-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-extrabold text-gradely-navy">
+                    Eligible failure recovery
+                  </h3>
+                  <p className="mt-1 max-w-3xl text-xs leading-relaxed text-gradely-muted">
+                    {selectedRecoveryBatch.eligiblePupilIds.length} failed
+                    report
+                    {selectedRecoveryBatch.eligiblePupilIds.length === 1
+                      ? ' is'
+                      : 's are'}{' '}
+                    eligible now after rechecking the original cause and
+                    corrected inputs
+                    {recoverySkippedCount(selectedRecoveryBatch) > 0
+                      ? `; ${
+                          selectedRecoveryBatch.eligiblePupilIds.length > 0
+                            ? recoverySkippedCount(selectedRecoveryBatch)
+                            : 0
+                        } failed pupil(s) are not eligible and will not be retried`
+                      : ''}
+                    . Only eligible pupils in this selected batch are queued;
+                    successful reports, versions and the batch id stay intact.
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  disabled={actionBusy || eligibleBusy}
+                  onClick={() => startEligibleRetry(selectedRecoveryBatch)}
+                >
+                  <ShieldCheck aria-hidden="true" className="size-4" />
+                  RETRY ALL ELIGIBLE FAILED REPORTS
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
           <div className="mt-5">
             <h3 className="text-sm font-bold text-gradely-text">
               Generated report versions
@@ -1616,6 +2171,39 @@ export default function PlatformReportsPage() {
         }}
         onCancel={() => {
           if (!actionBusy) setConfirmAction(null)
+        }}
+      />
+
+      <ConfirmDialog
+        open={eligibleConfirm !== null}
+        title="Retry all eligible failed reports?"
+        description={
+          eligibleConfirm
+            ? `Selected batch: ${eligibleConfirm.schoolName} · request ${eligibleConfirm.batchId.slice(
+                0,
+                8,
+              )}. ${eligibleConfirm.eligibleCount} of ${
+                eligibleConfirm.failedCount
+              } failed report${
+                eligibleConfirm.failedCount === 1 ? '' : 's'
+              } are eligible after rechecking the original cause and corrected inputs.${
+                eligibleConfirm.skippedCount > 0
+                  ? ` ${eligibleConfirm.skippedCount} failed pupil${
+                      eligibleConfirm.skippedCount === 1 ? '' : 's'
+                    } are not eligible and will not be retried (missing information, academic acceptance, or manual intervention).`
+                  : ''
+              } Successful reports and existing versions are preserved; only eligible pupils in this selected school batch are queued.`
+            : ''
+        }
+        confirmLabel="Retry eligible failures"
+        busy={eligibleBusy}
+        onConfirm={() => {
+          if (!eligibleInFlightRef.current) void runEligibleRetry()
+        }}
+        onCancel={() => {
+          if (!eligibleBusy && !eligibleInFlightRef.current) {
+            setEligibleConfirm(null)
+          }
         }}
       />
     </div>
