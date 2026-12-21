@@ -124,8 +124,17 @@ async function loadAuthState(): Promise<AuthState> {
   }
 }
 
+function isPrinterPortal(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    window.location.pathname.startsWith('/printer-access')
+  )
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<AuthState>(LOADING)
+  const [state, setState] = useState<AuthState>(() =>
+    isPrinterPortal() ? ANONYMOUS : LOADING,
+  )
   const [sessionNotice, setSessionNotice] = useState<string | null>(null)
   const stateRef = useRef(state)
   const logoutInFlightRef = useRef<Promise<void> | null>(null)
@@ -143,9 +152,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     // `/printer-access` is a public portal with its own restricted printer
     // cookie. Probing the account session here produces a misleading 401 on
-    // every visit and is unrelated to the printer session.
-    if (window.location.pathname.startsWith('/printer-access')) {
-      setState(ANONYMOUS)
+    // every visit and is unrelated to the printer session. Its initial state
+    // is already anonymous, so no state update is needed here.
+    if (isPrinterPortal()) {
       return () => {
         cancelled = true
       }

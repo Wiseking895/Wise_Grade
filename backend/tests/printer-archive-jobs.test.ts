@@ -21,7 +21,6 @@ import { zipCrc32 } from '../src/reports/zip.js'
 import {
   registrationBody,
   TEST_ORIGIN,
-  TEST_PASSWORD,
 } from './helpers/auth-fixtures.js'
 import { FakeAuthRepository } from './helpers/fake-auth-repository.js'
 import { FakePrinterAccessRepository } from './helpers/fake-printer-repository.js'
@@ -92,15 +91,6 @@ function prepareHttpData(
 
 function daysFromNow(days: number): string {
   return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString()
-}
-
-function binaryParser(
-  response: NodeJS.ReadableStream,
-  callback: (error: Error | null, body?: Buffer) => void,
-) {
-  const chunks: Buffer[] = []
-  response.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)))
-  response.on('end', () => callback(null, Buffer.concat(chunks)))
 }
 
 interface ParsedZipEntry {
@@ -505,13 +495,21 @@ describe('durable printer archive jobs', () => {
       const noToken = await agent
         .get(`/api/printer/reports/archive/jobs/${job.id}/download`)
         .buffer(true)
-        .parse(binaryParser)
+        .parse((response, callback) => {
+          const chunks: Buffer[] = []
+          response.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)))
+          response.on('end', () => callback(null, Buffer.concat(chunks)))
+        })
       expect(noToken.status).toBe(403)
 
       const wrongToken = await agent
         .get(`/api/printer/reports/archive/jobs/${job.id}/download?token=wrong`)
         .buffer(true)
-        .parse(binaryParser)
+        .parse((response, callback) => {
+          const chunks: Buffer[] = []
+          response.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)))
+          response.on('end', () => callback(null, Buffer.concat(chunks)))
+        })
       expect(wrongToken.status).toBe(403)
 
       const downloaded = await agent
@@ -521,7 +519,11 @@ describe('durable printer archive jobs', () => {
           )}`,
         )
         .buffer(true)
-        .parse(binaryParser)
+        .parse((response, callback) => {
+          const chunks: Buffer[] = []
+          response.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)))
+          response.on('end', () => callback(null, Buffer.concat(chunks)))
+        })
       expect(downloaded.status).toBe(200)
       expect(downloaded.headers['content-type']).toContain('application/zip')
       expect(downloaded.headers['cache-control']).toBe('private, no-store')
@@ -908,7 +910,11 @@ describe('durable printer archive jobs', () => {
           )}`,
         )
         .buffer(true)
-        .parse(binaryParser)
+        .parse((response, callback) => {
+          const chunks: Buffer[] = []
+          response.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)))
+          response.on('end', () => callback(null, Buffer.concat(chunks)))
+        })
       expect(expired.status).toBe(403)
 
       const refreshed = await agent.get(
@@ -925,7 +931,11 @@ describe('durable printer archive jobs', () => {
           )}`,
         )
         .buffer(true)
-        .parse(binaryParser)
+        .parse((response, callback) => {
+          const chunks: Buffer[] = []
+          response.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)))
+          response.on('end', () => callback(null, Buffer.concat(chunks)))
+        })
       expect(downloaded.status).toBe(200)
       expect(readZip(downloaded.body as Buffer)).toHaveLength(3)
     },
@@ -1121,7 +1131,11 @@ describe('durable printer archive jobs', () => {
           )}`,
         )
         .buffer(true)
-        .parse(binaryParser)
+        .parse((response, callback) => {
+          const chunks: Buffer[] = []
+          response.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)))
+          response.on('end', () => callback(null, Buffer.concat(chunks)))
+        })
       expect(downloaded.status).toBe(200)
       expect(readZip(downloaded.body as Buffer)).toHaveLength(3)
     },
