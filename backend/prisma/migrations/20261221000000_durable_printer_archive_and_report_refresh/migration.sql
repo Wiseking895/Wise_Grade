@@ -1,4 +1,4 @@
-﻿-- Additive migration: durable printer archive jobs, central stale-report
+-- Additive migration: durable printer archive jobs, central stale-report
 -- refresh tasks, and released artifact pointer for refreshed versions.
 -- NOT applied to production by this change.
 
