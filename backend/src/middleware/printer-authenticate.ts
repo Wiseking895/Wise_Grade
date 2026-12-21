@@ -6,6 +6,7 @@ import {
   parseCookies,
   PRINTER_SESSION_COOKIE_NAME,
 } from '../lib/cookies.js'
+import { withTiming } from '../lib/timing.js'
 import type {
   PrinterAccessRepository,
   PrinterSessionContext,
@@ -45,7 +46,9 @@ export async function resolvePrinterAuth(
     throw new HttpError(401, 'Authentication required', undefined, 'auth_missing')
   }
 
-  const session = await repository.findSessionByTokenHash(hashToken(token))
+  const session = await withTiming('auth.printer_session_lookup', () =>
+    repository.findSessionByTokenHash(hashToken(token)),
+  )
 
   if (!session) {
     throw printerSessionError()
@@ -72,7 +75,9 @@ export async function resolvePrinterAuth(
   // invocation, but a persistence failure must never fail a valid printer
   // request.
   try {
-    await repository.touchSession(session.sessionId)
+    await withTiming('auth.printer_touch_session', () =>
+      repository.touchSession(session.sessionId),
+    )
   } catch {
     // Best-effort activity tracking; printer authentication already succeeded.
   }

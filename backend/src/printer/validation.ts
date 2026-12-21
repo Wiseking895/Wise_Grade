@@ -35,5 +35,6 @@ export const printerCollectionQuerySchema = z
 export const printerArchiveJobCreateSchema = z
   .object({
     classId: uuid.optional().nullable(),
+    jobType: z.enum(['BULK_ZIP_DOWNLOAD', 'BULK_PRINT']).optional(),
   })
   .strict()

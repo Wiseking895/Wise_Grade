@@ -106,6 +106,7 @@ import {
 import { createPlatformOperationsRouter } from './platform/operations-routes.js'
 import { createRequireReauth } from './platform/reauth.js'
 import { env } from './config/env.js'
+import { requestTimingMiddleware } from './lib/timing.js'
 import {
   createEmailOutboxRouter,
   createPlatformEmailRouter,
@@ -252,6 +253,33 @@ export function createApp(options: AppOptions = {}): Express {
       reports: reportService,
       storage: reportStorage,
       audit: (entry) => printerAccessRepository.recordAudit(entry),
+      authorizeRequester: async (job) => {
+        if (job.requesterKind === 'SCHOOL_ADMIN') {
+          return true
+        }
+
+        if (!job.grantId) {
+          return false
+        }
+
+        const grant = await printerAccessRepository.findGrant(
+          job.schoolId,
+          job.grantId,
+        )
+
+        if (!grant || grant.revokedAt) {
+          return false
+        }
+
+        if (grant.expiresAt.getTime() <= Date.now()) {
+          return false
+        }
+
+        return (
+          grant.academicYearId === job.academicYearId &&
+          grant.academicTermId === job.academicTermId
+        )
+      },
       ...(options.reportRepository
         ? {}
         : {
@@ -409,6 +437,10 @@ export function createApp(options: AppOptions = {}): Express {
   // without allowing a client to spoof the header through a chain of proxies.
   app.set('trust proxy', 1)
 
+  // Request timing context runs before every other middleware so auth, body
+  // parsing, database work, storage streaming and responses all appear in one
+  // Server-Timing header and structured log line.
+  app.use(requestTimingMiddleware())
   app.use(helmet())
   // CORS must run before every route, body parser and error handler so that
   // both preflight and actual responses carry the correct headers. Allowed
@@ -434,6 +466,7 @@ export function createApp(options: AppOptions = {}): Express {
       // filename from Content-Disposition.
       exposedHeaders: [
         'Content-Disposition',
+        'Server-Timing',
         'X-Report-File-Name',
         'X-Report-Included-Count',
         'X-Report-Excluded-Count',
@@ -546,6 +579,10 @@ export function createApp(options: AppOptions = {}): Express {
       reportWorkflowService,
       reportRecoveryService,
       reportRefreshService,
+      {
+        archiveService: printerArchiveService,
+        archiveStorage: reportStorage,
+      },
     ),
   )
   app.use(

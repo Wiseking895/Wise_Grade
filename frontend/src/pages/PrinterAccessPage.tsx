@@ -32,16 +32,19 @@ import {
 import { formatDateTime } from '../lib/format'
 import {
   createPrinterArchiveJob,
+  createPrinterPrintJob,
   downloadPrinterArchiveJob,
+  downloadPrinterPrintJob,
   enterPrinterAccessCode,
-  fetchPrinterPrint,
   getPrinterArchiveJob,
   getPrinterClasses,
   getPrinterPlan,
+  getPrinterPrintJob,
   getPrinterSession,
   logoutPrinter,
   printerLogoSrc,
   retryPrinterArchiveJob,
+  retryPrinterPrintJob,
 } from '../printer/api'
 import type {
   PrinterArchiveJob,
@@ -51,6 +54,11 @@ import type {
 } from '../printer/types'
 
 type PortalState = 'checking' | 'code' | 'active'
+
+const PRINT_JOB_STORAGE_KEY = 'gradely.printer.print.job'
+const ARCHIVE_JOB_STORAGE_KEY = 'gradely.printer.archive.job'
+const PENDING_STATUSES = ['PREPARING', 'COLLECTING', 'COMPRESSING']
+const POLL_INTERVAL_MS = 1800
 
 const DENIED_FALLBACK =
   'This access code is invalid, has expired, or has been revoked'
@@ -71,6 +79,54 @@ function planSummary(plan: PrinterPlan | null): string {
     plan.excluded.length > 0 ? ` · ${plan.excluded.length} excluded` : ''
 
   return included + excluded
+}
+
+function jobPending(job: PrinterArchiveJob | null): boolean {
+  return job !== null && PENDING_STATUSES.includes(job.status)
+}
+
+function readStoredJobId(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function writeStoredJobId(key: string, jobId: string | null): void {
+  try {
+    if (jobId) {
+      window.localStorage.setItem(key, jobId)
+    } else {
+      window.localStorage.removeItem(key)
+    }
+  } catch {
+    // Storage can be unavailable in privacy modes; polling state still works.
+  }
+}
+
+function jobTone(
+  status: PrinterArchiveJob['status'],
+): 'neutral' | 'success' | 'warning' | 'info' {
+  if (status === 'READY') return 'success'
+  if (status === 'FAILED' || status === 'EXPIRED') return 'warning'
+  if (status === 'DOWNLOADING') return 'neutral'
+  return 'info'
+}
+
+function jobStatusLabel(job: PrinterArchiveJob): string {
+  switch (job.status) {
+    case 'READY':
+      return 'Ready'
+    case 'DOWNLOADING':
+      return 'Downloading'
+    case 'FAILED':
+      return 'Failed'
+    case 'EXPIRED':
+      return 'Expired'
+    default:
+      return `${job.progress}%`
+  }
 }
 
 /**
@@ -99,24 +155,30 @@ export default function PrinterAccessPage() {
 
   const [printBusy, setPrintBusy] = useState(false)
   const [downloadBusy, setDownloadBusy] = useState(false)
+  const [printJob, setPrintJob] = useState<PrinterArchiveJob | null>(null)
   const [archiveJob, setArchiveJob] = useState<PrinterArchiveJob | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [actionNotice, setActionNotice] = useState<string | null>(null)
   const [logoutBusy, setLogoutBusy] = useState(false)
   const [logoFailed, setLogoFailed] = useState(false)
 
-  const archiveJobPending =
-    archiveJob !== null &&
-    ['PREPARING', 'COLLECTING', 'COMPRESSING'].includes(archiveJob.status)
+  const printJobPending = jobPending(printJob)
+  const archiveJobPending = jobPending(archiveJob)
+
+  const clearPrintJob = useCallback(() => {
+    setPrintJob(null)
+    writeStoredJobId(PRINT_JOB_STORAGE_KEY, null)
+  }, [])
 
   const clearArchiveJob = useCallback(() => {
     setArchiveJob(null)
-    try {
-      window.sessionStorage.removeItem('gradely.printer.archive.job')
-    } catch {
-      // Storage can be unavailable in privacy modes; polling state still works.
-    }
+    writeStoredJobId(ARCHIVE_JOB_STORAGE_KEY, null)
   }, [])
+
+  const clearJobs = useCallback(() => {
+    clearPrintJob()
+    clearArchiveJob()
+  }, [clearPrintJob, clearArchiveJob])
 
   const resetWorkspace = useCallback(() => {
     setSession(null)
@@ -127,9 +189,22 @@ export default function PrinterAccessPage() {
     setActionError(null)
     setActionNotice(null)
     setLogoFailed(false)
-    clearArchiveJob()
+    clearJobs()
     setPortalState('code')
-  }, [clearArchiveJob])
+  }, [clearJobs])
+
+  const handlePrinterError = useCallback(
+    (cause: unknown, fallback: string) => {
+      if (cause instanceof ApiError && cause.status === 401) {
+        resetWorkspace()
+        setFormError(DENIED_FALLBACK)
+        return
+      }
+
+      setActionError(cause instanceof Error ? cause.message : fallback)
+    },
+    [resetWorkspace],
+  )
 
   // Restore an existing printer session on load. A missing or expired session
   // simply shows the code form; it is not an error the printer needs to see.
@@ -223,20 +298,45 @@ export default function PrinterAccessPage() {
     }
   }, [portalState, session, classId, planRefreshKey, resetWorkspace])
 
-  // Restore a persisted archive job after a reload so a closable browser tab
-  // can reconnect to the same server-side packaging job.
+  // Restore persisted jobs after a reload or browser reopen so a closed tab
+  // can reconnect to the same server-side print/ZIP job.
+  useEffect(() => {
+    if (portalState !== 'active' || !session || printJob) {
+      return
+    }
+
+    const storedId = readStoredJobId(PRINT_JOB_STORAGE_KEY)
+
+    if (!storedId) return
+
+    let cancelled = false
+
+    void (async () => {
+      try {
+        const response = await getPrinterPrintJob(storedId)
+        if (!cancelled) setPrintJob(response.job)
+      } catch (cause) {
+        if (
+          !cancelled &&
+          cause instanceof ApiError &&
+          (cause.status === 404 || cause.status === 410)
+        ) {
+          clearPrintJob()
+        }
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [portalState, session, printJob, clearPrintJob])
+
   useEffect(() => {
     if (portalState !== 'active' || !session || archiveJob) {
       return
     }
 
-    let storedId: string | null = null
-
-    try {
-      storedId = window.sessionStorage.getItem('gradely.printer.archive.job')
-    } catch {
-      storedId = null
-    }
+    const storedId = readStoredJobId(ARCHIVE_JOB_STORAGE_KEY)
 
     if (!storedId) return
 
@@ -246,8 +346,14 @@ export default function PrinterAccessPage() {
       try {
         const response = await getPrinterArchiveJob(storedId)
         if (!cancelled) setArchiveJob(response.job)
-      } catch {
-        if (!cancelled) clearArchiveJob()
+      } catch (cause) {
+        if (
+          !cancelled &&
+          cause instanceof ApiError &&
+          (cause.status === 404 || cause.status === 410)
+        ) {
+          clearArchiveJob()
+        }
       }
     })()
 
@@ -256,13 +362,68 @@ export default function PrinterAccessPage() {
     }
   }, [portalState, session, archiveJob, clearArchiveJob])
 
-  // Poll only persisted server progress while the durable job is active.
+  // Poll only persisted server progress while each durable job is active.
+  useEffect(() => {
+    if (portalState !== 'active' || !session || !printJobPending || !printJob) {
+      return
+    }
+
+    let cancelled = false
+    const jobId = printJob.id
+
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const response = await getPrinterPrintJob(jobId)
+          if (!cancelled) {
+            setPrintJob((current) =>
+              current?.id === jobId ? response.job : current,
+            )
+          }
+        } catch (cause) {
+          if (cancelled) return
+          if (cause instanceof ApiError && cause.status === 401) {
+            resetWorkspace()
+            setFormError(DENIED_FALLBACK)
+            return
+          }
+          if (
+            cause instanceof ApiError &&
+            (cause.status === 404 || cause.status === 410)
+          ) {
+            clearPrintJob()
+            return
+          }
+          setActionError(
+            cause instanceof Error
+              ? cause.message
+              : 'Could not check print job progress.',
+          )
+          // Keep the poll loop alive after a transient status error.
+          setPrintJob((current) => (current ? { ...current } : current))
+        }
+      })()
+    }, POLL_INTERVAL_MS)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [
+    portalState,
+    session,
+    printJob,
+    printJobPending,
+    resetWorkspace,
+    clearPrintJob,
+  ])
+
   useEffect(() => {
     if (
       portalState !== 'active' ||
       !session ||
-      !archiveJob ||
-      !['PREPARING', 'COLLECTING', 'COMPRESSING'].includes(archiveJob.status)
+      !archiveJobPending ||
+      !archiveJob
     ) {
       return
     }
@@ -274,7 +435,11 @@ export default function PrinterAccessPage() {
       void (async () => {
         try {
           const response = await getPrinterArchiveJob(jobId)
-          if (!cancelled) setArchiveJob(response.job)
+          if (!cancelled) {
+            setArchiveJob((current) =>
+              current?.id === jobId ? response.job : current,
+            )
+          }
         } catch (cause) {
           if (cancelled) return
           if (cause instanceof ApiError && cause.status === 401) {
@@ -282,7 +447,10 @@ export default function PrinterAccessPage() {
             setFormError(DENIED_FALLBACK)
             return
           }
-          if (cause instanceof ApiError && cause.status === 404) {
+          if (
+            cause instanceof ApiError &&
+            (cause.status === 404 || cause.status === 410)
+          ) {
             clearArchiveJob()
             return
           }
@@ -291,15 +459,23 @@ export default function PrinterAccessPage() {
               ? cause.message
               : 'Could not check archive progress.',
           )
+          setArchiveJob((current) => (current ? { ...current } : current))
         }
       })()
-    }, 1500)
+    }, POLL_INTERVAL_MS)
 
     return () => {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [portalState, session, archiveJob, resetWorkspace, clearArchiveJob])
+  }, [
+    portalState,
+    session,
+    archiveJob,
+    archiveJobPending,
+    resetWorkspace,
+    clearArchiveJob,
+  ])
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -344,106 +520,217 @@ export default function PrinterAccessPage() {
     }
   }
 
-  async function handlePrint() {
-    if (printBusy || !session) return
+  function persistPrintJob(job: PrinterArchiveJob | null) {
+    setPrintJob(job)
+    writeStoredJobId(PRINT_JOB_STORAGE_KEY, job?.id ?? null)
+  }
 
-    // Open the tab inside the click gesture so popup blockers allow it, then
-    // fetch the combined PDF and load it into that tab.
-    const printWindow = openPrintWindow()
+  function persistArchiveJob(job: PrinterArchiveJob | null) {
+    setArchiveJob(job)
+    writeStoredJobId(ARCHIVE_JOB_STORAGE_KEY, job?.id ?? null)
+  }
+
+  async function fetchPrinterPrint(job: PrinterArchiveJob) {
+    let current = job
+
+    if (!current.downloadToken) {
+      const fresh = await getPrinterPrintJob(current.id)
+      persistPrintJob(fresh.job)
+      current = fresh.job
+
+      if (!current.downloadToken) {
+        throw new Error('The print file is not ready yet. Try again shortly.')
+      }
+    }
+
+    let bundle
+
+    try {
+      bundle = await downloadPrinterPrintJob(current.id, current.downloadToken)
+    } catch (cause) {
+      if (!(cause instanceof ApiError) || cause.status !== 403) {
+        throw cause
+      }
+
+      // A download link can expire while a tab stays open. Refresh the status
+      // (which issues a new time-limited token) and retry once.
+      const fresh = await getPrinterPrintJob(current.id)
+      persistPrintJob(fresh.job)
+
+      if (!fresh.job.downloadToken) {
+        throw cause
+      }
+
+      bundle = await downloadPrinterPrintJob(
+        fresh.job.id,
+        fresh.job.downloadToken,
+      )
+    }
+
+    try {
+      const refreshed = await getPrinterPrintJob(current.id)
+      persistPrintJob(refreshed.job)
+    } catch {
+      // The download itself succeeded; a transient status refresh is harmless.
+    }
+
+    return bundle
+  }
+
+  async function fetchArchive(job: PrinterArchiveJob) {
+    let current = job
+
+    if (!current.downloadToken) {
+      const fresh = await getPrinterArchiveJob(current.id)
+      persistArchiveJob(fresh.job)
+      current = fresh.job
+
+      if (!current.downloadToken) {
+        throw new Error('The archive download link is not ready. Try again.')
+      }
+    }
+
+    let bundle
+
+    try {
+      bundle = await downloadPrinterArchiveJob(
+        current.id,
+        current.downloadToken,
+      )
+    } catch (cause) {
+      if (!(cause instanceof ApiError) || cause.status !== 403) {
+        throw cause
+      }
+
+      const fresh = await getPrinterArchiveJob(current.id)
+      persistArchiveJob(fresh.job)
+
+      if (!fresh.job.downloadToken) {
+        throw cause
+      }
+
+      bundle = await downloadPrinterArchiveJob(
+        fresh.job.id,
+        fresh.job.downloadToken,
+      )
+    }
+
+    try {
+      const refreshed = await getPrinterArchiveJob(current.id)
+      persistArchiveJob(refreshed.job)
+    } catch {
+      // The download itself succeeded; a transient status refresh is harmless.
+    }
+
+    return bundle
+  }
+
+  async function handlePrint() {
+    if (printBusy || !session || printJobPending) return
+
+    setActionError(null)
+    setActionNotice(null)
+
+    // A failed job is retried in place. Its next pass is processed by the
+    // protected worker, not by this browser request.
+    if (printJob?.status === 'FAILED') {
+      try {
+        setPrintBusy(true)
+        const response = await retryPrinterPrintJob(printJob.id)
+        persistPrintJob(response.job)
+        setActionNotice(
+          `${response.job.stage}. The combined PDF is being prepared again.`,
+        )
+      } catch (cause) {
+        handlePrinterError(
+          cause,
+          'Could not retry the combined print job.',
+        )
+      } finally {
+        setPrintBusy(false)
+      }
+      return
+    }
+
+    // The print tab must open inside the click gesture. The durable job has
+    // already prepared the PDF, so this only downloads and displays it.
+    if (printJob?.ready && printJob.status !== 'EXPIRED') {
+      const printWindow = openPrintWindow()
+
+      try {
+        setPrintBusy(true)
+        const bundle = await fetchPrinterPrint(printJob)
+        const opened = openBlobForPrint(bundle.blob, printWindow)
+
+        if (!opened) {
+          setActionError('Allow pop-ups to open the reports for printing.')
+          return
+        }
+
+        const parts = [
+          `Opened ${bundle.includedCount ?? 'all'} report${
+            bundle.includedCount === 1 ? '' : 's'
+          } in one print view`,
+        ]
+
+        if (bundle.excludedCount > 0) {
+          parts.push(`${bundle.excludedCount} excluded`)
+        }
+
+        setActionNotice(
+          `${parts.join(' · ')}. Each pupil starts on a new page.`,
+        )
+      } catch (cause) {
+        if (printWindow && !printWindow.closed) {
+          printWindow.close()
+        }
+        handlePrinterError(
+          cause,
+          'Could not open the combined reports for printing.',
+        )
+      } finally {
+        setPrintBusy(false)
+      }
+      return
+    }
 
     try {
       setPrintBusy(true)
-      setActionError(null)
-      setActionNotice(null)
-      const bundle = await fetchPrinterPrint(classId || undefined)
-      const opened = openBlobForPrint(bundle.blob, printWindow)
+      const response = await createPrinterPrintJob(classId || undefined)
+      persistPrintJob(response.job)
 
-      if (!opened) {
-        setActionError('Allow pop-ups to open the reports for printing.')
+      if (response.job.ready) {
+        setActionNotice(
+          'The combined PDF is ready. Choose Print Ready Reports to open it.',
+        )
         return
       }
 
-      const parts = [
-        `Opened ${bundle.includedCount ?? 'all'} report${
-          bundle.includedCount === 1 ? '' : 's'
-        } in one print view`,
-      ]
-
-      if (bundle.excludedCount > 0) {
-        parts.push(`${bundle.excludedCount} excluded`)
-      }
-
-      setActionNotice(`${parts.join(' · ')}. Each pupil starts on a new page.`)
+      setActionNotice(
+        `${response.job.stage}. You can close this page and return later; progress is saved for this printer session.`,
+      )
     } catch (cause) {
-      if (cause instanceof ApiError && cause.status === 401) {
-        resetWorkspace()
-        setFormError(DENIED_FALLBACK)
-        return
-      }
-      setActionError(
-        cause instanceof Error
-          ? cause.message
-          : 'Could not prepare the reports for printing.',
+      handlePrinterError(
+        cause,
+        'Could not queue the reports for printing.',
       )
     } finally {
       setPrintBusy(false)
     }
   }
 
-  function persistArchiveJob(job: PrinterArchiveJob | null) {
-    setArchiveJob(job)
-    try {
-      if (job) {
-        window.sessionStorage.setItem('gradely.printer.archive.job', job.id)
-      } else {
-        window.sessionStorage.removeItem('gradely.printer.archive.job')
-      }
-    } catch {
-      // Ignore storage failures; the in-memory job still drives polling.
-    }
-  }
-
-  function handleDownloadError(cause: unknown) {
-    if (cause instanceof ApiError && cause.status === 401) {
-      resetWorkspace()
-      setFormError(DENIED_FALLBACK)
-      return
-    }
-    setActionError(
-      cause instanceof Error
-        ? cause.message
-        : 'Could not prepare the report archive.',
-    )
-  }
-
-  async function downloadCompletedJob(job: PrinterArchiveJob) {
-    if (!job.downloadToken) {
-      const fresh = await getPrinterArchiveJob(job.id)
-      setArchiveJob(fresh.job)
-      if (!fresh.job.downloadToken) {
-        throw new Error('The archive download link is not ready. Try again.')
-      }
-      job = fresh.job
-    }
-
-    const bundle = await downloadPrinterArchiveJob(job.id, job.downloadToken!)
+  async function downloadCompletedArchive(job: PrinterArchiveJob) {
+    const bundle = await fetchArchive(job)
     downloadBlob(bundle.blob, bundle.fileName ?? job.fileName)
     setActionNotice(
       `Downloaded ${bundle.includedCount ?? job.includedCount} report${
         (bundle.includedCount ?? job.includedCount) === 1 ? '' : 's'
       } as a ZIP of individual PDFs.`,
     )
-
-    try {
-      const refreshed = await getPrinterArchiveJob(job.id)
-      setArchiveJob(refreshed.job)
-    } catch {
-      // The download itself succeeded; a transient status refresh is harmless.
-    }
   }
 
   async function handleDownload() {
-    if (downloadBusy || !session) return
+    if (downloadBusy || !session || archiveJobPending) return
 
     try {
       setDownloadBusy(true)
@@ -451,15 +738,12 @@ export default function PrinterAccessPage() {
       setActionNotice(null)
 
       if (archiveJob?.ready && archiveJob.status !== 'EXPIRED') {
-        await downloadCompletedJob(archiveJob)
+        await downloadCompletedArchive(archiveJob)
         return
       }
 
-      if (archiveJob && archiveJobPending) {
-        return
-      }
-
-      // Expired jobs are replaced by a fresh creation; failed jobs use Retry.
+      // Failed jobs use the explicit Retry action; expired jobs are replaced
+      // by a fresh creation below.
       if (archiveJob?.status === 'FAILED') {
         return
       }
@@ -468,7 +752,7 @@ export default function PrinterAccessPage() {
       persistArchiveJob(response.job)
 
       if (response.job.ready && response.job.downloadToken) {
-        await downloadCompletedJob(response.job)
+        await downloadCompletedArchive(response.job)
         return
       }
 
@@ -476,7 +760,7 @@ export default function PrinterAccessPage() {
         `${response.job.stage}. You can close this page and return later; progress is saved for this printer session.`,
       )
     } catch (cause) {
-      handleDownloadError(cause)
+      handlePrinterError(cause, 'Could not queue the report archive.')
     } finally {
       setDownloadBusy(false)
     }
@@ -491,15 +775,17 @@ export default function PrinterAccessPage() {
       setActionNotice(null)
       const response = await retryPrinterArchiveJob(archiveJob.id)
       persistArchiveJob(response.job)
+
       if (response.job.ready && response.job.downloadToken) {
-        await downloadCompletedJob(response.job)
+        await downloadCompletedArchive(response.job)
         return
       }
+
       setActionNotice(
         `${response.job.stage}. The archive is being prepared again.`,
       )
     } catch (cause) {
-      handleDownloadError(cause)
+      handlePrinterError(cause, 'Could not retry the report archive.')
     } finally {
       setDownloadBusy(false)
     }
@@ -581,6 +867,22 @@ export default function PrinterAccessPage() {
   const showLogo = !logoFailed && session.school.id
   const canAct = plan !== null && plan.included.length > 0 && !planLoading
 
+  const printButtonLabel = printJobPending
+    ? (printJob?.stage ?? 'Preparing print job')
+    : printJob?.status === 'FAILED'
+      ? 'Retry Print Job'
+      : printJob?.ready
+        ? 'Print Ready Reports'
+        : 'Print All Reports'
+
+  const archiveButtonLabel = archiveJobPending
+    ? (archiveJob?.stage ?? 'Preparing archive')
+    : archiveJob?.status === 'FAILED'
+      ? 'Retry Archive'
+      : archiveJob?.ready
+        ? 'Download Ready ZIP'
+        : 'Download ZIP'
+
   return (
     <div className="min-h-screen bg-gradely-light">
       <header className="border-b border-slate-200 bg-gradely-white">
@@ -659,7 +961,7 @@ export default function PrinterAccessPage() {
                 value={classId}
                 onChange={(event) => {
                   setClassId(event.target.value)
-                  clearArchiveJob()
+                  clearJobs()
                   setActionError(null)
                   setActionNotice(null)
                 }}
@@ -730,11 +1032,11 @@ export default function PrinterAccessPage() {
           <div className="mt-5 flex flex-wrap gap-2 border-t border-slate-200 pt-4">
             <Button
               onClick={() => void handlePrint()}
-              loading={printBusy}
-              disabled={!canAct}
+              loading={printBusy || printJobPending}
+              disabled={!canAct || printJobPending}
             >
               <Printer aria-hidden="true" className="size-4" />
-              Print All Reports
+              {printButtonLabel}
             </Button>
             <Button
               variant="secondary"
@@ -749,15 +1051,49 @@ export default function PrinterAccessPage() {
               disabled={!canAct || archiveJobPending}
             >
               <Download aria-hidden="true" className="size-4" />
-              {archiveJobPending
-                ? archiveJob?.stage ?? 'Preparing archive'
-                : archiveJob?.status === 'FAILED'
-                  ? 'Retry Archive'
-                  : archiveJob?.ready
-                    ? 'Download Ready ZIP'
-                    : 'Download ZIP'}
+              {archiveButtonLabel}
             </Button>
           </div>
+
+          {printJob ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-sm font-bold text-gradely-text">
+                  Combined print PDF
+                </p>
+                <Badge tone={jobTone(printJob.status)}>
+                  {jobStatusLabel(printJob)}
+                </Badge>
+              </div>
+              {printJob.status !== 'FAILED' &&
+              printJob.status !== 'EXPIRED' ? (
+                <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                  <div
+                    className="h-full rounded-full bg-gradely-blue transition-all"
+                    style={{ width: `${printJob.progress}%` }}
+                  />
+                </div>
+              ) : null}
+              <p className="mt-2 text-xs text-gradely-muted">
+                {printJob.completedEntries} of {printJob.totalEntries} report
+                {printJob.totalEntries === 1 ? '' : 's'} ready
+                {printJob.excludedCount > 0
+                  ? `, ${printJob.excludedCount} excluded`
+                  : ''}
+                . File {printJob.fileName} expires{' '}
+                {formatDateTime(printJob.expiresAt)}.
+              </p>
+              {printJob.error ? (
+                <p className="mt-2 text-xs font-semibold text-red-700">
+                  {printJob.error}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
 
           {archiveJob ? (
             <div
@@ -767,27 +1103,10 @@ export default function PrinterAccessPage() {
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-sm font-bold text-gradely-text">
-                  {archiveJob.stage}
+                  ZIP archive
                 </p>
-                <Badge
-                  tone={
-                    archiveJob.status === 'READY'
-                      ? 'success'
-                      : archiveJob.status === 'FAILED' ||
-                          archiveJob.status === 'EXPIRED'
-                        ? 'warning'
-                        : 'info'
-                  }
-                >
-                  {archiveJob.status === 'READY'
-                    ? 'Ready'
-                    : archiveJob.status === 'FAILED'
-                      ? 'Failed'
-                      : archiveJob.status === 'EXPIRED'
-                        ? 'Expired'
-                        : archiveJob.status === 'DOWNLOADING'
-                          ? 'Downloading'
-                          : `${archiveJob.progress}%`}
+                <Badge tone={jobTone(archiveJob.status)}>
+                  {jobStatusLabel(archiveJob)}
                 </Badge>
               </div>
               {archiveJob.status !== 'FAILED' &&

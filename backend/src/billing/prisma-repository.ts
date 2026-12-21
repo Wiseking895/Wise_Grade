@@ -307,20 +307,21 @@ async function loadInvoiceDetail(
     return null
   }
 
-  const [pupils, lines, payments] = await Promise.all([
-    tx.invoicePupil.findMany({
-      where: { invoiceId: row.id },
-      orderBy: [{ pupilName: 'asc' }],
-    }),
-    tx.invoiceLine.findMany({
-      where: { invoiceId: row.id },
-      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
-    }),
-    tx.payment.findMany({
-      where: { invoiceId: row.id },
-      orderBy: [{ submittedAt: 'desc' }],
-    }),
-  ])
+  // Interactive transactions check out a single pg client. Queries must run
+  // sequentially on that client; Promise.all would overlap them and trigger
+  // pg's "client is already executing a query" warning.
+  const pupils = await tx.invoicePupil.findMany({
+    where: { invoiceId: row.id },
+    orderBy: [{ pupilName: 'asc' }],
+  })
+  const lines = await tx.invoiceLine.findMany({
+    where: { invoiceId: row.id },
+    orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+  })
+  const payments = await tx.payment.findMany({
+    where: { invoiceId: row.id },
+    orderBy: [{ submittedAt: 'desc' }],
+  })
 
   return {
     invoice: mapInvoice(row),
@@ -578,24 +579,24 @@ export function createPrismaBillingRepository(): BillingRepository {
       const prisma = getPrismaClient()
 
       return prisma.$transaction(async (tx) => {
-        const [school, year, term] = await Promise.all([
-          tx.school.findUnique({
-            where: { id: input.schoolId },
-            select: { id: true, name: true, isActive: true },
-          }),
-          tx.academicYear.findFirst({
-            where: { id: input.academicYearId, schoolId: input.schoolId },
-            select: { id: true, name: true },
-          }),
-          tx.academicTerm.findFirst({
-            where: {
-              id: input.academicTermId,
-              schoolId: input.schoolId,
-              academicYearId: input.academicYearId,
-            },
-            select: { id: true, name: true, sequence: true },
-          }),
-        ])
+        // Interactive transaction queries execute on one checked-out client
+        // and must be issued sequentially.
+        const school = await tx.school.findUnique({
+          where: { id: input.schoolId },
+          select: { id: true, name: true, isActive: true },
+        })
+        const year = await tx.academicYear.findFirst({
+          where: { id: input.academicYearId, schoolId: input.schoolId },
+          select: { id: true, name: true },
+        })
+        const term = await tx.academicTerm.findFirst({
+          where: {
+            id: input.academicTermId,
+            schoolId: input.schoolId,
+            academicYearId: input.academicYearId,
+          },
+          select: { id: true, name: true, sequence: true },
+        })
 
         if (!school || !school.isActive) {
           throw new HttpError(404, 'School not found')

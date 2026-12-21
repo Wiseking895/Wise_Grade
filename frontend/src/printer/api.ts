@@ -144,6 +144,36 @@ export function downloadPrinterArchiveJob(
   )
 }
 
+export function createPrinterPrintJob(classId?: string) {
+  return apiRequest<{ job: PrinterArchiveJob }>(
+    '/api/printer/reports/print/jobs',
+    { method: 'POST', body: { classId: classId || null } },
+  )
+}
+
+export function getPrinterPrintJob(jobId: string) {
+  return apiRequest<{ job: PrinterArchiveJob }>(
+    `/api/printer/reports/print/jobs/${encodeURIComponent(jobId)}`,
+  )
+}
+
+export function retryPrinterPrintJob(jobId: string) {
+  return apiRequest<{ job: PrinterArchiveJob }>(
+    `/api/printer/reports/print/jobs/${encodeURIComponent(jobId)}/retry`,
+    { method: 'POST', body: {} },
+  )
+}
+
+export function downloadPrinterPrintJob(
+  jobId: string,
+  token: string,
+): Promise<ReportBundle> {
+  return fetchReportBundle(
+    `/api/printer/reports/print/jobs/${encodeURIComponent(jobId)}/download${queryString({ token })}`,
+    'application/pdf',
+  )
+}
+
 /**
  * The logo is served through the authenticated printer session. The browser
  * must send the printer cookie, so callers render it with

@@ -2,7 +2,18 @@ import type {
   PrinterArchiveJobPatch,
   PrinterArchiveJobRecord,
   PrinterArchiveRepository,
+  PrinterArchiveScopeInput,
 } from './archive-repository.js'
+
+const ACTIVE_STATUSES = [
+  'PREPARING',
+  'COLLECTING',
+  'COMPRESSING',
+  'READY',
+  'DOWNLOADING',
+] as const
+
+const RUNNABLE_STATUSES = ['PREPARING', 'COLLECTING', 'COMPRESSING'] as const
 
 function clone(job: PrinterArchiveJobRecord): PrinterArchiveJobRecord {
   return {
@@ -10,12 +21,41 @@ function clone(job: PrinterArchiveJobRecord): PrinterArchiveJobRecord {
     manifest: {
       entries: job.manifest.entries.map((entry) => ({ ...entry })),
       excluded: job.manifest.excluded.map((entry) => ({ ...entry })),
+      ...(job.manifest.assembly
+        ? { assembly: { ...job.manifest.assembly } }
+        : {}),
     },
   }
 }
 
+function scopeMatches(
+  job: PrinterArchiveJobRecord,
+  input: PrinterArchiveScopeInput,
+): boolean {
+  const requesterKind = input.requesterKind ?? 'PRINTER_GRANT'
+  const jobType = input.jobType ?? 'BULK_ZIP_DOWNLOAD'
+
+  if (
+    job.schoolId !== input.schoolId ||
+    job.scopeKey !== input.scopeKey ||
+    job.jobType !== jobType ||
+    job.requesterKind !== requesterKind
+  ) {
+    return false
+  }
+
+  if (requesterKind === 'SCHOOL_ADMIN') {
+    return (
+      input.requesterUserId != null &&
+      job.requesterUserId === input.requesterUserId
+    )
+  }
+
+  return input.grantId != null && job.grantId === input.grantId
+}
+
 /**
- * In-memory archive job repository used by tests and explicit memory-mode
+ * In-memory bulk job repository used by tests and explicit memory-mode
  * runtimes. Mirrors the Prisma contract, including lease claiming and
  * version-set scoping.
  */
@@ -26,41 +66,72 @@ export function createMemoryPrinterArchiveRepository(
 
   return {
     async create(input) {
+      const now = clock()
+      const requesterKind = input.requesterKind ?? 'PRINTER_GRANT'
+      const jobType = input.jobType ?? 'BULK_ZIP_DOWNLOAD'
       const active = [...jobs.values()].find(
         (existing) =>
-          existing.grantId === input.grantId &&
-          existing.scopeKey === input.scopeKey &&
+          scopeMatches(existing, {
+            schoolId: input.schoolId,
+            grantId: input.grantId,
+            requesterKind,
+            requesterUserId: input.requesterUserId ?? null,
+            scopeKey: input.scopeKey,
+            jobType,
+            now,
+          }) &&
           existing.versionSetHash === input.versionSetHash &&
-          ['PREPARING', 'COLLECTING', 'COMPRESSING', 'READY', 'DOWNLOADING'].includes(
-            existing.status,
-          ),
+          (ACTIVE_STATUSES as readonly string[]).includes(existing.status) &&
+          existing.expiresAt > now,
       )
 
       if (active) {
         return clone(active)
       }
 
-      const now = clock()
       const job: PrinterArchiveJobRecord = {
-        ...input,
+        id: input.id,
+        schoolId: input.schoolId,
+        grantId: input.grantId,
+        sessionId: input.sessionId,
+        jobType,
+        requesterKind,
+        requesterUserId: input.requesterUserId ?? null,
+        requesterMembershipId: input.requesterMembershipId ?? null,
+        academicYearId: input.academicYearId,
+        academicTermId: input.academicTermId,
+        classId: input.classId,
+        scopeKey: input.scopeKey,
+        status: 'PREPARING',
+        versionSetHash: input.versionSetHash,
         manifest: {
           entries: input.manifest.entries.map((entry) => ({ ...entry })),
           excluded: input.manifest.excluded.map((entry) => ({ ...entry })),
+          ...(input.manifest.assembly
+            ? { assembly: { ...input.manifest.assembly } }
+            : {}),
         },
-        status: 'PREPARING',
+        fileName: input.fileName,
+        totalEntries: input.totalEntries,
         completedEntries: 0,
         totalBytes: 0,
         completedBytes: 0,
+        includedCount: input.includedCount,
+        excludedCount: input.excludedCount,
         checksum: null,
         byteSize: null,
         objectKey: null,
         centralKey: null,
         error: null,
+        errorCategory: null,
+        failureCount: 0,
+        nextAttemptAt: null,
         attempts: 0,
         downloadTokenHash: null,
         downloadExpiresAt: null,
         workerLeaseUntil: null,
         workerOwner: null,
+        expiresAt: input.expiresAt,
         startedAt: null,
         completedAt: null,
         createdAt: now,
@@ -79,13 +150,9 @@ export function createMemoryPrinterArchiveRepository(
       const candidates = [...jobs.values()]
         .filter(
           (job) =>
-            job.schoolId === input.schoolId &&
-            job.grantId === input.grantId &&
-            job.scopeKey === input.scopeKey &&
+            scopeMatches(job, input) &&
             job.versionSetHash === input.versionSetHash &&
-            ['PREPARING', 'COLLECTING', 'COMPRESSING', 'READY', 'DOWNLOADING'].includes(
-              job.status,
-            ) &&
+            (ACTIVE_STATUSES as readonly string[]).includes(job.status) &&
             job.expiresAt > input.now,
         )
         .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
@@ -97,13 +164,9 @@ export function createMemoryPrinterArchiveRepository(
 
       for (const job of jobs.values()) {
         if (
-          job.schoolId === input.schoolId &&
-          job.grantId === input.grantId &&
-          job.scopeKey === input.scopeKey &&
+          scopeMatches(job, input) &&
           job.versionSetHash !== input.keepVersionSetHash &&
-          ['PREPARING', 'COLLECTING', 'COMPRESSING', 'READY', 'DOWNLOADING'].includes(
-            job.status,
-          )
+          (ACTIVE_STATUSES as readonly string[]).includes(job.status)
         ) {
           job.status = 'EXPIRED'
           job.updatedAt = input.now
@@ -126,8 +189,9 @@ export function createMemoryPrinterArchiveRepository(
 
       if (
         !job ||
-        !['PREPARING', 'COLLECTING', 'COMPRESSING'].includes(job.status) ||
-        (job.workerLeaseUntil !== null && job.workerLeaseUntil >= input.now)
+        !(RUNNABLE_STATUSES as readonly string[]).includes(job.status) ||
+        (job.workerLeaseUntil !== null && job.workerLeaseUntil >= input.now) ||
+        (job.nextAttemptAt !== null && job.nextAttemptAt > input.now)
       ) {
         return null
       }
@@ -146,7 +210,18 @@ export function createMemoryPrinterArchiveRepository(
         return null
       }
 
-      Object.assign(job, patch)
+      if (patch.manifest !== undefined) {
+        job.manifest = {
+          entries: patch.manifest.entries.map((entry) => ({ ...entry })),
+          excluded: patch.manifest.excluded.map((entry) => ({ ...entry })),
+          ...(patch.manifest.assembly
+            ? { assembly: { ...patch.manifest.assembly } }
+            : {}),
+        }
+      }
+
+      const { manifest: _manifest, ...rest } = patch
+      Object.assign(job, rest)
       job.updatedAt = clock()
       return clone(job)
     },
@@ -155,8 +230,9 @@ export function createMemoryPrinterArchiveRepository(
       return [...jobs.values()]
         .filter(
           (job) =>
-            ['PREPARING', 'COLLECTING', 'COMPRESSING'].includes(job.status) &&
+            (RUNNABLE_STATUSES as readonly string[]).includes(job.status) &&
             (job.workerLeaseUntil === null || job.workerLeaseUntil < now) &&
+            (job.nextAttemptAt === null || job.nextAttemptAt <= now) &&
             job.expiresAt > now,
         )
         .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())

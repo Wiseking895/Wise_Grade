@@ -171,6 +171,14 @@ export const reportCollectionQuerySchema = z
   })
   .strict()
 
+export const reportCollectionJobCreateSchema = z
+  .object({
+    academicTermId: uuid,
+    classId: uuid.optional().nullable(),
+    jobType: z.enum(['BULK_ZIP_DOWNLOAD', 'BULK_PRINT']).optional(),
+  })
+  .strict()
+
 export const reportRefreshQuerySchema = z
   .object({
     academicTermId: uuid.optional(),

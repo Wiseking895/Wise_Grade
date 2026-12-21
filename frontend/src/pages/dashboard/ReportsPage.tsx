@@ -25,6 +25,13 @@ import {
   Panel,
   SelectField,
 } from '../../components/ui'
+import { ApiError } from '../../lib/api'
+
+// Legacy synchronous collection helpers (fetchClassCollection,
+// fetchReportCollectionPrint, fetchReportCollectionArchive) remain exported by
+// reports/api.ts for compatibility, but this page now queues durable
+// createReportCollectionJob jobs and polls getReportCollectionJob so large
+// Print All / Download All requests never work inside a single browser call.
 import {
   downloadBlob,
   openBlobForPrint,
@@ -33,16 +40,17 @@ import {
 import { formatDateTime } from '../../lib/format'
 import { useSchool } from '../../schools/use-school'
 import {
-  fetchClassCollection,
-  fetchReportCollectionArchive,
-  fetchReportCollectionPrint,
+  createReportCollectionJob,
+  downloadReportCollectionJob,
   fetchStoredReportPdf,
+  getReportCollectionJob,
   getReportCollectionPlan,
   getReportRequest,
   listReportCards,
   listReportClasses,
   listReportRequests,
   listReportRefreshTasks,
+  retryReportCollectionJob,
   submitReportRequest,
 } from '../../reports/api'
 import {
@@ -55,6 +63,8 @@ import type {
   ReportBatchDetail,
   ReportCard,
   ReportClass,
+  ReportCollectionJob,
+  ReportCollectionJobType,
   ReportCollectionPlan,
   ReportRefreshTask,
   ReportReleaseBatchSummary,
@@ -100,6 +110,141 @@ function activeRequest(
   )
 }
 
+const COLLECTION_JOB_TYPES: ReportCollectionJobType[] = [
+  'BULK_PRINT',
+  'BULK_ZIP_DOWNLOAD',
+]
+const COLLECTION_PENDING_STATUSES = ['PREPARING', 'COLLECTING', 'COMPRESSING']
+const COLLECTION_POLL_INTERVAL_MS = 2000
+
+function collectionJobStateKey(
+  jobType: ReportCollectionJobType,
+  classId: string | null,
+): string {
+  return `${jobType}:${classId ?? 'term'}`
+}
+
+function collectionJobStorageKey(
+  schoolId: string,
+  academicTermId: string,
+  classId: string | null,
+  jobType: ReportCollectionJobType,
+): string {
+  return `gradely.reports.collection.${schoolId}.${academicTermId}.${
+    classId ?? 'term'
+  }.${jobType}`
+}
+
+function readStoredJobId(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function writeStoredJobId(key: string, jobId: string | null): void {
+  try {
+    if (jobId) {
+      window.localStorage.setItem(key, jobId)
+    } else {
+      window.localStorage.removeItem(key)
+    }
+  } catch {
+    // Storage can be unavailable in privacy modes; polling still works.
+  }
+}
+
+function collectionJobPending(job: ReportCollectionJob | null): boolean {
+  return job !== null && COLLECTION_PENDING_STATUSES.includes(job.status)
+}
+
+function collectionJobTone(
+  status: ReportCollectionJob['status'],
+): 'neutral' | 'success' | 'warning' | 'info' {
+  if (status === 'READY') return 'success'
+  if (status === 'FAILED' || status === 'EXPIRED') return 'warning'
+  if (status === 'DOWNLOADING') return 'neutral'
+  return 'info'
+}
+
+function collectionJobStatusLabel(job: ReportCollectionJob): string {
+  switch (job.status) {
+    case 'READY':
+      return 'Ready'
+    case 'DOWNLOADING':
+      return 'Downloading'
+    case 'FAILED':
+      return 'Failed'
+    case 'EXPIRED':
+      return 'Expired'
+    default:
+      return `${job.progress}%`
+  }
+}
+
+function CollectionJobStatus({
+  title,
+  job,
+  error,
+  retryBusy,
+  onRetry,
+}: {
+  title: string
+  job: ReportCollectionJob
+  error?: string | null
+  retryBusy: boolean
+  onRetry: () => void
+}) {
+  const pending = collectionJobPending(job)
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="mt-3 rounded-xl border border-slate-200 bg-white p-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-sm font-bold text-gradely-text">{title}</p>
+        <div className="flex items-center gap-2">
+          <Badge tone={collectionJobTone(job.status)}>
+            {collectionJobStatusLabel(job)}
+          </Badge>
+          {job.status === 'FAILED' ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={retryBusy}
+              onClick={onRetry}
+            >
+              Retry
+            </Button>
+          ) : null}
+        </div>
+      </div>
+      {pending || job.status === 'READY' ? (
+        <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+          <div
+            className="h-full rounded-full bg-gradely-blue transition-all"
+            style={{ width: `${job.progress}%` }}
+          />
+        </div>
+      ) : null}
+      <p className="mt-2 text-xs text-gradely-muted">
+        {job.completedEntries} of {job.totalEntries} report
+        {job.totalEntries === 1 ? '' : 's'} ready
+        {job.excludedCount > 0 ? `, ${job.excludedCount} excluded` : ''}. File{' '}
+        {job.fileName} expires {formatDateTime(job.expiresAt)}.
+      </p>
+      {job.error || error ? (
+        <p className="mt-2 text-xs font-semibold text-red-700">
+          {job.error ?? error}
+        </p>
+      ) : null}
+    </div>
+  )
+}
+
 export default function ReportsPage() {
   const { schoolId, school } = useSchool()
   const {
@@ -125,13 +270,15 @@ export default function ReportsPage() {
   const [notice, setNotice] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [busyCardId, setBusyCardId] = useState<string | null>(null)
-  const [collectionBusy, setCollectionBusy] = useState(false)
   const [plan, setPlan] = useState<ReportCollectionPlan | null>(null)
   const [planLoading, setPlanLoading] = useState(false)
   const [planError, setPlanError] = useState<string | null>(null)
   const [planRefreshKey, setPlanRefreshKey] = useState(0)
-  const [bulkPrintBusy, setBulkPrintBusy] = useState(false)
-  const [bulkDownloadBusy, setBulkDownloadBusy] = useState(false)
+  const [bulkJobs, setBulkJobs] = useState<Record<string, ReportCollectionJob>>(
+    {},
+  )
+  const [bulkJobBusy, setBulkJobBusy] = useState<Record<string, boolean>>({})
+  const [bulkJobErrors, setBulkJobErrors] = useState<Record<string, string>>({})
   const [bulkNotice, setBulkNotice] = useState<string | null>(null)
   const [exclusionsOpen, setExclusionsOpen] = useState(false)
   const [confirmArchiveOpen, setConfirmArchiveOpen] = useState(false)
@@ -139,9 +286,18 @@ export default function ReportsPage() {
     'school',
   )
 
+  const scopeClassId = classId || null
+  const printJobKey = collectionJobStateKey('BULK_PRINT', scopeClassId)
+  const zipJobKey = collectionJobStateKey('BULK_ZIP_DOWNLOAD', scopeClassId)
+  const printJob = bulkJobs[printJobKey] ?? null
+  const zipJob = bulkJobs[zipJobKey] ?? null
+  const printJobPending = collectionJobPending(printJob)
+  const zipJobPending = collectionJobPending(zipJob)
+  const printJobBusy = Boolean(bulkJobBusy[printJobKey])
+  const zipJobBusy = Boolean(bulkJobBusy[zipJobKey])
+
   useEffect(() => {
     if (!schoolId || !selected) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setClasses([])
       setClassId('')
       return
@@ -175,7 +331,6 @@ export default function ReportsPage() {
 
   useEffect(() => {
     if (!schoolId || !selectedTermId) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setPlan(null)
       return
     }
@@ -209,6 +364,471 @@ export default function ReportsPage() {
       cancelled = true
     }
   }, [schoolId, selectedTermId, classId, planRefreshKey])
+
+  // Restore durable bulk jobs persisted for this school/term/scope. A user who
+  // leaves the page and returns later reconnects to the same server-side job.
+  useEffect(() => {
+    if (!schoolId || !selectedTermId) return
+
+    let cancelled = false
+
+    for (const jobType of COLLECTION_JOB_TYPES) {
+      const storageKey = collectionJobStorageKey(
+        schoolId,
+        selectedTermId,
+        scopeClassId,
+        jobType,
+      )
+      const storedId = readStoredJobId(storageKey)
+
+      if (!storedId) continue
+
+      void (async () => {
+        try {
+          const response = await getReportCollectionJob(schoolId, storedId)
+          if (cancelled) return
+
+          const job = response.job
+
+          if (
+            job.jobType !== jobType ||
+            job.academicTermId !== selectedTermId ||
+            (job.classId ?? null) !== scopeClassId
+          ) {
+            writeStoredJobId(storageKey, null)
+            return
+          }
+
+          setBulkJobs((current) => ({
+            ...current,
+            [collectionJobStateKey(jobType, scopeClassId)]: job,
+          }))
+        } catch (cause) {
+          if (cancelled) return
+          if (
+            cause instanceof ApiError &&
+            (cause.status === 404 || cause.status === 410)
+          ) {
+            writeStoredJobId(storageKey, null)
+          }
+        }
+      })()
+    }
+
+    return () => {
+      cancelled = true
+    }
+  }, [schoolId, selectedTermId, scopeClassId])
+
+  // Poll only while a durable job for the currently selected scope is active.
+  useEffect(() => {
+    if (!schoolId || !selectedTermId) return
+
+    const active = [
+      { key: printJobKey, job: printJob },
+      { key: zipJobKey, job: zipJob },
+    ].filter(
+      (entry): entry is { key: string; job: ReportCollectionJob } =>
+        entry.job !== null && collectionJobPending(entry.job),
+    )
+
+    if (active.length === 0) return
+
+    let cancelled = false
+    const termId = selectedTermId
+    const currentClassId = scopeClassId
+
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        for (const entry of active) {
+          try {
+            const response = await getReportCollectionJob(
+              schoolId,
+              entry.job.id,
+            )
+            if (cancelled) return
+            setBulkJobs((current) =>
+              current[entry.key]?.id === entry.job.id
+                ? { ...current, [entry.key]: response.job }
+                : current,
+            )
+          } catch (cause) {
+            if (cancelled) return
+            if (
+              cause instanceof ApiError &&
+              (cause.status === 404 || cause.status === 410)
+            ) {
+              writeStoredJobId(
+                collectionJobStorageKey(
+                  schoolId,
+                  termId,
+                  currentClassId,
+                  entry.job.jobType,
+                ),
+                null,
+              )
+              setBulkJobs((current) => {
+                const next = { ...current }
+                delete next[entry.key]
+                return next
+              })
+              continue
+            }
+            setBulkJobErrors((current) => ({
+              ...current,
+              [entry.key]:
+                cause instanceof Error
+                  ? cause.message
+                  : 'Could not check bulk job progress.',
+            }))
+            // Keep the poll loop alive after a transient status error.
+            setBulkJobs((current) =>
+              current[entry.key]
+                ? { ...current, [entry.key]: { ...current[entry.key] } }
+                : current,
+            )
+          }
+        }
+      })()
+    }, COLLECTION_POLL_INTERVAL_MS)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [
+    schoolId,
+    selectedTermId,
+    scopeClassId,
+    printJobKey,
+    zipJobKey,
+    printJob,
+    zipJob,
+  ])
+
+  function storeBulkJob(job: ReportCollectionJob | null, jobType: ReportCollectionJobType) {
+    if (!schoolId || !selectedTermId) return
+    const classScope = job ? job.classId : scopeClassId
+    const key = collectionJobStateKey(jobType, classScope)
+    const storageKey = collectionJobStorageKey(
+      schoolId,
+      job?.academicTermId ?? selectedTermId,
+      classScope,
+      jobType,
+    )
+
+    setBulkJobs((current) => {
+      const next = { ...current }
+      if (job) {
+        next[key] = job
+      } else {
+        delete next[key]
+      }
+      return next
+    })
+    writeStoredJobId(storageKey, job?.id ?? null)
+  }
+
+  function currentJobFor(jobType: ReportCollectionJobType) {
+    return jobType === 'BULK_PRINT' ? printJob : zipJob
+  }
+
+  function currentJobKey(jobType: ReportCollectionJobType) {
+    return jobType === 'BULK_PRINT' ? printJobKey : zipJobKey
+  }
+
+  function setJobBusy(jobType: ReportCollectionJobType, busy: boolean) {
+    const key = currentJobKey(jobType)
+    setBulkJobBusy((current) => ({ ...current, [key]: busy }))
+  }
+
+  function setJobError(jobType: ReportCollectionJobType, message: string | null) {
+    const key = currentJobKey(jobType)
+    setBulkJobErrors((current) => {
+      const next = { ...current }
+      if (message) {
+        next[key] = message
+      } else {
+        delete next[key]
+      }
+      return next
+    })
+  }
+
+  function handleJobFailure(
+    jobType: ReportCollectionJobType,
+    cause: unknown,
+    fallback: string,
+  ) {
+    if (cause instanceof ApiError && cause.status === 401) {
+      setError('Your session has expired. Sign in again to continue.')
+      return
+    }
+    setJobError(
+      jobType,
+      cause instanceof Error ? cause.message : fallback,
+    )
+  }
+
+  async function refreshBulkJob(
+    job: ReportCollectionJob,
+  ): Promise<ReportCollectionJob> {
+    if (!schoolId) return job
+    try {
+      const response = await getReportCollectionJob(schoolId, job.id)
+      storeBulkJob(response.job, job.jobType)
+      return response.job
+    } catch {
+      return job
+    }
+  }
+
+  async function fetchJobBundle(job: ReportCollectionJob) {
+    if (!schoolId) {
+      throw new Error('School workspace is not ready.')
+    }
+
+    let current = job
+
+    if (!current.downloadToken) {
+      const fresh = await getReportCollectionJob(schoolId, current.id)
+      storeBulkJob(fresh.job, current.jobType)
+      current = fresh.job
+
+      if (!current.downloadToken) {
+        throw new Error('The download link is not ready. Try again shortly.')
+      }
+    }
+
+    let bundle
+
+    try {
+      bundle = await downloadReportCollectionJob(
+        schoolId,
+        current.id,
+        current.downloadToken,
+        current.jobType,
+      )
+    } catch (cause) {
+      if (!(cause instanceof ApiError) || cause.status !== 403) {
+        throw cause
+      }
+
+      // Refresh an expired time-limited download token and retry once.
+      const fresh = await getReportCollectionJob(schoolId, current.id)
+      storeBulkJob(fresh.job, current.jobType)
+
+      if (!fresh.job.downloadToken) {
+        throw cause
+      }
+
+      bundle = await downloadReportCollectionJob(
+        schoolId,
+        fresh.job.id,
+        fresh.job.downloadToken,
+        current.jobType,
+      )
+    }
+
+    await refreshBulkJob(current)
+    return bundle
+  }
+
+  async function createBulkJob(jobType: ReportCollectionJobType) {
+    if (!schoolId || !selectedTermId) return
+
+    try {
+      setJobBusy(jobType, true)
+      setJobError(jobType, null)
+      setBulkNotice(null)
+      const response = await createReportCollectionJob(schoolId, {
+        academicTermId: selectedTermId,
+        classId: classId || undefined,
+        jobType,
+      })
+      storeBulkJob(response.job, jobType)
+
+      if (response.job.ready) {
+        setBulkNotice(
+          jobType === 'BULK_PRINT'
+            ? 'The combined PDF is ready. Choose Print Ready Reports to open it.'
+            : 'The ZIP archive is ready. Choose Download Ready ZIP to save it.',
+        )
+        return
+      }
+
+      setBulkNotice(
+        `${response.job.stage}. You can leave this page and return later; progress is saved for this term and scope.`,
+      )
+    } catch (cause) {
+      handleJobFailure(jobType, cause, 'Could not queue the bulk job.')
+    } finally {
+      setJobBusy(jobType, false)
+    }
+  }
+
+  async function retryBulkJob(jobType: ReportCollectionJobType) {
+    if (!schoolId) return
+    const job = currentJobFor(jobType)
+    if (!job || job.status !== 'FAILED') return
+
+    try {
+      setJobBusy(jobType, true)
+      setJobError(jobType, null)
+      setBulkNotice(null)
+      const response = await retryReportCollectionJob(schoolId, job.id)
+      storeBulkJob(response.job, jobType)
+      setBulkNotice(`${response.job.stage}. The job is being prepared again.`)
+    } catch (cause) {
+      handleJobFailure(jobType, cause, 'Could not retry the bulk job.')
+    } finally {
+      setJobBusy(jobType, false)
+    }
+  }
+
+  async function downloadReadyBulkJob(
+    job: ReportCollectionJob,
+    fileNameOverride?: string,
+  ) {
+    try {
+      setJobBusy(job.jobType, true)
+      setJobError(job.jobType, null)
+      setBulkNotice(null)
+      const bundle = await fetchJobBundle(job)
+      downloadBlob(
+        bundle.blob,
+        fileNameOverride ?? bundle.fileName ?? job.fileName,
+      )
+      const count = bundle.includedCount ?? job.includedCount
+      setBulkNotice(
+        job.jobType === 'BULK_PRINT'
+          ? `Downloaded ${count} report${count === 1 ? '' : 's'} as one PDF.`
+          : `Downloaded ${count} report${count === 1 ? '' : 's'} as a ZIP of individual PDFs.`,
+      )
+      if (job.jobType === 'BULK_ZIP_DOWNLOAD') {
+        setConfirmArchiveOpen(false)
+        setPlanRefreshKey((current) => current + 1)
+      }
+    } catch (cause) {
+      setConfirmArchiveOpen(false)
+      handleJobFailure(
+        job.jobType,
+        cause,
+        'Could not download the prepared reports.',
+      )
+    } finally {
+      setJobBusy(job.jobType, false)
+    }
+  }
+
+  async function handlePrintAll() {
+    if (!schoolId || !selectedTermId || printJobPending) return
+    if (printJobBusy) return
+
+    setJobError('BULK_PRINT', null)
+    setBulkNotice(null)
+
+    if (printJob?.status === 'FAILED') {
+      await retryBulkJob('BULK_PRINT')
+      return
+    }
+
+    if (printJob?.ready && printJob.status !== 'EXPIRED') {
+      // Open the print tab synchronously in the click gesture; the durable job
+      // already prepared the PDF, so only the download/display happens here.
+      const printWindow = openPrintWindow()
+
+      try {
+        setJobBusy('BULK_PRINT', true)
+        const bundle = await fetchJobBundle(printJob)
+        const opened = openBlobForPrint(bundle.blob, printWindow)
+
+        if (!opened) {
+          setError('Allow pop-ups to open the combined reports for printing.')
+          return
+        }
+
+        const parts = [
+          `Opened ${bundle.includedCount ?? 'all'} report${
+            bundle.includedCount === 1 ? '' : 's'
+          } in one print view`,
+        ]
+
+        if (bundle.excludedCount > 0) {
+          parts.push(`${bundle.excludedCount} excluded`)
+        }
+
+        setBulkNotice(
+          `${parts.join(' · ')}. Each pupil starts on a new page.`,
+        )
+      } catch (cause) {
+        if (printWindow && !printWindow.closed) {
+          printWindow.close()
+        }
+        handleJobFailure(
+          'BULK_PRINT',
+          cause,
+          'Could not open the combined reports for printing.',
+        )
+      } finally {
+        setJobBusy('BULK_PRINT', false)
+      }
+      return
+    }
+
+    await createBulkJob('BULK_PRINT')
+  }
+
+  async function handleDownloadAllClick() {
+    if (!schoolId || !selectedTermId || zipJobPending) return
+    if (zipJobBusy) return
+
+    setJobError('BULK_ZIP_DOWNLOAD', null)
+    setBulkNotice(null)
+
+    if (zipJob?.status === 'FAILED') {
+      await retryBulkJob('BULK_ZIP_DOWNLOAD')
+      return
+    }
+
+    if (zipJob?.ready && zipJob.status !== 'EXPIRED') {
+      await downloadReadyBulkJob(zipJob)
+      return
+    }
+
+    setConfirmArchiveOpen(true)
+  }
+
+  async function downloadAllReports() {
+    if (!schoolId || !selectedTermId || zipJobPending || zipJobBusy) return
+    setConfirmArchiveOpen(false)
+    await createBulkJob('BULK_ZIP_DOWNLOAD')
+  }
+
+  async function handleClassCollection() {
+    if (!schoolId || !selected || !classId || printJobPending) return
+    if (printJobBusy) return
+
+    setJobError('BULK_PRINT', null)
+    setBulkNotice(null)
+
+    if (printJob?.status === 'FAILED') {
+      await retryBulkJob('BULK_PRINT')
+      return
+    }
+
+    if (printJob?.ready && printJob.status !== 'EXPIRED') {
+      const className =
+        classes.find((item) => item.id === classId)?.name ?? 'class'
+      await downloadReadyBulkJob(
+        printJob,
+        `class-reports-${className.replace(/[^A-Za-z0-9_-]+/g, '-')}.pdf`,
+      )
+      return
+    }
+
+    await createBulkJob('BULK_PRINT')
+  }
 
   const loadWorkspace = useCallback(async () => {
     if (!schoolId || !selected) {
@@ -256,7 +876,6 @@ export default function ReportsPage() {
   }, [schoolId, selected, classId])
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     void loadWorkspace()
   }, [loadWorkspace])
 
@@ -420,125 +1039,6 @@ export default function ReportsPage() {
     }
   }
 
-  async function downloadCollection() {
-    if (!schoolId || !selected || !classId) return
-
-    try {
-      setCollectionBusy(true)
-      setError(null)
-      const blob = await fetchClassCollection(
-        schoolId,
-        classId,
-        selected.termId,
-      )
-      const className =
-        classes.find((item) => item.id === classId)?.name ?? 'class'
-      downloadBlob(
-        blob,
-        `class-reports-${className.replace(/[^A-Za-z0-9_-]+/g, '-')}.pdf`,
-      )
-    } catch (cause) {
-      setError(
-        cause instanceof Error
-          ? cause.message
-          : 'Could not download the class report collection.',
-      )
-    } finally {
-      setCollectionBusy(false)
-    }
-  }
-
-  async function printAllReports() {
-    if (!schoolId || !selectedTermId) return
-
-    // Open the print tab synchronously in the click gesture; the combined PDF
-    // is fetched afterwards and loaded into that tab. Opening after the await
-    // is blocked by popup blockers in most browsers.
-    const printWindow = openPrintWindow()
-
-    try {
-      setBulkPrintBusy(true)
-      setError(null)
-      setBulkNotice(null)
-      const bundle = await fetchReportCollectionPrint(schoolId, {
-        academicTermId: selectedTermId,
-        classId: classId || undefined,
-      })
-      const opened = openBlobForPrint(bundle.blob, printWindow)
-
-      if (!opened) {
-        setError('Allow pop-ups to open the combined reports for printing.')
-        return
-      }
-
-      const parts = [
-        `Opened ${bundle.includedCount ?? 'all'} report${
-          bundle.includedCount === 1 ? '' : 's'
-        } in one print view`,
-      ]
-
-      if (bundle.excludedCount > 0) {
-        parts.push(`${bundle.excludedCount} excluded`)
-      }
-
-      setBulkNotice(`${parts.join(' · ')}. Each pupil starts on a new page.`)
-    } catch (cause) {
-      setError(
-        cause instanceof Error
-          ? cause.message
-          : 'Could not prepare the combined reports for printing.',
-      )
-    } finally {
-      setBulkPrintBusy(false)
-    }
-  }
-
-  async function downloadAllReports() {
-    if (!schoolId || !selectedTermId) return
-
-    try {
-      setBulkDownloadBusy(true)
-      setError(null)
-      setBulkNotice(null)
-      const bundle = await fetchReportCollectionArchive(schoolId, {
-        academicTermId: selectedTermId,
-        classId: classId || undefined,
-      })
-      downloadBlob(bundle.blob, bundle.fileName ?? 'reports.zip')
-
-      const parts = [
-        `${bundle.includedCount ?? 'All'} report${
-          bundle.includedCount === 1 ? '' : 's'
-        } downloaded as individual PDFs`,
-      ]
-
-      if (bundle.excludedCount > 0) {
-        parts.push(
-          `${bundle.excludedCount} excluded${
-            bundle.excluded.length > 0
-              ? `: ${bundle.excluded.slice(0, 5).join('; ')}${
-                  bundle.excluded.length > 5 ? '…' : ''
-                }`
-              : ''
-          }`,
-        )
-      }
-
-      setBulkNotice(`${parts.join(' · ')}.`)
-      setConfirmArchiveOpen(false)
-      setPlanRefreshKey((current) => current + 1)
-    } catch (cause) {
-      setConfirmArchiveOpen(false)
-      setError(
-        cause instanceof Error
-          ? cause.message
-          : 'Could not prepare the report archive.',
-      )
-    } finally {
-      setBulkDownloadBusy(false)
-    }
-  }
-
   const headerActions = (
     <Button
       variant="secondary"
@@ -561,6 +1061,21 @@ export default function ReportsPage() {
     ? (selectedClassName ?? 'the selected class')
     : (selected?.label ?? 'this term')
   const bulkReady = Boolean(plan && plan.included.length > 0) && !planLoading
+  const classCollectionBusy = printJobPending || printJobBusy
+  const printButtonLabel = printJobPending
+    ? (printJob?.stage ?? 'Preparing print job')
+    : printJob?.status === 'FAILED'
+      ? 'Retry Print All'
+      : printJob?.ready
+        ? 'Print Ready Reports'
+        : 'Print All Reports'
+  const downloadButtonLabel = zipJobPending
+    ? (zipJob?.stage ?? 'Preparing archive')
+    : zipJob?.status === 'FAILED'
+      ? 'Retry Download All'
+      : zipJob?.ready
+        ? 'Download Ready ZIP'
+        : 'Download All Reports'
 
   return (
     <div className="space-y-6">
@@ -895,12 +1410,16 @@ export default function ReportsPage() {
             <Button
               size="sm"
               variant="secondary"
-              disabled={!classId || collectionBusy || cards.length === 0}
-              loading={collectionBusy}
-              onClick={() => void downloadCollection()}
+              disabled={!classId || printJobPending || cards.length === 0}
+              loading={classCollectionBusy}
+              onClick={() => void handleClassCollection()}
             >
               <Download aria-hidden="true" className="size-4" />
-              Download class collection
+              {printJobPending
+                ? (printJob?.stage ?? 'Preparing class collection')
+                : printJob?.status === 'FAILED'
+                  ? 'Retry class collection'
+                  : 'Download class collection'}
             </Button>
           </div>
         </div>
@@ -958,23 +1477,44 @@ export default function ReportsPage() {
             </div>
             <div className="flex flex-wrap gap-2">
               <Button
-                onClick={() => void printAllReports()}
-                loading={bulkPrintBusy}
-                disabled={!bulkReady}
+                onClick={() => void handlePrintAll()}
+                loading={printJobBusy || printJobPending}
+                disabled={!bulkReady || printJobPending}
               >
                 <Printer aria-hidden="true" className="size-4" />
-                Print All Reports
+                {printButtonLabel}
               </Button>
               <Button
                 variant="secondary"
-                onClick={() => setConfirmArchiveOpen(true)}
-                disabled={!bulkReady || bulkDownloadBusy}
+                onClick={() => void handleDownloadAllClick()}
+                loading={zipJobBusy || zipJobPending}
+                disabled={!bulkReady || zipJobPending}
               >
                 <Download aria-hidden="true" className="size-4" />
-                Download All Reports
+                {downloadButtonLabel}
               </Button>
             </div>
           </div>
+
+          {printJob ? (
+            <CollectionJobStatus
+              title={`Combined print PDF${classId ? ` · ${collectionScopeLabel}` : ''}`}
+              job={printJob}
+              error={bulkJobErrors[printJobKey]}
+              retryBusy={printJobBusy}
+              onRetry={() => void retryBulkJob('BULK_PRINT')}
+            />
+          ) : null}
+
+          {zipJob ? (
+            <CollectionJobStatus
+              title={`ZIP archive${classId ? ` · ${collectionScopeLabel}` : ''}`}
+              job={zipJob}
+              error={bulkJobErrors[zipJobKey]}
+              retryBusy={zipJobBusy}
+              onRetry={() => void retryBulkJob('BULK_ZIP_DOWNLOAD')}
+            />
+          ) : null}
 
           {planError ? (
             <p className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
@@ -1174,8 +1714,8 @@ export default function ReportsPage() {
               }`
             : 'No released reports are available for the selected scope.'
         }
-        confirmLabel="Download ZIP"
-        busy={bulkDownloadBusy}
+        confirmLabel="Queue ZIP job"
+        busy={zipJobBusy}
         onConfirm={() => void downloadAllReports()}
         onCancel={() => setConfirmArchiveOpen(false)}
       />

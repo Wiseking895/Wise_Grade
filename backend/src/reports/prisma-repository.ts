@@ -333,6 +333,7 @@ function mapVersion(
     pageCount: number
     generatedAt: Date
     snapshot: unknown
+    storageKey: string
     batch: { releaseStatus: string } | null
     releasedStorageKey: string | null
     releasedChecksum: string | null
@@ -354,6 +355,7 @@ function mapVersion(
     generatedAt: row.generatedAt,
     generatedByName,
     snapshot: row.snapshot,
+    storageKey: row.storageKey,
     releasedStorageKey: row.releasedStorageKey,
     releasedChecksum: row.releasedChecksum,
     releasedByteSize: row.releasedByteSize,

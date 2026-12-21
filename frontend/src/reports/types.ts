@@ -332,6 +332,53 @@ export interface ReportCollectionPlan {
   excluded: ReportCollectionExclusion[]
 }
 
+export type ReportCollectionJobType = 'BULK_PRINT' | 'BULK_ZIP_DOWNLOAD'
+
+export type ReportCollectionJobStatus =
+  | 'PREPARING'
+  | 'COLLECTING'
+  | 'COMPRESSING'
+  | 'READY'
+  | 'DOWNLOADING'
+  | 'FAILED'
+  | 'EXPIRED'
+
+/**
+ * Durable admin bulk Print All / Download All job. The manifest is pinned
+ * server-side; the browser only sees progress, counts and a short-lived
+ * download token when the output is READY.
+ */
+export interface ReportCollectionJob {
+  id: string
+  jobType: ReportCollectionJobType
+  status: ReportCollectionJobStatus
+  stage: string
+  fileName: string
+  academicTermId: string
+  classId: string | null
+  versionSetHash: string
+  totalEntries: number
+  completedEntries: number
+  progress: number
+  includedCount: number
+  excludedCount: number
+  excluded: ReportCollectionExclusion[]
+  totalBytes: number
+  completedBytes: number
+  error: string | null
+  errorCategory?: string | null
+  failureCount?: number
+  nextAttemptAt?: string | null
+  attempts: number
+  createdAt: string
+  updatedAt: string
+  expiresAt: string
+  completedAt: string | null
+  ready: boolean
+  downloadToken: string | null
+  downloadExpiresAt: string | null
+}
+
 export interface GenerateReportsInput {
   academicYearId: string
   academicTermId: string

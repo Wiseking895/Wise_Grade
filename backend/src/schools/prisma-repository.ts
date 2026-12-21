@@ -1717,16 +1717,16 @@ async function planPupilMerge(
     throw new HttpError(400, 'Choose two different pupil records')
   }
 
-  const [primary, duplicate] = await Promise.all([
-    tx.pupil.findFirst({
-      where: { id: primaryPupilId, schoolId },
-      include: { currentClass: { select: { name: true } } },
-    }),
-    tx.pupil.findFirst({
-      where: { id: duplicatePupilId, schoolId },
-      include: { currentClass: { select: { name: true } } },
-    }),
-  ])
+  // Queries inside an interactive transaction share one pg client and must be
+  // sequential; Promise.all here triggers pg's concurrent client.query warning.
+  const primary = await tx.pupil.findFirst({
+    where: { id: primaryPupilId, schoolId },
+    include: { currentClass: { select: { name: true } } },
+  })
+  const duplicate = await tx.pupil.findFirst({
+    where: { id: duplicatePupilId, schoolId },
+    include: { currentClass: { select: { name: true } } },
+  })
 
   if (!primary || !duplicate) {
     throw new HttpError(
@@ -1755,22 +1755,20 @@ async function planPupilMerge(
   // enrollment for the same class and academic year, or would end up with a
   // second active enrollment. Anything not transferred is withdrawn on the
   // archived record instead of deleted.
-  const [duplicateEnrollments, primaryEnrollments] = await Promise.all([
-    tx.pupilEnrollment.findMany({
-      where: { schoolId, pupilId: duplicate.id },
-      select: {
-        id: true,
-        classId: true,
-        academicYearId: true,
-        status: true,
-      },
-      orderBy: [{ startedOn: 'desc' }, { createdAt: 'desc' }],
-    }),
-    tx.pupilEnrollment.findMany({
-      where: { schoolId, pupilId: primary.id },
-      select: { classId: true, academicYearId: true, status: true },
-    }),
-  ])
+  const duplicateEnrollments = await tx.pupilEnrollment.findMany({
+    where: { schoolId, pupilId: duplicate.id },
+    select: {
+      id: true,
+      classId: true,
+      academicYearId: true,
+      status: true,
+    },
+    orderBy: [{ startedOn: 'desc' }, { createdAt: 'desc' }],
+  })
+  const primaryEnrollments = await tx.pupilEnrollment.findMany({
+    where: { schoolId, pupilId: primary.id },
+    select: { classId: true, academicYearId: true, status: true },
+  })
   const primaryEnrollmentKeys = new Set(
     primaryEnrollments.map(
       (enrollment) => `${enrollment.classId}:${enrollment.academicYearId}`,
@@ -1804,16 +1802,14 @@ async function planPupilMerge(
   }
 
   // Subject scores: unique on (school, term, pupil, subject).
-  const [duplicateScores, primaryScores] = await Promise.all([
-    tx.pupilSubjectScore.findMany({
-      where: { schoolId, pupilId: duplicate.id },
-      select: { id: true, academicTermId: true, subjectId: true },
-    }),
-    tx.pupilSubjectScore.findMany({
-      where: { schoolId, pupilId: primary.id },
-      select: { academicTermId: true, subjectId: true },
-    }),
-  ])
+  const duplicateScores = await tx.pupilSubjectScore.findMany({
+    where: { schoolId, pupilId: duplicate.id },
+    select: { id: true, academicTermId: true, subjectId: true },
+  })
+  const primaryScores = await tx.pupilSubjectScore.findMany({
+    where: { schoolId, pupilId: primary.id },
+    select: { academicTermId: true, subjectId: true },
+  })
   const primaryScoreKeys = new Set(
     primaryScores.map((score) => `${score.academicTermId}:${score.subjectId}`),
   )
@@ -1853,16 +1849,14 @@ async function planPupilMerge(
     : []
 
   // Report inputs: unique on (school, term, pupil).
-  const [duplicateInputs, primaryInputs] = await Promise.all([
-    tx.reportInput.findMany({
-      where: { schoolId, pupilId: duplicate.id },
-      select: { id: true, academicTermId: true },
-    }),
-    tx.reportInput.findMany({
-      where: { schoolId, pupilId: primary.id },
-      select: { academicTermId: true },
-    }),
-  ])
+  const duplicateInputs = await tx.reportInput.findMany({
+    where: { schoolId, pupilId: duplicate.id },
+    select: { id: true, academicTermId: true },
+  })
+  const primaryInputs = await tx.reportInput.findMany({
+    where: { schoolId, pupilId: primary.id },
+    select: { academicTermId: true },
+  })
   const primaryInputTerms = new Set(
     primaryInputs.map((input) => input.academicTermId),
   )
@@ -1883,16 +1877,14 @@ async function planPupilMerge(
   }
 
   // Report cards: unique on (school, term, pupil).
-  const [duplicateCards, primaryCards] = await Promise.all([
-    tx.reportCard.findMany({
-      where: { schoolId, pupilId: duplicate.id },
-      select: { id: true, academicTermId: true },
-    }),
-    tx.reportCard.findMany({
-      where: { schoolId, pupilId: primary.id },
-      select: { academicTermId: true },
-    }),
-  ])
+  const duplicateCards = await tx.reportCard.findMany({
+    where: { schoolId, pupilId: duplicate.id },
+    select: { id: true, academicTermId: true },
+  })
+  const primaryCards = await tx.reportCard.findMany({
+    where: { schoolId, pupilId: primary.id },
+    select: { academicTermId: true },
+  })
   const primaryCardTerms = new Set(
     primaryCards.map((card) => card.academicTermId),
   )
@@ -1920,16 +1912,14 @@ async function planPupilMerge(
 
   // Invoice pupils: a pupil can appear once per invoice. If both records are
   // billed on the same invoice the merge is blocked for manual review.
-  const [duplicateInvoicePupils, primaryInvoicePupils] = await Promise.all([
-    tx.invoicePupil.findMany({
-      where: { schoolId, pupilId: duplicate.id },
-      select: { id: true, invoiceId: true },
-    }),
-    tx.invoicePupil.findMany({
-      where: { schoolId, pupilId: primary.id },
-      select: { invoiceId: true },
-    }),
-  ])
+  const duplicateInvoicePupils = await tx.invoicePupil.findMany({
+    where: { schoolId, pupilId: duplicate.id },
+    select: { id: true, invoiceId: true },
+  })
+  const primaryInvoicePupils = await tx.invoicePupil.findMany({
+    where: { schoolId, pupilId: primary.id },
+    select: { invoiceId: true },
+  })
   const primaryInvoiceIds = new Set(
     primaryInvoicePupils.map((row) => row.invoiceId),
   )

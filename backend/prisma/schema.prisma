@@ -2191,18 +2191,27 @@ enum PrinterArchiveStatus {
   EXPIRED
 }
 
-/// A durable, resumable ZIP packaging job owned by one printer session and
-/// pinned to one exact set of released report versions.
+enum PrinterArchiveJobType {
+  BULK_ZIP_DOWNLOAD
+  BULK_PRINT
+}
+
+/// A durable, resumable bulk report packaging job owned by a printer session
+/// or a school administrator and pinned to one exact set of released versions.
 model PrinterArchiveJob {
-  id              String               @id @db.VarChar(64)
-  schoolId        String               @db.Uuid
-  grantId         String               @db.Uuid
-  sessionId       String               @db.Uuid
-  academicYearId  String               @db.Uuid
-  academicTermId  String               @db.Uuid
-  classId         String?              @db.Uuid
-  scopeKey        String               @db.VarChar(160)
-  status          PrinterArchiveStatus @default(PREPARING)
+  id              String                 @id @db.VarChar(64)
+  schoolId        String                 @db.Uuid
+  grantId         String?                @db.Uuid
+  sessionId       String?                @db.Uuid
+  jobType         PrinterArchiveJobType  @default(BULK_ZIP_DOWNLOAD)
+  requesterKind   String                 @default("PRINTER_GRANT") @db.VarChar(32)
+  requesterUserId String?                @db.Uuid
+  requesterMembershipId String?          @db.Uuid
+  academicYearId  String                 @db.Uuid
+  academicTermId  String                 @db.Uuid
+  classId         String?                @db.Uuid
+  scopeKey        String                 @db.VarChar(160)
+  status          PrinterArchiveStatus   @default(PREPARING)
   versionSetHash  String               @db.VarChar(64)
   manifest        Json
   fileName        String               @db.VarChar(200)
@@ -2217,6 +2226,9 @@ model PrinterArchiveJob {
   objectKey       String?              @db.VarChar(512)
   centralKey      String?              @db.VarChar(512)
   error           String?              @db.VarChar(1000)
+  errorCategory   String?              @db.VarChar(64)
+  failureCount    Int                  @default(0)
+  nextAttemptAt   DateTime?
   attempts        Int                  @default(0)
   downloadTokenHash String?            @db.VarChar(64)
   downloadExpiresAt DateTime?
@@ -2230,6 +2242,7 @@ model PrinterArchiveJob {
 
   @@index([schoolId, academicTermId, status])
   @@index([schoolId, scopeKey, versionSetHash, status])
+  @@index([status, nextAttemptAt])
   @@index([expiresAt])
 }
 

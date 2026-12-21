@@ -429,6 +429,8 @@ export interface ReportVersionRecord {
   generatedAt: Date
   generatedByName: string | null
   snapshot: unknown
+  /** Private source object key; never exposed in public version summaries. */
+  storageKey?: string | null
   /** Private released-copy artifact cached without changing the snapshot. */
   releasedStorageKey?: string | null
   releasedChecksum?: string | null

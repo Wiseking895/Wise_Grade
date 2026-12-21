@@ -8,13 +8,19 @@ ALTER TABLE "ReportCardVersion" ADD COLUMN IF NOT EXISTS "releasedByteSize" INTE
 
 CREATE TYPE "PrinterArchiveStatus" AS ENUM ('PREPARING', 'COLLECTING', 'COMPRESSING', 'READY', 'DOWNLOADING', 'FAILED', 'EXPIRED');
 
+CREATE TYPE "PrinterArchiveJobType" AS ENUM ('BULK_ZIP_DOWNLOAD', 'BULK_PRINT');
+
 CREATE TYPE "ReportRefreshStatus" AS ENUM ('PENDING', 'QUEUED', 'RUNNING', 'COMPLETED', 'FAILED', 'SUPERSEDED');
 
 CREATE TABLE "PrinterArchiveJob" (
     "id" TEXT NOT NULL,
     "schoolId" UUID NOT NULL,
-    "grantId" UUID NOT NULL,
-    "sessionId" UUID NOT NULL,
+    "grantId" UUID,
+    "sessionId" UUID,
+    "jobType" "PrinterArchiveJobType" NOT NULL DEFAULT 'BULK_ZIP_DOWNLOAD',
+    "requesterKind" VARCHAR(32) NOT NULL DEFAULT 'PRINTER_GRANT',
+    "requesterUserId" UUID,
+    "requesterMembershipId" UUID,
     "academicYearId" UUID NOT NULL,
     "academicTermId" UUID NOT NULL,
     "classId" UUID,
@@ -34,6 +40,9 @@ CREATE TABLE "PrinterArchiveJob" (
     "objectKey" VARCHAR(512),
     "centralKey" VARCHAR(512),
     "error" VARCHAR(1000),
+    "errorCategory" VARCHAR(64),
+    "failureCount" INTEGER NOT NULL DEFAULT 0,
+    "nextAttemptAt" TIMESTAMP(3),
     "attempts" INTEGER NOT NULL DEFAULT 0,
     "downloadTokenHash" VARCHAR(64),
     "downloadExpiresAt" TIMESTAMP(3),
@@ -49,11 +58,13 @@ CREATE TABLE "PrinterArchiveJob" (
 
 CREATE INDEX "PrinterArchiveJob_schoolId_academicTermId_status_idx" ON "PrinterArchiveJob"("schoolId", "academicTermId", "status");
 CREATE INDEX "PrinterArchiveJob_schoolId_scopeKey_versionSetHash_status_idx" ON "PrinterArchiveJob"("schoolId", "scopeKey", "versionSetHash", "status");
+CREATE INDEX "PrinterArchiveJob_status_nextAttemptAt_idx" ON "PrinterArchiveJob"("status", "nextAttemptAt");
 CREATE INDEX "PrinterArchiveJob_expiresAt_idx" ON "PrinterArchiveJob"("expiresAt");
--- Cross-instance dedupe: at most one active archive job per grant/scope for
--- one exact immutable version set. FAILED/EXPIRED rows are excluded so retries
--- and newly requested archives remain possible.
-CREATE UNIQUE INDEX "PrinterArchiveJob_active_grant_scope_versionSet_key" ON "PrinterArchiveJob"("grantId", "scopeKey", "versionSetHash") WHERE "status" IN ('PREPARING', 'COLLECTING', 'COMPRESSING', 'READY', 'DOWNLOADING');
+-- Cross-instance dedupe: at most one active job per requester/scope/jobType
+-- for one exact immutable version set. FAILED/EXPIRED rows are excluded so
+-- retries and newly requested jobs remain possible.
+CREATE UNIQUE INDEX "PrinterArchiveJob_active_grant_scope_versionSet_key" ON "PrinterArchiveJob"("grantId", "scopeKey", "jobType", "versionSetHash") WHERE "status" IN ('PREPARING', 'COLLECTING', 'COMPRESSING', 'READY', 'DOWNLOADING') AND "grantId" IS NOT NULL;
+CREATE UNIQUE INDEX "PrinterArchiveJob_active_admin_scope_versionSet_key" ON "PrinterArchiveJob"("schoolId", "requesterUserId", "scopeKey", "jobType", "versionSetHash") WHERE "status" IN ('PREPARING', 'COLLECTING', 'COMPRESSING', 'READY', 'DOWNLOADING') AND "requesterKind" = 'SCHOOL_ADMIN' AND "requesterUserId" IS NOT NULL;
 
 CREATE TABLE "ReportRefreshTask" (
     "id" UUID NOT NULL,

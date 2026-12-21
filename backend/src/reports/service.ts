@@ -60,6 +60,7 @@ import {
 } from './preview-model.js'
 import { loadChristmasFigures } from './christmas.js'
 import { reportDateOrderError } from './report-dates.js'
+import { withTiming } from '../lib/timing.js'
 import type { ReportFailureStage } from './failure-diagnostics.js'
 
 export interface UploadReportAssetInput {
@@ -383,6 +384,133 @@ export class ReportService {
       ...options,
       template: options.template ?? this.template,
     })
+  }
+
+  private releasedArtifactKey(
+    schoolId: string,
+    reportCardId: string,
+    version: number,
+    template: ReportTemplate,
+  ): string {
+    return `schools/${schoolId}/released-reports/${reportCardId}/v${version}-${template}.pdf`
+  }
+
+  /**
+   * Verifies that an existing immutable report object is still present and
+   * matches its recorded size/checksum. Uses metadata first so a healthy R2
+   * object never has to be downloaded just to be checked.
+   */
+  private async verifyExistingPdfObject(
+    storageKey: string,
+    expected: { checksum: string; byteSize: number },
+    messages: { missing: string; integrity: string },
+  ): Promise<void> {
+    const stat = await this.storage.statObject(storageKey)
+
+    if (stat) {
+      if (
+        stat.byteSize !== expected.byteSize ||
+        (stat.checksum !== null &&
+          stat.checksum.toLowerCase() !== expected.checksum.toLowerCase())
+      ) {
+        throw new HttpError(500, messages.integrity)
+      }
+
+      if (stat.checksum !== null) {
+        return
+      }
+    }
+
+    const data = await this.storage.getObject(storageKey)
+
+    if (!data) {
+      throw new HttpError(404, messages.missing)
+    }
+
+    if (
+      data.length !== expected.byteSize ||
+      sha256(data).toLowerCase() !== expected.checksum.toLowerCase()
+    ) {
+      throw new HttpError(500, messages.integrity)
+    }
+  }
+
+  /**
+   * Returns a previously cached released rendering only when it belongs to
+   * the active deployment template and still matches its recorded checksum.
+   * Alternate templates never reuse the deployment cache.
+   */
+  private async loadVerifiedReleasedArtifact(
+    actor: ReportActor,
+    reportCardId: string,
+    version: ReportVersionRecord,
+  ): Promise<{ data: Buffer; checksum: string; byteSize: number } | null> {
+    const expectedKey = this.releasedArtifactKey(
+      actor.schoolId,
+      reportCardId,
+      version.version,
+      this.deploymentTemplate,
+    )
+
+    if (
+      version.releasedStorageKey !== expectedKey ||
+      !version.releasedChecksum ||
+      !version.releasedByteSize
+    ) {
+      return null
+    }
+
+    const cached = await withTiming('r2.get_released_cache', () =>
+      this.storage.getObject(expectedKey),
+    )
+
+    if (
+      !cached ||
+      cached.length !== version.releasedByteSize ||
+      sha256(cached).toLowerCase() !== version.releasedChecksum.toLowerCase()
+    ) {
+      return null
+    }
+
+    return {
+      data: cached,
+      checksum: version.releasedChecksum,
+      byteSize: cached.length,
+    }
+  }
+
+  /** Caches the released deployment-template rendering as a private object. */
+  private async cacheReleasedArtifact(
+    actor: ReportActor,
+    reportCardId: string,
+    version: ReportVersionRecord,
+    rendered: { data: Buffer; checksum: string },
+  ): Promise<void> {
+    if (!this.repository.setReleasedArtifact) {
+      return
+    }
+
+    const key = this.releasedArtifactKey(
+      actor.schoolId,
+      reportCardId,
+      version.version,
+      this.deploymentTemplate,
+    )
+
+    try {
+      const stored = await withTiming('r2.put_released_cache', () =>
+        this.storage.putObject(key, rendered.data, 'application/pdf'),
+      )
+      await withTiming('db.set_released_artifact', () =>
+        this.repository.setReleasedArtifact!(actor, version.id, {
+          storageKey: stored.key,
+          checksum: stored.checksum,
+          byteSize: stored.byteSize,
+        }),
+      )
+    } catch {
+      // Caching is an optimisation; the released rendering is still valid.
+    }
   }
 
   /**
@@ -2776,10 +2904,8 @@ export class ReportService {
     audit?: ReportAuditContext,
     template?: ReportTemplate,
   ): Promise<ReportPreviewResult> {
-    const found = await this.repository.getVersion(
-      actor,
-      reportCardId,
-      version,
+    const found = await withTiming('db.get_version', () =>
+      this.repository.getVersion(actor, reportCardId, version),
     )
 
     if (!found) {
@@ -2797,43 +2923,88 @@ export class ReportService {
 
     // The stored artifact is the immutable generation-time PDF and therefore
     // carries the INTERNAL DRAFT band. A released download must never serve
-    // that label, so verify the stored artifact still exists and matches its
-    // checksum, then render a released copy from the same snapshot.
-    const stored = await this.storage.getObject(found.storageKey)
+    // that label. Verify the stored generation artifact still exists and
+    // matches its checksum without downloading it when storage exposes
+    // metadata, then reuse a verified cached released copy when available.
+    await withTiming('report.verify_source', () =>
+      this.verifyExistingPdfObject(
+        found.storageKey,
+        {
+          checksum: found.version.checksum,
+          byteSize: found.version.byteSize,
+        },
+        {
+          missing: 'Stored report PDF is missing from private storage',
+          integrity: 'Stored report PDF failed integrity verification',
+        },
+      ),
+    )
 
-    if (!stored) {
-      throw new HttpError(404, 'Stored report PDF is missing from private storage')
-    }
+    const effectiveTemplate = template ?? this.deploymentTemplate
+    const fileName = reportFileName(found.card.admissionNumber, version)
+    let result: ReportPreviewResult | null = null
 
-    if (sha256(stored) !== found.version.checksum) {
-      throw new HttpError(500, 'Stored report PDF failed integrity verification')
-    }
-
-    if (!isSnapshot(found.version.snapshot)) {
-      throw new HttpError(500, 'The stored report snapshot is invalid')
-    }
-
-    const assets = await this.loadAssets(found.version.snapshot)
-    const pdf = await this.render(found.version.snapshot, assets, {
-      released: true,
-      template,
-    })
-
-    if (audit) {
-      await this.repository.recordReportAccess(
+    if (effectiveTemplate === this.deploymentTemplate) {
+      const cached = await this.loadVerifiedReleasedArtifact(
         actor,
         found.card.id,
-        'REPORT_DOWNLOADED',
-        audit,
+        found.version,
+      )
+
+      if (cached) {
+        result = {
+          data: cached.data,
+          pageCount: found.version.pageCount,
+          fileName,
+          checksum: cached.checksum,
+        }
+      }
+    }
+
+    if (!result) {
+      if (!isSnapshot(found.version.snapshot)) {
+        throw new HttpError(500, 'The stored report snapshot is invalid')
+      }
+
+      const assets = await withTiming('report.load_assets', () =>
+        this.loadAssets(found.version.snapshot as ReportSnapshot),
+      )
+      const pdf = await withTiming('report.render_released', () =>
+        this.render(found.version.snapshot as ReportSnapshot, assets, {
+          released: true,
+          template: effectiveTemplate,
+        }),
+      )
+
+      if (effectiveTemplate === this.deploymentTemplate) {
+        await this.cacheReleasedArtifact(
+          actor,
+          found.card.id,
+          found.version,
+          pdf,
+        )
+      }
+
+      result = {
+        data: pdf.data,
+        pageCount: pdf.pageCount,
+        fileName,
+        checksum: pdf.checksum,
+      }
+    }
+
+    if (audit) {
+      await withTiming('report.record_download_audit', () =>
+        this.repository.recordReportAccess(
+          actor,
+          found.card.id,
+          'REPORT_DOWNLOADED',
+          audit,
+        ),
       )
     }
 
-    return {
-      data: pdf.data,
-      pageCount: pdf.pageCount,
-      fileName: reportFileName(found.card.admissionNumber, version),
-      checksum: pdf.checksum,
-    }
+    return result
   }
 
   /**
@@ -2923,28 +3094,30 @@ export class ReportService {
     actor: ReportActor,
     filter: { academicTermId: string; classId?: string },
   ): Promise<{
-    items: Array<{ card: ReportCardRecord; version: ReportVersionSummary }>
+    items: Array<{ card: ReportCardRecord; version: ReportVersionRecord }>
     excluded: ReportCollectionExclusion[]
   }> {
-    const [allCards, releasedCards] = await Promise.all([
-      this.repository.listCards(actor, {
-        academicTermId: filter.academicTermId,
-        classId: filter.classId,
-        releasedOnly: false,
-        accessibleClassIds: null,
-      }),
-      this.repository.listCards(actor, {
-        academicTermId: filter.academicTermId,
-        classId: filter.classId,
-        releasedOnly: true,
-        accessibleClassIds: null,
-      }),
-    ])
+    const [allCards, releasedCards] = await withTiming('db.list_cards', () =>
+      Promise.all([
+        this.repository.listCards(actor, {
+          academicTermId: filter.academicTermId,
+          classId: filter.classId,
+          releasedOnly: false,
+          accessibleClassIds: null,
+        }),
+        this.repository.listCards(actor, {
+          academicTermId: filter.academicTermId,
+          classId: filter.classId,
+          releasedOnly: true,
+          accessibleClassIds: null,
+        }),
+      ]),
+    )
 
     const releasedIds = new Set(releasedCards.map((card) => card.id))
     const items: Array<{
       card: ReportCardRecord
-      version: ReportVersionSummary
+      version: ReportVersionRecord
     }> = []
     const excluded: ReportCollectionExclusion[] = []
 
@@ -2961,7 +3134,9 @@ export class ReportService {
         continue
       }
 
-      const detail = await this.repository.getCard(actor, card.id)
+      const detail = await withTiming('db.get_card', () =>
+        this.repository.getCard(actor, card.id),
+      )
       const selected = detail
         ? latestReleasedVersion(detail.versions)
         : undefined
@@ -3041,18 +3216,15 @@ export class ReportService {
       excluded: ReportCollectionExclusion[]
     }
   > {
-    const { items, excluded } = await this.collectReleasedCards(actor, filter)
+    const { items, excluded } = await withTiming('report.collect_sources', () =>
+      this.collectReleasedCards(actor, filter),
+    )
     const merged = await PDFDocument.create()
     let included = 0
 
     for (const { card, version } of items) {
       try {
-        const detail = await this.repository.getCard(actor, card.id)
-        const selected = detail?.versions.find(
-          (candidate) => candidate.version === version.version,
-        )
-
-        if (!selected || !isSnapshot(selected.snapshot)) {
+        if (!isSnapshot(version.snapshot)) {
           excluded.push({
             reportCardId: card.id,
             pupilName: card.pupilName,
@@ -3064,28 +3236,36 @@ export class ReportService {
           continue
         }
 
-        const assets = await this.loadAssets(selected.snapshot)
-        const rendered = await this.render(selected.snapshot, assets, {
-          released: true,
-        })
-        const source = await PDFDocument.load(rendered.data)
-        const pages = await merged.copyPages(
-          source,
-          source.getPageIndices(),
+        const assets = await withTiming('report.load_assets', () =>
+          this.loadAssets(version.snapshot as ReportSnapshot),
         )
+        const rendered = await withTiming('report.render_entry', () =>
+          this.render(version.snapshot as ReportSnapshot, assets, {
+            released: true,
+          }),
+        )
+        await withTiming('report.merge_entry', async () => {
+          const source = await PDFDocument.load(rendered.data)
+          const pages = await merged.copyPages(
+            source,
+            source.getPageIndices(),
+          )
 
-        for (const page of pages) {
-          merged.addPage(page)
-        }
+          for (const page of pages) {
+            merged.addPage(page)
+          }
+        })
 
         included += 1
 
         if (audit) {
-          await this.repository.recordReportAccess(
-            actor,
-            card.id,
-            'REPORT_COLLECTION_DOWNLOADED',
-            audit,
+          await withTiming('report.record_collection_audit', () =>
+            this.repository.recordReportAccess(
+              actor,
+              card.id,
+              'REPORT_COLLECTION_DOWNLOADED',
+              audit,
+            ),
           )
         }
       } catch {
@@ -3129,19 +3309,16 @@ export class ReportService {
     filter: { academicTermId: string; classId?: string },
     audit?: ReportAuditContext,
   ): Promise<ReportArchiveResult> {
-    const { items, excluded } = await this.collectReleasedCards(actor, filter)
+    const { items, excluded } = await withTiming('report.collect_sources', () =>
+      this.collectReleasedCards(actor, filter),
+    )
     const entries: Array<{ name: string; data: Buffer }> = []
     const usedNames = new Set<string>()
     const included: ReportCollectionItem[] = []
 
     for (const { card, version } of items) {
       try {
-        const detail = await this.repository.getCard(actor, card.id)
-        const selected = detail?.versions.find(
-          (candidate) => candidate.version === version.version,
-        )
-
-        if (!selected || !isSnapshot(selected.snapshot)) {
+        if (!isSnapshot(version.snapshot)) {
           excluded.push({
             reportCardId: card.id,
             pupilName: card.pupilName,
@@ -3153,10 +3330,14 @@ export class ReportService {
           continue
         }
 
-        const assets = await this.loadAssets(selected.snapshot)
-        const rendered = await this.render(selected.snapshot, assets, {
-          released: true,
-        })
+        const assets = await withTiming('report.load_assets', () =>
+          this.loadAssets(version.snapshot as ReportSnapshot),
+        )
+        const rendered = await withTiming('report.render_entry', () =>
+          this.render(version.snapshot as ReportSnapshot, assets, {
+            released: true,
+          }),
+        )
 
         const baseName = safeZipName(
           `${card.pupilName} - ${card.admissionNumber}`,
@@ -3234,33 +3415,46 @@ export class ReportService {
     items: ReportArchiveSource[]
     excluded: ReportCollectionExclusion[]
   }> {
-    const { items, excluded } = await this.collectReleasedCards(actor, filter)
+    const { items, excluded } = await withTiming('report.collect_sources', () =>
+      this.collectReleasedCards(actor, filter),
+    )
     const sources: ReportArchiveSource[] = []
     const finalExcluded = [...excluded]
 
     for (const { card, version } of items) {
-      const found = await this.repository.getVersion(
-        actor,
-        card.id,
-        version.version,
-      )
+      let sourceCard = card
+      let sourceVersion = version
+      let storageKey = version.storageKey ?? null
 
-      if (!found || !isSnapshot(found.version.snapshot)) {
-        finalExcluded.push({
-          reportCardId: card.id,
-          pupilName: card.pupilName,
-          admissionNumber: card.admissionNumber,
-          className: card.className,
-          currentVersion: card.currentVersion,
-          reason: 'The released report snapshot could not be read.',
-        })
-        continue
+      // The card detail already carries the immutable snapshot and private
+      // object key, so no per-card version lookup is needed on the normal
+      // path. Fall back only when a repository omitted either field.
+      if (!isSnapshot(sourceVersion.snapshot) || !storageKey) {
+        const found = await withTiming('db.get_version', () =>
+          this.repository.getVersion(actor, card.id, version.version),
+        )
+
+        if (!found || !isSnapshot(found.version.snapshot)) {
+          finalExcluded.push({
+            reportCardId: card.id,
+            pupilName: card.pupilName,
+            admissionNumber: card.admissionNumber,
+            className: card.className,
+            currentVersion: card.currentVersion,
+            reason: 'The released report snapshot could not be read.',
+          })
+          continue
+        }
+
+        sourceCard = found.card
+        sourceVersion = found.version
+        storageKey = found.storageKey
       }
 
       sources.push({
-        card: found.card,
-        version: found.version,
-        storageKey: found.storageKey,
+        card: sourceCard,
+        version: sourceVersion,
+        storageKey,
       })
     }
 
@@ -3276,67 +3470,39 @@ export class ReportService {
   async renderArchiveEntry(
     actor: ReportActor,
     source: ReportArchiveSource,
+    template?: ReportTemplate,
   ): Promise<{ data: Buffer; pageCount: number; checksum: string }> {
+    const effectiveTemplate = template ?? this.deploymentTemplate
+
     // The pinned source version's stored PDF must still exist and match the
     // checksum captured in the manifest. A missing/corrupt source is an
     // explicit failure, never an opportunity to silently regenerate history.
-    const sourceStat = await this.storage.statObject(source.storageKey)
-    let sourceVerified = false
+    await withTiming('report.verify_source', () =>
+      this.verifyExistingPdfObject(
+        source.storageKey,
+        {
+          checksum: source.version.checksum,
+          byteSize: source.version.byteSize,
+        },
+        {
+          missing: `Stored report PDF for ${source.card.pupilName} is missing from private storage.`,
+          integrity: `Stored report PDF for ${source.card.pupilName} failed integrity verification.`,
+        },
+      ),
+    )
 
-    if (sourceStat) {
-      if (
-        sourceStat.byteSize !== source.version.byteSize ||
-        (sourceStat.checksum !== null &&
-          sourceStat.checksum.toLowerCase() !==
-            source.version.checksum.toLowerCase())
-      ) {
-        throw new HttpError(
-          500,
-          `Stored report PDF for ${source.card.pupilName} failed integrity verification.`,
-        )
-      }
-      sourceVerified = sourceStat.checksum !== null
-    }
+    if (effectiveTemplate === this.deploymentTemplate) {
+      const cached = await this.loadVerifiedReleasedArtifact(
+        actor,
+        source.card.id,
+        source.version,
+      )
 
-    if (!sourceVerified) {
-      const sourceBytes = await this.storage.getObject(source.storageKey)
-
-      if (!sourceBytes) {
-        throw new HttpError(
-          404,
-          `Stored report PDF for ${source.card.pupilName} is missing from private storage.`,
-        )
-      }
-
-      if (
-        sourceBytes.length !== source.version.byteSize ||
-        sha256(sourceBytes) !== source.version.checksum
-      ) {
-        throw new HttpError(
-          500,
-          `Stored report PDF for ${source.card.pupilName} failed integrity verification.`,
-        )
-      }
-    }
-
-    const cachedKey = source.version.releasedStorageKey
-
-    if (
-      cachedKey &&
-      source.version.releasedChecksum &&
-      source.version.releasedByteSize
-    ) {
-      const cached = await this.storage.getObject(cachedKey)
-
-      if (
-        cached &&
-        cached.length === source.version.releasedByteSize &&
-        sha256(cached) === source.version.releasedChecksum
-      ) {
+      if (cached) {
         return {
-          data: cached,
+          data: cached.data,
           pageCount: source.version.pageCount,
-          checksum: source.version.releasedChecksum,
+          checksum: cached.checksum,
         }
       }
     }
@@ -3345,32 +3511,23 @@ export class ReportService {
       throw new HttpError(500, 'The stored report snapshot is invalid')
     }
 
-    const assets = await this.loadAssets(source.version.snapshot)
-    const rendered = await this.render(source.version.snapshot, assets, {
-      released: true,
-    })
+    const assets = await withTiming('report.load_assets', () =>
+      this.loadAssets(source.version.snapshot as ReportSnapshot),
+    )
+    const rendered = await withTiming('report.render_entry', () =>
+      this.render(source.version.snapshot as ReportSnapshot, assets, {
+        released: true,
+        template: effectiveTemplate,
+      }),
+    )
 
-    if (
-      !cachedKey &&
-      source.version.releasedStorageKey == null &&
-      this.repository.setReleasedArtifact
-    ) {
-      const key = `schools/${actor.schoolId}/released-reports/${source.card.id}/v${source.version.version}.pdf`
-
-      try {
-        const stored = await this.storage.putObject(
-          key,
-          rendered.data,
-          'application/pdf',
-        )
-        await this.repository.setReleasedArtifact(actor, source.version.id, {
-          storageKey: stored.key,
-          checksum: stored.checksum,
-          byteSize: stored.byteSize,
-        })
-      } catch {
-        // Caching is an optimisation; the archive entry is still valid.
-      }
+    if (effectiveTemplate === this.deploymentTemplate) {
+      await this.cacheReleasedArtifact(
+        actor,
+        source.card.id,
+        source.version,
+        rendered,
+      )
     }
 
     return {

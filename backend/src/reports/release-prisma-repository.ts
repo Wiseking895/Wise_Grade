@@ -339,24 +339,24 @@ async function assertEligibleTx(tx: Tx, row: BatchRow): Promise<void> {
     issues.push('NO_GENERATED_REPORTS')
   }
 
-  const [school, year, term] = await Promise.all([
-    tx.school.findUnique({
-      where: { id: row.schoolId },
-      select: { isActive: true },
-    }),
-    tx.academicYear.findFirst({
-      where: { id: row.academicYearId, schoolId: row.schoolId },
-      select: { id: true },
-    }),
-    tx.academicTerm.findFirst({
-      where: {
-        id: row.academicTermId,
-        schoolId: row.schoolId,
-        academicYearId: row.academicYearId,
-      },
-      select: { id: true },
-    }),
-  ])
+  // Sequential queries: this helper runs on a single interactive transaction
+  // client and concurrent query() calls on one pg client are deprecated.
+  const school = await tx.school.findUnique({
+    where: { id: row.schoolId },
+    select: { isActive: true },
+  })
+  const year = await tx.academicYear.findFirst({
+    where: { id: row.academicYearId, schoolId: row.schoolId },
+    select: { id: true },
+  })
+  const term = await tx.academicTerm.findFirst({
+    where: {
+      id: row.academicTermId,
+      schoolId: row.schoolId,
+      academicYearId: row.academicYearId,
+    },
+    select: { id: true },
+  })
 
   if (!school?.isActive) {
     issues.push('SCHOOL_INACTIVE')

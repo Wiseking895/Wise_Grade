@@ -9,6 +9,7 @@ import { hashToken } from '../auth/tokens.js'
 import { env } from '../config/env.js'
 import { HttpError } from '../errors/http-error.js'
 import { parseCookies, SESSION_COOKIE_NAME } from '../lib/cookies.js'
+import { withTiming } from '../lib/timing.js'
 
 export interface AuthContext {
   user: UserRecord
@@ -67,8 +68,8 @@ export async function resolveAccountAuth(
     throw new HttpError(401, 'Authentication required', undefined, 'auth_missing')
   }
 
-  const session = await repository.findSessionByTokenHash(
-    hashToken(extracted.token),
+  const session = await withTiming('auth.session_lookup', () =>
+    repository.findSessionByTokenHash(hashToken(extracted.token)),
   )
   const now = new Date()
   const idleTimeoutMs = env.AUTH_IDLE_TIMEOUT_SECONDS * 1000
@@ -95,7 +96,9 @@ export async function resolveAccountAuth(
     throw sessionIdleError()
   }
 
-  const context = await repository.findUserWithMemberships(session.user.id)
+  const context = await withTiming('auth.memberships_lookup', () =>
+    repository.findUserWithMemberships(session.user.id),
+  )
 
   if (!context || !context.user.isActive || context.user.deletedAt) {
     throw new HttpError(
@@ -110,7 +113,7 @@ export async function resolveAccountAuth(
   // invocation, but a persistence failure must never block or fail a valid
   // request or turn a live session into a 401.
   try {
-    await repository.touchSession(session.id)
+    await withTiming('auth.touch_session', () => repository.touchSession(session.id))
   } catch {
     // Best-effort activity tracking; authentication itself already succeeded.
   }

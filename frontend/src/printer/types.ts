@@ -81,8 +81,11 @@ export type PrinterArchiveStatus =
   | 'FAILED'
   | 'EXPIRED'
 
+export type PrinterArchiveJobType = 'BULK_ZIP_DOWNLOAD' | 'BULK_PRINT'
+
 export interface PrinterArchiveJob {
   id: string
+  jobType?: PrinterArchiveJobType
   status: PrinterArchiveStatus
   stage: string
   fileName: string
@@ -98,6 +101,9 @@ export interface PrinterArchiveJob {
   totalBytes: number
   completedBytes: number
   error: string | null
+  errorCategory?: string | null
+  failureCount?: number
+  nextAttemptAt?: string | null
   attempts: number
   createdAt: string
   updatedAt: string

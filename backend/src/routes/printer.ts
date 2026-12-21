@@ -1,4 +1,4 @@
-import { Router, type Request } from 'express'
+import { Router, type Request, type RequestHandler } from 'express'
 import type { z } from 'zod'
 import { parseBody } from '../auth/validation.js'
 import {
@@ -12,6 +12,11 @@ import { requireTrustedOrigin } from '../middleware/csrf.js'
 import { createAuthenticatePrinter } from '../middleware/printer-authenticate.js'
 import { createRateLimiter } from '../middleware/rate-limit.js'
 import type { StorageAdapter } from '../storage/storage.js'
+import {
+  setArchiveDownloadHeaders,
+  streamArchiveDownload,
+} from '../printer/archive-http.js'
+import type { PrinterArchiveJobType } from '../printer/archive-repository.js'
 import type { PrinterArchiveService } from '../printer/archive-service.js'
 import type { PrinterAccessRepository } from '../printer/repository.js'
 import {
@@ -28,6 +33,7 @@ import {
   sendZip,
   setReportBundleHeaders,
 } from '../reports/http.js'
+import { withTiming } from '../lib/timing.js'
 
 export interface PrinterRouterOptions {
   /** Injectable code-entry limiter so tests never depend on wall-clock time. */
@@ -35,49 +41,6 @@ export interface PrinterRouterOptions {
   /** Durable archive job orchestration; required for job endpoints. */
   archiveService?: PrinterArchiveService
   archiveStorage?: StorageAdapter
-}
-
-async function streamArchiveSegments(
-  res: import('express').Response,
-  storage: StorageAdapter,
-  keys: string[],
-  fileName: string,
-  byteSize: number,
-): Promise<void> {
-  res.status(200)
-  res.setHeader('Content-Type', 'application/zip')
-  res.setHeader(
-    'Content-Disposition',
-    `attachment; filename="${fileName.replace(/["\\]/g, '')}"`,
-  )
-  res.setHeader('Cache-Control', 'private, no-store')
-  res.setHeader('X-Content-Type-Options', 'nosniff')
-  res.setHeader('Content-Length', String(byteSize))
-
-  for (const key of keys) {
-    const data = await storage.getObject(key)
-
-    if (!data) {
-      throw new HttpError(410, 'A packaged archive segment is no longer available.')
-    }
-
-    if (!res.write(data)) {
-      await new Promise<void>((resolve, reject) => {
-        const onDrain = () => {
-          res.off('close', onClose)
-          resolve()
-        }
-        const onClose = () => {
-          res.off('drain', onDrain)
-          reject(new HttpError(499, 'Download cancelled'))
-        }
-        res.once('drain', onDrain)
-        res.once('close', onClose)
-      })
-    }
-  }
-
-  res.end()
 }
 
 function parseQuery<T>(schema: z.ZodType<T>, query: unknown): T {
@@ -245,11 +208,10 @@ export function createPrinterRouter(
 
   // Durable archive jobs: creation returns immediately with a pinned version
   // manifest; a protected bounded worker packages releases in the background.
-  router.post(
-    '/reports/archive/jobs',
-    trustedOrigin,
-    authenticate,
-    async (req, res, next) => {
+  const handleCreateJob = (
+    forcedJobType?: PrinterArchiveJobType,
+  ): RequestHandler => {
+    return async (req, res, next) => {
       try {
         if (!req.printerAuth) {
           throw new HttpError(401, 'Authentication required')
@@ -266,128 +228,161 @@ export function createPrinterRouter(
           printerArchiveJobCreateSchema,
           req.body ?? {},
         )
-        const job = await archiveService.create(
-          req.printerAuth,
-          input.classId ?? undefined,
+        if (
+          forcedJobType &&
+          input.jobType &&
+          input.jobType !== forcedJobType
+        ) {
+          throw new HttpError(
+            400,
+            'This endpoint only creates print-ready PDF jobs.',
+          )
+        }
+        const jobType = forcedJobType ?? input.jobType ?? 'BULK_ZIP_DOWNLOAD'
+        const job = await withTiming('http.archive_create', () =>
+          archiveService.create(req.printerAuth!, input.classId ?? undefined, {
+            jobType,
+          }),
         )
 
         res.status(202).json({ data: { job } })
       } catch (error) {
         next(error)
       }
-    },
-  )
+    }
+  }
 
-  router.get(
-    '/reports/archive/jobs/:jobId',
-    authenticate,
-    async (req, res, next) => {
-      try {
-        if (!req.printerAuth) {
-          throw new HttpError(401, 'Authentication required')
-        }
-
-        if (!archiveService) {
-          throw new HttpError(
-            503,
-            'Durable report archives are not configured.',
-          )
-        }
-
-        const job = await archiveService.status(
-          req.printerAuth,
-          String(req.params.jobId ?? ''),
-        )
-        res.status(200).json({ data: { job } })
-      } catch (error) {
-        next(error)
+  const handleJobStatus: RequestHandler = async (req, res, next) => {
+    try {
+      if (!req.printerAuth) {
+        throw new HttpError(401, 'Authentication required')
       }
-    },
-  )
 
+      if (!archiveService) {
+        throw new HttpError(
+          503,
+          'Durable report archives are not configured.',
+        )
+      }
+
+      const job = await withTiming('http.archive_status', () =>
+        archiveService.status(
+          req.printerAuth!,
+          String(req.params.jobId ?? ''),
+        ),
+      )
+      res.status(200).json({ data: { job } })
+    } catch (error) {
+      next(error)
+    }
+  }
+
+  const handleJobRetry: RequestHandler = async (req, res, next) => {
+    try {
+      if (!req.printerAuth) {
+        throw new HttpError(401, 'Authentication required')
+      }
+
+      if (!archiveService) {
+        throw new HttpError(
+          503,
+          'Durable report archives are not configured.',
+        )
+      }
+
+      const job = await withTiming('http.archive_retry', () =>
+        archiveService.retry(
+          req.printerAuth!,
+          String(req.params.jobId ?? ''),
+        ),
+      )
+      res.status(202).json({ data: { job } })
+    } catch (error) {
+      next(error)
+    }
+  }
+
+  const handleJobDownload: RequestHandler = async (req, res, next) => {
+    try {
+      if (!req.printerAuth) {
+        throw new HttpError(401, 'Authentication required')
+      }
+
+      if (!archiveService || !archiveStorage) {
+        throw new HttpError(
+          503,
+          'Durable report archives are not configured.',
+        )
+      }
+
+      const queryToken =
+        typeof req.query.token === 'string' ? req.query.token : null
+      const headerToken = req.get('x-archive-token') ?? null
+      const download = await withTiming('http.archive_prepare_download', () =>
+        archiveService.prepareDownload(
+          req.printerAuth!,
+          String(req.params.jobId ?? ''),
+          queryToken ?? headerToken,
+        ),
+      )
+
+      setArchiveDownloadHeaders(res, download)
+
+      try {
+        await streamArchiveDownload(res, archiveStorage, download)
+        await withTiming('http.archive_finish_download', () =>
+          archiveService.finishDownload(download.job.id),
+        )
+      } catch (error) {
+        if (res.headersSent) {
+          res.destroy()
+          return
+        }
+        throw error
+      }
+    } catch (error) {
+      next(error)
+    }
+  }
+
+  router.post(
+    '/reports/archive/jobs',
+    trustedOrigin,
+    authenticate,
+    handleCreateJob(),
+  )
+  router.get('/reports/archive/jobs/:jobId', authenticate, handleJobStatus)
   router.post(
     '/reports/archive/jobs/:jobId/retry',
     trustedOrigin,
     authenticate,
-    async (req, res, next) => {
-      try {
-        if (!req.printerAuth) {
-          throw new HttpError(401, 'Authentication required')
-        }
-
-        if (!archiveService) {
-          throw new HttpError(
-            503,
-            'Durable report archives are not configured.',
-          )
-        }
-
-        const job = await archiveService.retry(
-          req.printerAuth,
-          String(req.params.jobId ?? ''),
-        )
-        res.status(202).json({ data: { job } })
-      } catch (error) {
-        next(error)
-      }
-    },
+    handleJobRetry,
   )
-
   router.get(
     '/reports/archive/jobs/:jobId/download',
     authenticate,
-    async (req, res, next) => {
-      try {
-        if (!req.printerAuth) {
-          throw new HttpError(401, 'Authentication required')
-        }
+    handleJobDownload,
+  )
 
-        if (!archiveService || !archiveStorage) {
-          throw new HttpError(
-            503,
-            'Durable report archives are not configured.',
-          )
-        }
-
-        const queryToken =
-          typeof req.query.token === 'string' ? req.query.token : null
-        const headerToken = req.get('x-archive-token') ?? null
-        const download = await archiveService.prepareDownload(
-          req.printerAuth,
-          String(req.params.jobId ?? ''),
-          queryToken ?? headerToken,
-        )
-
-        setReportBundleHeaders(res, {
-          included: download.job.includedCount,
-          excluded: download.job.manifest.excluded.map((item) => ({
-            pupilName: item.pupilName,
-            admissionNumber: item.admissionNumber,
-            reason: item.reason,
-          })),
-          fileName: download.fileName,
-        })
-
-        try {
-          await streamArchiveSegments(
-            res,
-            archiveStorage,
-            download.keys,
-            download.fileName,
-            download.byteSize,
-          )
-          await archiveService.finishDownload(download.job.id)
-        } catch (error) {
-          if (res.headersSent) {
-            res.destroy()
-            return
-          }
-          throw error
-        }
-      } catch (error) {
-        next(error)
-      }
-    },
+  // Print-ready combined PDF jobs. These use the same durable architecture as
+  // ZIP archives but always produce a single verified PDF for inline printing.
+  router.post(
+    '/reports/print/jobs',
+    trustedOrigin,
+    authenticate,
+    handleCreateJob('BULK_PRINT'),
+  )
+  router.get('/reports/print/jobs/:jobId', authenticate, handleJobStatus)
+  router.post(
+    '/reports/print/jobs/:jobId/retry',
+    trustedOrigin,
+    authenticate,
+    handleJobRetry,
+  )
+  router.get(
+    '/reports/print/jobs/:jobId/download',
+    authenticate,
+    handleJobDownload,
   )
 
   router.get('/school-logo', authenticate, async (req, res, next) => {

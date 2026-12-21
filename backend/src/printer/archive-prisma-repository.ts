@@ -4,10 +4,27 @@ import type {
   CreatePrinterArchiveJobInput,
   PrinterArchiveJobPatch,
   PrinterArchiveJobRecord,
+  PrinterArchiveJobType,
   PrinterArchiveManifest,
   PrinterArchiveRepository,
+  PrinterArchiveRequesterKind,
+  PrinterArchiveScopeInput,
   PrinterArchiveStatus,
 } from './archive-repository.js'
+
+const ACTIVE_STATUSES: PrinterArchiveStatus[] = [
+  'PREPARING',
+  'COLLECTING',
+  'COMPRESSING',
+  'READY',
+  'DOWNLOADING',
+]
+
+const RUNNABLE_STATUSES: PrinterArchiveStatus[] = [
+  'PREPARING',
+  'COLLECTING',
+  'COMPRESSING',
+]
 
 function manifestFromJson(value: unknown): PrinterArchiveManifest {
   if (!value || typeof value !== 'object') {
@@ -15,6 +32,8 @@ function manifestFromJson(value: unknown): PrinterArchiveManifest {
   }
 
   const record = value as Record<string, unknown>
+  const assembly = record.assembly
+
   return {
     entries: Array.isArray(record.entries)
       ? (record.entries as PrinterArchiveManifest['entries'])
@@ -22,14 +41,21 @@ function manifestFromJson(value: unknown): PrinterArchiveManifest {
     excluded: Array.isArray(record.excluded)
       ? (record.excluded as PrinterArchiveManifest['excluded'])
       : [],
+    ...(assembly && typeof assembly === 'object'
+      ? { assembly: assembly as PrinterArchiveManifest['assembly'] }
+      : {}),
   }
 }
 
 function mapJob(row: {
   id: string
   schoolId: string
-  grantId: string
-  sessionId: string
+  grantId: string | null
+  sessionId: string | null
+  jobType: string
+  requesterKind: string
+  requesterUserId: string | null
+  requesterMembershipId: string | null
   academicYearId: string
   academicTermId: string
   classId: string | null
@@ -49,6 +75,9 @@ function mapJob(row: {
   objectKey: string | null
   centralKey: string | null
   error: string | null
+  errorCategory: string | null
+  failureCount: number
+  nextAttemptAt: Date | null
   attempts: number
   downloadTokenHash: string | null
   downloadExpiresAt: Date | null
@@ -65,6 +94,10 @@ function mapJob(row: {
     schoolId: row.schoolId,
     grantId: row.grantId,
     sessionId: row.sessionId,
+    jobType: row.jobType as PrinterArchiveJobType,
+    requesterKind: row.requesterKind as PrinterArchiveRequesterKind,
+    requesterUserId: row.requesterUserId,
+    requesterMembershipId: row.requesterMembershipId,
     academicYearId: row.academicYearId,
     academicTermId: row.academicTermId,
     classId: row.classId,
@@ -84,6 +117,9 @@ function mapJob(row: {
     objectKey: row.objectKey,
     centralKey: row.centralKey,
     error: row.error,
+    errorCategory: row.errorCategory,
+    failureCount: row.failureCount,
+    nextAttemptAt: row.nextAttemptAt,
     attempts: row.attempts,
     downloadTokenHash: row.downloadTokenHash,
     downloadExpiresAt: row.downloadExpiresAt,
@@ -121,6 +157,9 @@ function patchData(
   if (patch.objectKey !== undefined) data.objectKey = patch.objectKey
   if (patch.centralKey !== undefined) data.centralKey = patch.centralKey
   if (patch.error !== undefined) data.error = patch.error
+  if (patch.errorCategory !== undefined) data.errorCategory = patch.errorCategory
+  if (patch.failureCount !== undefined) data.failureCount = patch.failureCount
+  if (patch.nextAttemptAt !== undefined) data.nextAttemptAt = patch.nextAttemptAt
   if (patch.attempts !== undefined) data.attempts = patch.attempts
   if (patch.downloadTokenHash !== undefined) {
     data.downloadTokenHash = patch.downloadTokenHash
@@ -138,9 +177,50 @@ function patchData(
   return data
 }
 
+/**
+ * Builds the requester/scope predicate used for dedupe and version supersede.
+ * Missing requester identity returns `null` so a query can never accidentally
+ * widen to every grant or administrator in the school.
+ */
+function scopeWhere(
+  input: PrinterArchiveScopeInput,
+): Prisma.PrinterArchiveJobWhereInput | null {
+  const requesterKind = input.requesterKind ?? 'PRINTER_GRANT'
+  const jobType = input.jobType ?? 'BULK_ZIP_DOWNLOAD'
+
+  if (requesterKind === 'SCHOOL_ADMIN') {
+    if (!input.requesterUserId) {
+      return null
+    }
+
+    return {
+      schoolId: input.schoolId,
+      requesterKind,
+      requesterUserId: input.requesterUserId,
+      scopeKey: input.scopeKey,
+      jobType,
+    }
+  }
+
+  if (!input.grantId) {
+    return null
+  }
+
+  return {
+    schoolId: input.schoolId,
+    requesterKind,
+    grantId: input.grantId,
+    scopeKey: input.scopeKey,
+    jobType,
+  }
+}
+
 export function createPrismaPrinterArchiveRepository(): PrinterArchiveRepository {
   return {
     async create(input: CreatePrinterArchiveJobInput) {
+      const requesterKind = input.requesterKind ?? 'PRINTER_GRANT'
+      const jobType = input.jobType ?? 'BULK_ZIP_DOWNLOAD'
+
       try {
         const row = await getPrismaClient().printerArchiveJob.create({
           data: {
@@ -148,6 +228,10 @@ export function createPrismaPrinterArchiveRepository(): PrinterArchiveRepository
             schoolId: input.schoolId,
             grantId: input.grantId,
             sessionId: input.sessionId,
+            jobType,
+            requesterKind,
+            requesterUserId: input.requesterUserId ?? null,
+            requesterMembershipId: input.requesterMembershipId ?? null,
             academicYearId: input.academicYearId,
             academicTermId: input.academicTermId,
             classId: input.classId,
@@ -165,27 +249,28 @@ export function createPrismaPrinterArchiveRepository(): PrinterArchiveRepository
         return mapJob(row)
       } catch (error) {
         // The partial unique index on active jobs is the cross-instance guard
-        // against duplicate concurrent archives for the same version set.
+        // against duplicate concurrent jobs for the same version set.
         if ((error as { code?: string }).code === 'P2002') {
-          const reusable = await getPrismaClient().printerArchiveJob.findFirst({
-            where: {
-              schoolId: input.schoolId,
-              grantId: input.grantId,
-              scopeKey: input.scopeKey,
-              versionSetHash: input.versionSetHash,
-              status: {
-                in: [
-                  'PREPARING',
-                  'COLLECTING',
-                  'COMPRESSING',
-                  'READY',
-                  'DOWNLOADING',
-                ],
-              },
-              expiresAt: { gt: new Date() },
-            },
-            orderBy: { createdAt: 'desc' },
+          const where = scopeWhere({
+            schoolId: input.schoolId,
+            grantId: input.grantId,
+            requesterKind,
+            requesterUserId: input.requesterUserId,
+            scopeKey: input.scopeKey,
+            jobType,
+            now: new Date(),
           })
+          const reusable = where
+            ? await getPrismaClient().printerArchiveJob.findFirst({
+                where: {
+                  ...where,
+                  versionSetHash: input.versionSetHash,
+                  status: { in: ACTIVE_STATUSES },
+                  expiresAt: { gt: new Date() },
+                },
+                orderBy: { createdAt: 'desc' },
+              })
+            : null
 
           if (reusable) {
             return mapJob(reusable)
@@ -204,21 +289,17 @@ export function createPrismaPrinterArchiveRepository(): PrinterArchiveRepository
     },
 
     async findReusable(input) {
+      const where = scopeWhere(input)
+
+      if (!where) {
+        return null
+      }
+
       const row = await getPrismaClient().printerArchiveJob.findFirst({
         where: {
-          schoolId: input.schoolId,
-          grantId: input.grantId,
-          scopeKey: input.scopeKey,
+          ...where,
           versionSetHash: input.versionSetHash,
-          status: {
-            in: [
-              'PREPARING',
-              'COLLECTING',
-              'COMPRESSING',
-              'READY',
-              'DOWNLOADING',
-            ],
-          },
+          status: { in: ACTIVE_STATUSES },
           expiresAt: { gt: input.now },
         },
         orderBy: { createdAt: 'desc' },
@@ -227,22 +308,18 @@ export function createPrismaPrinterArchiveRepository(): PrinterArchiveRepository
     },
 
     async expireOtherVersions(input) {
+      const where = scopeWhere(input)
+
+      if (!where) {
+        return []
+      }
+
       const prisma = getPrismaClient()
       const rows = await prisma.printerArchiveJob.findMany({
         where: {
-          schoolId: input.schoolId,
-          grantId: input.grantId,
-          scopeKey: input.scopeKey,
+          ...where,
           versionSetHash: { not: input.keepVersionSetHash },
-          status: {
-            in: [
-              'PREPARING',
-              'COLLECTING',
-              'COMPRESSING',
-              'READY',
-              'DOWNLOADING',
-            ],
-          },
+          status: { in: ACTIVE_STATUSES },
         },
       })
 
@@ -250,12 +327,15 @@ export function createPrismaPrinterArchiveRepository(): PrinterArchiveRepository
         return []
       }
 
+      const now = input.now
       await prisma.printerArchiveJob.updateMany({
         where: { id: { in: rows.map((row) => row.id) } },
-        data: { status: 'EXPIRED' },
+        data: { status: 'EXPIRED', updatedAt: now },
       })
 
-      return rows.map((row) => mapJob({ ...row, status: 'EXPIRED' }))
+      return rows.map((row) =>
+        mapJob({ ...row, status: 'EXPIRED', updatedAt: now }),
+      )
     },
 
     async findByDownloadTokenHash(tokenHash) {
@@ -272,10 +352,20 @@ export function createPrismaPrinterArchiveRepository(): PrinterArchiveRepository
         const claimed = await tx.printerArchiveJob.updateMany({
           where: {
             id: jobId,
-            status: { in: ['PREPARING', 'COLLECTING', 'COMPRESSING'] },
-            OR: [
-              { workerLeaseUntil: null },
-              { workerLeaseUntil: { lt: input.now } },
+            status: { in: RUNNABLE_STATUSES },
+            AND: [
+              {
+                OR: [
+                  { workerLeaseUntil: null },
+                  { workerLeaseUntil: { lt: input.now } },
+                ],
+              },
+              {
+                OR: [
+                  { nextAttemptAt: null },
+                  { nextAttemptAt: { lte: input.now } },
+                ],
+              },
             ],
           },
           data: {
@@ -316,14 +406,19 @@ export function createPrismaPrinterArchiveRepository(): PrinterArchiveRepository
     async listRunnable(now, limit) {
       const rows = await getPrismaClient().printerArchiveJob.findMany({
         where: {
-          OR: [
+          status: { in: RUNNABLE_STATUSES },
+          AND: [
             {
-              status: { in: ['PREPARING', 'COLLECTING', 'COMPRESSING'] },
-              workerLeaseUntil: { lt: now },
+              OR: [
+                { workerLeaseUntil: { lt: now } },
+                { workerLeaseUntil: null },
+              ],
             },
             {
-              status: { in: ['PREPARING', 'COLLECTING', 'COMPRESSING'] },
-              workerLeaseUntil: null,
+              OR: [
+                { nextAttemptAt: null },
+                { nextAttemptAt: { lte: now } },
+              ],
             },
           ],
           expiresAt: { gt: now },

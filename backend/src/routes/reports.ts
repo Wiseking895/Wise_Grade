@@ -35,9 +35,17 @@ import {
 } from '../reports/recovery-service.js'
 import type { ReportRefreshService } from '../reports/refresh-service.js'
 import {
+  setArchiveDownloadHeaders,
+  streamArchiveDownload,
+} from '../printer/archive-http.js'
+import type { PrinterArchiveService } from '../printer/archive-service.js'
+import type { StorageAdapter } from '../storage/storage.js'
+import { withTiming } from '../lib/timing.js'
+import {
   classRankingsQuerySchema,
   reportAssetSchema,
   reportClassesQuerySchema,
+  reportCollectionJobCreateSchema,
   reportCollectionQuerySchema,
   reportEligibilityQuerySchema,
   reportInputQuerySchema,
@@ -179,6 +187,12 @@ function sendPreviewAsset(
   res.end(asset.data)
 }
 
+export interface ReportsArchiveOptions {
+  /** Durable bulk job orchestration; required for collection job endpoints. */
+  archiveService?: PrinterArchiveService
+  archiveStorage?: StorageAdapter
+}
+
 /**
  * Phase 5 internal report routes.
  *
@@ -194,11 +208,14 @@ export function createReportsRouter(
   workflow: ReportWorkflowService,
   recovery?: ReportRecoveryService,
   refresh?: ReportRefreshService,
+  archive?: ReportsArchiveOptions,
 ): Router {
   const router = Router()
   const authenticate = createAuthenticate(authRepository)
   const schoolAccess = requireSchoolAccess(authRepository)
   const trustedOrigin = requireTrustedOrigin(trustedOrigins)
+  const archiveService = archive?.archiveService
+  const archiveStorage = archive?.archiveStorage
   const admin = requireRole('SCHOOL_ADMIN')
   const classTeacher = requireRole('CLASS_TEACHER')
   const recordsReader = requireRole('SCHOOL_ADMIN', 'CLASS_TEACHER')
@@ -424,6 +441,133 @@ export function createReportsRouter(
           fileName: archive.fileName,
         })
         sendZip(res, archive.data, archive.fileName)
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  // Durable bulk Print All / Download All jobs for school administrators.
+  // Creation pins the exact released versions and returns immediately; the
+  // protected worker prepares the combined PDF or ZIP in bounded runs.
+  router.post(
+    '/:schoolId/reports/collections/jobs',
+    admin,
+    async (req, res, next) => {
+      try {
+        if (!archiveService) {
+          throw new HttpError(
+            503,
+            'Durable report collections are not configured.',
+          )
+        }
+
+        const input = parseBody(reportCollectionJobCreateSchema, req.body ?? {})
+        const actor = actorFromRequest(req)
+        const job = await withTiming('http.admin_job_create', () =>
+          archiveService.create(
+            { kind: 'SCHOOL_ADMIN', actor },
+            input.classId ?? undefined,
+            {
+              jobType: input.jobType ?? 'BULK_ZIP_DOWNLOAD',
+              academicTermId: input.academicTermId,
+            },
+          ),
+        )
+        res.status(202).json({ data: { job } })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  router.get(
+    '/:schoolId/reports/collections/jobs/:jobId',
+    admin,
+    async (req, res, next) => {
+      try {
+        if (!archiveService) {
+          throw new HttpError(
+            503,
+            'Durable report collections are not configured.',
+          )
+        }
+
+        const job = await withTiming('http.admin_job_status', () =>
+          archiveService.status(
+            { kind: 'SCHOOL_ADMIN', actor: actorFromRequest(req) },
+            routeParam(req, 'jobId'),
+          ),
+        )
+        res.status(200).json({ data: { job } })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  router.post(
+    '/:schoolId/reports/collections/jobs/:jobId/retry',
+    admin,
+    async (req, res, next) => {
+      try {
+        if (!archiveService) {
+          throw new HttpError(
+            503,
+            'Durable report collections are not configured.',
+          )
+        }
+
+        const job = await withTiming('http.admin_job_retry', () =>
+          archiveService.retry(
+            { kind: 'SCHOOL_ADMIN', actor: actorFromRequest(req) },
+            routeParam(req, 'jobId'),
+          ),
+        )
+        res.status(202).json({ data: { job } })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  router.get(
+    '/:schoolId/reports/collections/jobs/:jobId/download',
+    admin,
+    async (req, res, next) => {
+      try {
+        if (!archiveService || !archiveStorage) {
+          throw new HttpError(
+            503,
+            'Durable report collections are not configured.',
+          )
+        }
+
+        const queryToken =
+          typeof req.query.token === 'string' ? req.query.token : null
+        const headerToken = req.get('x-archive-token') ?? null
+        const download = await withTiming('http.admin_job_prepare_download', () =>
+          archiveService.prepareDownload(
+            { kind: 'SCHOOL_ADMIN', actor: actorFromRequest(req) },
+            routeParam(req, 'jobId'),
+            queryToken ?? headerToken,
+          ),
+        )
+
+        setArchiveDownloadHeaders(res, download)
+
+        try {
+          await streamArchiveDownload(res, archiveStorage, download)
+          await withTiming('http.admin_job_finish_download', () =>
+            archiveService.finishDownload(download.job.id),
+          )
+        } catch (error) {
+          if (res.headersSent) {
+            res.destroy()
+            return
+          }
+          throw error
+        }
       } catch (error) {
         next(error)
       }

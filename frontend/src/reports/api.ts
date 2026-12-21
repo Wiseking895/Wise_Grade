@@ -17,6 +17,8 @@ import type {
   ReportCard,
   ReportCardDetail,
   ReportClass,
+  ReportCollectionJob,
+  ReportCollectionJobType,
   ReportCollectionPlan,
   ReportEligibilityResult,
   ReportInput,
@@ -485,6 +487,68 @@ export function fetchReportCollectionArchive(
       })}`,
     ),
     'application/zip',
+  )
+}
+
+/**
+ * Durable bulk job endpoints. Creation resolves and pins the exact released
+ * versions, then returns immediately; the protected worker prepares the
+ * combined PDF or ZIP outside the browser request.
+ */
+export function createReportCollectionJob(
+  schoolId: string,
+  input: {
+    academicTermId: string
+    classId?: string
+    jobType: ReportCollectionJobType
+  },
+) {
+  return apiRequest<{ job: ReportCollectionJob }>(
+    reportPath(schoolId, '/collections/jobs'),
+    {
+      method: 'POST',
+      body: {
+        academicTermId: input.academicTermId,
+        classId: input.classId || null,
+        jobType: input.jobType,
+      },
+    },
+  )
+}
+
+export function getReportCollectionJob(schoolId: string, jobId: string) {
+  return apiRequest<{ job: ReportCollectionJob }>(
+    reportPath(
+      schoolId,
+      `/collections/jobs/${encodeURIComponent(jobId)}`,
+    ),
+  )
+}
+
+export function retryReportCollectionJob(schoolId: string, jobId: string) {
+  return apiRequest<{ job: ReportCollectionJob }>(
+    reportPath(
+      schoolId,
+      `/collections/jobs/${encodeURIComponent(jobId)}/retry`,
+    ),
+    { method: 'POST', body: {} },
+  )
+}
+
+export function downloadReportCollectionJob(
+  schoolId: string,
+  jobId: string,
+  token: string,
+  jobType: ReportCollectionJobType,
+): Promise<ReportBundle> {
+  return fetchReportBundle(
+    reportPath(
+      schoolId,
+      `/collections/jobs/${encodeURIComponent(jobId)}/download${queryString({
+        token,
+      })}`,
+    ),
+    jobType === 'BULK_PRINT' ? 'application/pdf' : 'application/zip',
   )
 }
 
