@@ -543,6 +543,15 @@ export interface ReportBatchDetail extends ReportBatchRecord {
  * Persistence boundary for Phase 5. All methods are tenant-scoped by the
  * actor's schoolId; no method accepts a school id that can override it.
  */
+/**
+ * One card plus every version it owns. Returned by the batched collection
+ * lookup so bulk print/archive planning does not issue a query per pupil.
+ */
+export interface ReportCollectionSource {
+  card: ReportCardRecord
+  versions: ReportVersionRecord[]
+}
+
 export interface ReportRepository {
   getSettings(
     actor: ReportActor,
@@ -760,6 +769,18 @@ export interface ReportRepository {
       accessibleClassIds: string[] | null
     },
   ): Promise<ReportCardRecord[]>
+
+  /**
+   * Loads every card in the term/class scope together with all of its versions
+   * in one bounded round trip. Bulk print/archive planning must not issue one
+   * query per pupil. When `includeSnapshot` is false the (potentially large)
+   * snapshot JSON is not selected, which keeps the metadata-only plan cheap.
+   */
+  listCollectionSources(
+    actor: ReportActor,
+    filter: { academicTermId: string; classId?: string },
+    options?: { includeSnapshot?: boolean },
+  ): Promise<ReportCollectionSource[]>
 
   getCard(
     actor: ReportActor,

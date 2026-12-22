@@ -2054,9 +2054,24 @@ describe('durable report generation worker', () => {
       dest: '/api/report-worker',
     })
     expect(config.routes[1]).toMatchObject({
+      src: '/api/report-worker',
+      dest: '/api/report-worker',
+    })
+    expect(config.routes[2]).toMatchObject({
       src: '/(.*)',
       dest: '/api',
     })
+    // The dedicated worker route must precede the catch-all, otherwise Vercel
+    // sends direct `/api/report-worker` calls to the main API function and the
+    // worker appears to 404.
+    const workerRouteIndex = config.routes.findIndex(
+      (route) => route.src === '/api/report-worker',
+    )
+    const catchAllIndex = config.routes.findIndex(
+      (route) => route.src === '/(.*)',
+    )
+    expect(workerRouteIndex).toBeGreaterThanOrEqual(0)
+    expect(catchAllIndex).toBeGreaterThan(workerRouteIndex)
     expect(config.functions['api/index.js']?.maxDuration).toBe(60)
     expect(config.functions['api/report-worker.js']?.maxDuration).toBe(60)
     expect(config.crons).toEqual(
@@ -2067,7 +2082,7 @@ describe('durable report generation worker', () => {
       ]),
     )
     expect(readFileSync(workerEntryPath, 'utf8')).toContain(
-      'createServerlessHandler',
+      'createReportWorkerHandler',
     )
   })
 

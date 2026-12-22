@@ -17,6 +17,17 @@
       ]
     },
     {
+      "src": "/api/report-worker",
+      "dest": "/api/report-worker",
+      "transforms": [
+        {
+          "type": "request.path",
+          "op": "set",
+          "args": "/api/internal/reports"
+        }
+      ]
+    },
+    {
       "src": "/(.*)",
       "dest": "/api",
       "transforms": [

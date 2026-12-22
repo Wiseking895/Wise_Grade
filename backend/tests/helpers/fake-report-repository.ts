@@ -1049,6 +1049,34 @@ export class FakeReportRepository implements ReportRepository {
     })
   }
 
+  async listCollectionSources(
+    actor: ReportActor,
+    filter: { academicTermId: string; classId?: string },
+    options?: { includeSnapshot?: boolean },
+  ) {
+    const includeSnapshot = options?.includeSnapshot ?? false
+
+    return [...this.cards.values()]
+      .filter((card) => {
+        if (card.schoolId !== actor.schoolId) return false
+        if (card.academicTermId !== filter.academicTermId) return false
+        if (filter.classId && card.classId !== filter.classId) return false
+        return true
+      })
+      .map((card) => ({
+        card,
+        versions: [...this.versions.values()]
+          .filter((item) => item.reportCardId === card.id)
+          .sort((a, b) => b.version - a.version)
+          .map((version) => {
+            const resolved = this.withReleaseStatus(version)
+            return includeSnapshot
+              ? resolved
+              : { ...resolved, snapshot: null }
+          }),
+      }))
+  }
+
   async getCard(actor: ReportActor, reportCardId: string) {
     const card = [...this.cards.values()].find(
       (item) => item.id === reportCardId && item.schoolId === actor.schoolId,

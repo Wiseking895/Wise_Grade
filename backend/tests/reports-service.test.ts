@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { HttpError } from '../src/errors/http-error.js'
 import { ReportService } from '../src/reports/service.js'
 import { FOOTER_TEXT } from '../src/reports/display.js'
@@ -585,6 +585,48 @@ describe('bulk report collections', () => {
       expect(item.admissionNumber.length).toBeGreaterThan(0)
       expect(item.version).toBe(1)
     }
+  })
+
+  it('resolves every bulk source with one bounded lookup regardless of pupil count', async () => {
+    const { service, repository } = await releasedSetup()
+    const listSpy = vi.spyOn(repository, 'listCollectionSources')
+    const cardSpy = vi.spyOn(repository, 'getCard')
+
+    const first = await service.planReportCollection(admin, {
+      academicTermId: 'term-1',
+    })
+    expect(first.included).toHaveLength(3)
+    expect(listSpy).toHaveBeenCalledTimes(1)
+    expect(listSpy.mock.calls[0]?.[2]).toEqual({ includeSnapshot: false })
+
+    const baseCard = [...repository.cards.values()][0]!
+    const baseVersion = [...repository.versions.values()][0]!
+
+    for (let index = 0; index < 60; index += 1) {
+      const cardId = `card-bulk-${index}`
+      repository.cards.set(cardId, {
+        ...baseCard,
+        id: cardId,
+        pupilId: `pupil-bulk-${index}`,
+        pupilName: `Bulk Pupil ${index}`,
+        admissionNumber: `ADM-B${index}`,
+      })
+      repository.versions.set(`${cardId}:1`, {
+        ...baseVersion,
+        id: `version-bulk-${index}`,
+        reportCardId: cardId,
+        version: 1,
+      })
+    }
+
+    const second = await service.planReportCollection(admin, {
+      academicTermId: 'term-1',
+    })
+
+    expect(second.included).toHaveLength(63)
+    // One bounded lookup per plan, never one getCard per pupil.
+    expect(listSpy).toHaveBeenCalledTimes(2)
+    expect(cardSpy).not.toHaveBeenCalled()
   })
 
   it('archives individual released PDFs and records a bulk audit entry', async () => {

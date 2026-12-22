@@ -74,6 +74,44 @@ function fullName(pupil: {
     .trim()
 }
 
+function mapCollectionCard(
+  row: {
+    id: string
+    schoolId: string
+    academicYearId: string
+    academicTermId: string
+    classId: string
+    pupilId: string
+    currentVersion: number
+    createdAt: Date
+    updatedAt: Date
+    class: { name: string }
+    pupil: {
+      firstName: string
+      lastName: string
+      otherNames: string | null
+      admissionNumber: string
+    }
+  },
+  versionCount: number,
+): ReportCardRecord {
+  return {
+    id: row.id,
+    schoolId: row.schoolId,
+    academicYearId: row.academicYearId,
+    academicTermId: row.academicTermId,
+    classId: row.classId,
+    className: row.class.name,
+    pupilId: row.pupilId,
+    pupilName: fullName(row.pupil),
+    admissionNumber: row.pupil.admissionNumber,
+    currentVersion: row.currentVersion,
+    versionCount,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  }
+}
+
 function mapFailureRow(
   row: {
     id: string
@@ -369,15 +407,36 @@ const versionGeneratorInclude = {
   batch: { select: { releaseStatus: true } },
 } satisfies Prisma.ReportCardVersionInclude
 
-type VersionRow = Prisma.ReportCardVersionGetPayload<{
-  include: typeof versionGeneratorInclude
-}>
-
-function generatorName(row: VersionRow): string | null {
+function generatorName(row: {
+  generatedBy: { user: { firstName: string; lastName: string } } | null
+}): string | null {
   return row.generatedBy
     ? `${row.generatedBy.user.firstName} ${row.generatedBy.user.lastName}`.trim()
     : null
 }
+
+/**
+ * Version fields needed for bulk planning. `snapshot` is deliberately absent:
+ * the metadata-only plan must not transfer every report's JSON body.
+ */
+const collectionVersionSelect = {
+  id: true,
+  reportCardId: true,
+  batchId: true,
+  version: true,
+  checksum: true,
+  byteSize: true,
+  pageCount: true,
+  generatedAt: true,
+  storageKey: true,
+  releasedStorageKey: true,
+  releasedChecksum: true,
+  releasedByteSize: true,
+  generatedBy: {
+    include: { user: { select: { firstName: true, lastName: true } } },
+  },
+  batch: { select: { releaseStatus: true } },
+} satisfies Prisma.ReportCardVersionSelect
 
 async function audit(
   tx: Tx | ReturnType<typeof getPrismaClient>,
@@ -1983,6 +2042,81 @@ export function createPrismaReportRepository(): ReportRepository {
           updatedAt: row.updatedAt,
         }),
       )
+    },
+
+    async listCollectionSources(actor, filter, options) {
+      const prisma = getPrismaClient()
+      const includeSnapshot = options?.includeSnapshot ?? false
+      const where: Prisma.ReportCardWhereInput = {
+        schoolId: actor.schoolId,
+        academicTermId: filter.academicTermId,
+        ...(filter.classId ? { classId: filter.classId } : {}),
+      }
+      const orderBy: Prisma.ReportCardOrderByWithRelationInput[] = [
+        { class: { sortOrder: 'asc' } },
+        { pupil: { lastName: 'asc' } },
+        { pupil: { firstName: 'asc' } },
+      ]
+      const cardSelect = {
+        id: true,
+        schoolId: true,
+        academicYearId: true,
+        academicTermId: true,
+        classId: true,
+        pupilId: true,
+        currentVersion: true,
+        createdAt: true,
+        updatedAt: true,
+        class: { select: { name: true } },
+        pupil: {
+          select: {
+            firstName: true,
+            lastName: true,
+            otherNames: true,
+            admissionNumber: true,
+          },
+        },
+      } satisfies Prisma.ReportCardSelect
+
+      if (includeSnapshot) {
+        const rows = await prisma.reportCard.findMany({
+          where,
+          orderBy,
+          select: {
+            ...cardSelect,
+            versions: {
+              orderBy: { version: 'desc' },
+              include: versionGeneratorInclude,
+            },
+          },
+        })
+
+        return rows.map((row) => ({
+          card: mapCollectionCard(row, row.versions.length),
+          versions: row.versions.map((version) =>
+            mapVersion(version, generatorName(version)),
+          ),
+        }))
+      }
+
+      const rows = await prisma.reportCard.findMany({
+        where,
+        orderBy,
+        select: {
+          ...cardSelect,
+          versions: {
+            orderBy: { version: 'desc' },
+            select: collectionVersionSelect,
+          },
+        },
+      })
+
+      return rows.map((row) => ({
+        card: mapCollectionCard(row, row.versions.length),
+        versions: row.versions.map((version) =>
+          mapVersion({ ...version, snapshot: null }, generatorName(version)),
+        ),
+      }))
     },
 
     async getCard(actor, reportCardId) {

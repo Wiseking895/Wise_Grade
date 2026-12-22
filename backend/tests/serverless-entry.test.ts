@@ -1,3 +1,4 @@
+import express from 'express'
 import request from 'supertest'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApp, type AppOptions } from '../src/app.js'
@@ -10,7 +11,12 @@ import {
   MockPaymentProvider,
   signMockWebhook,
 } from '../src/billing/provider.js'
-import { createServerlessHandler, getServerlessApp } from '../src/serverless.js'
+import {
+  createReportWorkerHandler,
+  createServerlessHandler,
+  getServerlessApp,
+  REPORT_WORKER_TARGET_PATH,
+} from '../src/serverless.js'
 import { MemoryStorageAdapter } from '../src/storage/storage.js'
 import { registrationBody } from './helpers/auth-fixtures.js'
 import { FakeAuthRepository } from './helpers/fake-auth-repository.js'
@@ -174,6 +180,48 @@ describe('Vercel serverless entry point', () => {
 
     expect(response.status).toBe(404)
     expect(response.body.error.message).toBe('Route not found')
+  })
+})
+
+describe('dedicated report worker serverless entry', () => {
+  it('normalises a direct /api/report-worker invocation to the protected route', async () => {
+    const app = express()
+    app.get(REPORT_WORKER_TARGET_PATH, (req, res) => {
+      res.json({ url: req.url })
+    })
+    const handler = createReportWorkerHandler(() => app)
+
+    const response = await request(handler).get(
+      '/api/report-worker?maxBatches=2',
+    )
+
+    expect(response.status).toBe(200)
+    expect(response.body.url).toBe('/api/internal/reports?maxBatches=2')
+  })
+
+  it('serves the worker route directly instead of falling through to 404', async () => {
+    const handler = createReportWorkerHandler(createTestApp)
+
+    const direct = await request(handler).get('/api/report-worker')
+    const internal = await request(handler).get('/api/internal/reports')
+
+    expect(direct.status).toBe(503)
+    expect(direct.body.error.message).toContain('CRON_SECRET')
+    expect(internal.status).toBe(503)
+    expect(internal.body.error.message).toContain('CRON_SECRET')
+  })
+
+  it('keeps the direct worker entry fail-closed when the secret does not match', async () => {
+    const handler = createReportWorkerHandler(() =>
+      createTestApp({ cronSecret: 'expected-secret' }),
+    )
+
+    const response = await request(handler)
+      .post('/api/report-worker')
+      .set('Authorization', 'Bearer wrong-secret')
+      .send({})
+
+    expect(response.status).toBe(401)
   })
 })
 

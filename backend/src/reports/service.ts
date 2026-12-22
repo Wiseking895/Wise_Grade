@@ -3093,53 +3093,33 @@ export class ReportService {
   private async collectReleasedCards(
     actor: ReportActor,
     filter: { academicTermId: string; classId?: string },
+    includeSnapshot: boolean,
   ): Promise<{
     items: Array<{ card: ReportCardRecord; version: ReportVersionRecord }>
     excluded: ReportCollectionExclusion[]
   }> {
-    const [allCards, releasedCards] = await withTiming('db.list_cards', () =>
-      Promise.all([
-        this.repository.listCards(actor, {
+    // One bounded lookup for the whole scope: every card plus all of its
+    // versions. The previous list-then-getCard loop issued one query per
+    // pupil and made bulk planning grow linearly with the class size.
+    const sources = await withTiming('db.list_collection_sources', () =>
+      this.repository.listCollectionSources(
+        actor,
+        {
           academicTermId: filter.academicTermId,
           classId: filter.classId,
-          releasedOnly: false,
-          accessibleClassIds: null,
-        }),
-        this.repository.listCards(actor, {
-          academicTermId: filter.academicTermId,
-          classId: filter.classId,
-          releasedOnly: true,
-          accessibleClassIds: null,
-        }),
-      ]),
+        },
+        { includeSnapshot },
+      ),
     )
 
-    const releasedIds = new Set(releasedCards.map((card) => card.id))
     const items: Array<{
       card: ReportCardRecord
       version: ReportVersionRecord
     }> = []
     const excluded: ReportCollectionExclusion[] = []
 
-    for (const card of allCards) {
-      if (!releasedIds.has(card.id)) {
-        excluded.push({
-          reportCardId: card.id,
-          pupilName: card.pupilName,
-          admissionNumber: card.admissionNumber,
-          className: card.className,
-          currentVersion: card.currentVersion,
-          reason: 'No released report version is available for this pupil.',
-        })
-        continue
-      }
-
-      const detail = await withTiming('db.get_card', () =>
-        this.repository.getCard(actor, card.id),
-      )
-      const selected = detail
-        ? latestReleasedVersion(detail.versions)
-        : undefined
+    for (const { card, versions } of sources) {
+      const selected = latestReleasedVersion(versions)
 
       if (!selected) {
         excluded.push({
@@ -3168,7 +3148,11 @@ export class ReportService {
     actor: ReportActor,
     filter: { academicTermId: string; classId?: string },
   ): Promise<ReportCollectionPlan> {
-    const { items, excluded } = await this.collectReleasedCards(actor, filter)
+    const { items, excluded } = await this.collectReleasedCards(
+      actor,
+      filter,
+      false,
+    )
 
     return {
       academicTermId: filter.academicTermId,
@@ -3217,7 +3201,7 @@ export class ReportService {
     }
   > {
     const { items, excluded } = await withTiming('report.collect_sources', () =>
-      this.collectReleasedCards(actor, filter),
+      this.collectReleasedCards(actor, filter, true),
     )
     const merged = await PDFDocument.create()
     let included = 0
@@ -3310,7 +3294,7 @@ export class ReportService {
     audit?: ReportAuditContext,
   ): Promise<ReportArchiveResult> {
     const { items, excluded } = await withTiming('report.collect_sources', () =>
-      this.collectReleasedCards(actor, filter),
+      this.collectReleasedCards(actor, filter, true),
     )
     const entries: Array<{ name: string; data: Buffer }> = []
     const usedNames = new Set<string>()
@@ -3416,7 +3400,7 @@ export class ReportService {
     excluded: ReportCollectionExclusion[]
   }> {
     const { items, excluded } = await withTiming('report.collect_sources', () =>
-      this.collectReleasedCards(actor, filter),
+      this.collectReleasedCards(actor, filter, true),
     )
     const sources: ReportArchiveSource[] = []
     const finalExcluded = [...excluded]
