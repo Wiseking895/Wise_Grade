@@ -36,6 +36,7 @@ import { formatBytes } from '../../reports/files'
 import {
   RELEASE_STATUS_SHORT_LABELS,
   releaseTone,
+  versionAttributionLabel,
 } from '../../reports/labels'
 import {
   type PreviewAssetKind,
@@ -138,6 +139,14 @@ export default function ReportCardPage() {
       (version) => version.version === selectedVersion,
     ) ?? null
   const selectedReleased = releaseAllowsPreview(selectedRecord?.releaseStatus)
+  const currentVersionNumber =
+    detail && detail.card.currentVersion > 0
+      ? detail.card.currentVersion
+      : detail?.versions.reduce(
+          (latest, version) =>
+            version.version > latest ? version.version : latest,
+          0,
+        ) ?? 0
 
   const previewKey =
     !schoolId ||
@@ -716,18 +725,21 @@ export default function ReportCardPage() {
 
         <Panel>
           <h2 className="text-base font-bold text-gradely-text">
-            Immutable versions
+            Version history
           </h2>
           <p className="mt-1 text-xs leading-relaxed text-gradely-muted">
-            Each generation creates an immutable version with a stored
-            checksum. A version can only be previewed, printed or downloaded
-            after its batch is explicitly released; the backend then verifies
-            the stored checksum before streaming private bytes.
+            One current version is shown for this pupil; earlier versions stay
+            available as historical records. Each generation stores an
+            immutable version with a checksum and attribution. A version can
+            only be previewed, printed or downloaded after its batch is
+            explicitly released; the backend verifies the stored checksum
+            before streaming private bytes.
           </p>
 
           <div className="mt-4 space-y-2">
             {detail.versions.map((version) => {
               const selected = version.version === selectedVersion
+              const isCurrent = version.version === currentVersionNumber
               const versionReleased = releaseAllowsPreview(
                 version.releaseStatus,
               )
@@ -751,6 +763,9 @@ export default function ReportCardPage() {
                       </p>
                     </div>
                     <div className="flex flex-col items-end gap-1">
+                      <Badge tone={isCurrent ? 'success' : 'neutral'}>
+                        {isCurrent ? 'Current' : 'Historical'}
+                      </Badge>
                       <Badge tone={selected ? 'info' : 'neutral'}>
                         {version.pageCount}p
                       </Badge>
@@ -765,7 +780,7 @@ export default function ReportCardPage() {
                     {version.checksum.slice(0, 24)}…
                   </p>
                   <p className="mt-1 text-xs text-gradely-muted">
-                    {version.generatedByName ?? 'Unknown staff member'} ·{' '}
+                    {versionAttributionLabel(version)} ·{' '}
                     {formatBytes(version.byteSize)}
                   </p>
                   <div className="mt-3 flex flex-wrap gap-2">

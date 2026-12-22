@@ -252,6 +252,9 @@ export function createApp(options: AppOptions = {}): Express {
       repository: printerArchiveRepository,
       reports: reportService,
       storage: reportStorage,
+      concurrency: env.ARCHIVE_WORKER_CONCURRENCY,
+      leaseTtlMs: env.ARCHIVE_WORKER_LEASE_TTL_MS,
+      maxEntriesPerRun: env.ARCHIVE_WORKER_MAX_ENTRIES_PER_RUN,
       audit: (entry) => printerAccessRepository.recordAudit(entry),
       authorizeRequester: async (job) => {
         if (job.requesterKind === 'SCHOOL_ADMIN') {
@@ -699,34 +702,107 @@ export function createApp(options: AppOptions = {}): Express {
     '/api/internal/email',
     createEmailOutboxRouter(emailService, { secret: cronSecret }),
   )
-  app.use(
-    '/api/internal/reports',
-    createReportWorkerRouter(reportWorkerService, {
-      secret: cronSecret,
-      reconcile: async () => {
-        const recovery = await reportRecoveryService.handleReconciliation({
-          maxBatches: 3,
-          budgetMs: 8_000,
-        })
-        let archiveJobs: Awaited<
-          ReturnType<PrinterArchiveService['runWorker']>
-        > = []
-        let expiredArchives = 0
+  // The protected worker is shared by the cron path and the dedicated
+  // serverless entry so both always execute identical auth and budget logic.
+  const reportWorkerRouter = createReportWorkerRouter(reportWorkerService, {
+    secret: cronSecret,
+    reconcile: async (budgetMs) => {
+      const startedAt = Date.now()
+      const reconcileBudgetMs = Math.max(0, Math.floor(budgetMs))
+      const deadlineAt = startedAt + reconcileBudgetMs
+      const remainingBudgetMs = () => Math.max(0, deadlineAt - Date.now())
+      // Archive collection/verification runs first because it is the long
+      // pole; reserve enough of the remaining budget for report recovery.
+      const recoveryReserveMs = Math.min(
+        8_000,
+        Math.max(0, Math.floor(reconcileBudgetMs * 0.25)),
+      )
+      const archiveBudgetMs = Math.max(
+        0,
+        Math.min(30_000, reconcileBudgetMs - recoveryReserveMs),
+      )
+      let archiveJobs: Awaited<
+        ReturnType<PrinterArchiveService['runWorker']>
+      > = []
+      let expiredArchives = 0
+      let archiveError: string | null = null
 
+      if (archiveBudgetMs > 0) {
         try {
           archiveJobs = await printerArchiveService.runWorker({
             maxJobs: 4,
-            timeBudgetMs: 30_000,
+            timeBudgetMs: archiveBudgetMs,
           })
-          expiredArchives = await printerArchiveService.cleanupExpired(20)
-        } catch {
-          // Archive maintenance is bounded and must never hide report results.
+        } catch (error) {
+          archiveError =
+            error instanceof Error
+              ? error.message.slice(0, 300)
+              : 'Archive reconciliation failed'
         }
 
-        return { recovery, archiveJobs, expiredArchives }
-      },
-    }),
-  )
+        try {
+          expiredArchives = await printerArchiveService.cleanupExpired(20)
+        } catch (error) {
+          archiveError ??= (
+            error instanceof Error
+              ? error.message
+              : 'Archive cleanup failed'
+          ).slice(0, 300)
+        }
+      }
+
+      let recovery: Awaited<
+        ReturnType<ReportRecoveryService['handleReconciliation']>
+      > | null = null
+      let recoveryError: string | null = null
+      const recoveryBudgetMs = Math.min(8_000, remainingBudgetMs())
+
+      if (recoveryBudgetMs > 0) {
+        try {
+          recovery = await reportRecoveryService.handleReconciliation({
+            maxBatches: 3,
+            budgetMs: recoveryBudgetMs,
+          })
+        } catch (error) {
+          recoveryError = (
+            error instanceof Error
+              ? error.message
+              : 'Report recovery failed'
+          ).slice(0, 300)
+        }
+      }
+
+      return {
+        budgetMs: reconcileBudgetMs,
+        archive: {
+          status:
+            archiveBudgetMs <= 0
+              ? ('SKIPPED' as const)
+              : archiveError
+                ? ('FAILED' as const)
+                : ('COMPLETED' as const),
+          budgetMs: archiveBudgetMs,
+          jobs: archiveJobs,
+          expiredArchives,
+          error: archiveError,
+        },
+        recovery: {
+          status:
+            recoveryBudgetMs <= 0
+              ? ('SKIPPED' as const)
+              : recoveryError
+                ? ('FAILED' as const)
+                : ('COMPLETED' as const),
+          budgetMs: recoveryBudgetMs,
+          summary: recovery,
+          error: recoveryError,
+        },
+        elapsedMs: Date.now() - startedAt,
+      }
+    },
+  })
+  app.use('/api/internal/reports', reportWorkerRouter)
+  app.use('/api/report-worker', reportWorkerRouter)
 
   app.locals.calendarService = calendarService
   app.locals.calendarScheduler = calendarScheduler

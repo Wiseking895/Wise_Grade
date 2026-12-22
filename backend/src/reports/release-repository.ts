@@ -62,6 +62,9 @@ export interface ReportReleaseVersionRecord {
   academicTermId: string
   classId: string
   snapshot: unknown
+  generatedByName?: string | null
+  generationActorType?: string | null
+  generationActorName?: string | null
 }
 
 export interface ReportReleaseFailureRecord {
@@ -86,6 +89,11 @@ export interface ReportReleaseFailureRecord {
  * A batch plus the denormalized context needed to evaluate release eligibility.
  * Storage object keys never leave the backend response layer.
  */
+export interface ReportReleaseEligibleClass {
+  classId: string
+  className: string
+}
+
 export interface ReportReleaseBatchRecord {
   batch: ReportBatchRecord
   schoolName: string
@@ -96,6 +104,8 @@ export interface ReportReleaseBatchRecord {
   academicTermSchoolId: string
   academicTermYearId: string
   className: string | null
+  /** Every class included in this process for the academic term scope. */
+  eligibleClasses?: ReportReleaseEligibleClass[]
   requestedByName: string | null
   submittedByName: string | null
   reviewedByName: string | null
@@ -108,6 +118,10 @@ export interface ReportReleaseBatchRecord {
   processingCount?: number
   totalEligible?: number
   lastProgressUpdate?: Date | null
+  /** Canonical refresh work linked to this process. */
+  refreshPending?: number
+  refreshProcessing?: number
+  refreshAwaitingAcceptance?: number
 }
 
 export interface ReportReleaseBatchFilter {
@@ -117,6 +131,8 @@ export interface ReportReleaseBatchFilter {
   status?: ReportReleaseStatus
   submittedFrom?: Date
   submittedTo?: Date
+  /** When true, return consolidated historical rows instead of active work. */
+  history?: boolean
 }
 
 export interface ReportReleaseOverview {

@@ -34,7 +34,7 @@ interface StoredCard extends ReportCardRecord {
   academicTermId: string
 }
 
-interface StoredVersion extends ReportVersionRecord {
+export interface StoredVersion extends ReportVersionRecord {
   schoolId: string
   storageKey: string
   snapshot: unknown
@@ -73,6 +73,15 @@ function acceptedSubmissionsFromSnapshot(snapshot: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0
 }
 
+export function snapshotFingerprint(snapshot: unknown): string | null {
+  if (typeof snapshot !== 'object' || snapshot === null) {
+    return null
+  }
+
+  const value = (snapshot as Record<string, unknown>).fingerprint
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
+
 /**
  * In-memory Phase 5 repository used by service and HTTP tests. It mirrors the
  * tenant scoping and immutable-version behaviour of the Prisma implementation
@@ -107,6 +116,16 @@ export class FakeReportRepository implements ReportRepository {
         (item) => item.school.id === schoolId && item.class.id === classId,
       ) ?? null
     )
+  }
+
+  private withCardContext(card: StoredCard): StoredCard {
+    const data = this.findData(card.schoolId, card.classId)
+    return {
+      ...card,
+      schoolName: card.schoolName ?? data?.school.name ?? null,
+      academicYearName: card.academicYearName ?? data?.academicYear.name ?? null,
+      academicTermName: card.academicTermName ?? data?.academicTerm.name ?? null,
+    }
   }
 
   async getSettings(actor: ReportActor, academicTermId: string) {
@@ -968,6 +987,9 @@ export class FakeReportRepository implements ReportRepository {
         academicTermId: input.academicTermId,
         classId: input.classId,
         className: data?.class.name ?? 'Unknown class',
+        schoolName: data?.school.name ?? null,
+        academicYearName: data?.academicYear.name ?? null,
+        academicTermName: data?.academicTerm.name ?? null,
         pupilId: input.pupilId,
         pupilName: pupil ? fullName(pupil) : 'Unknown pupil',
         admissionNumber: pupil?.admissionNumber ?? '',
@@ -1022,31 +1044,33 @@ export class FakeReportRepository implements ReportRepository {
       accessibleClassIds: string[] | null
     },
   ) {
-    return [...this.cards.values()].filter((card) => {
-      if (card.schoolId !== actor.schoolId) return false
-      if (
-        filter.academicTermId &&
-        card.academicTermId !== filter.academicTermId
-      ) {
-        return false
-      }
-      if (filter.classId && card.classId !== filter.classId) return false
-      if (
-        filter.accessibleClassIds !== null &&
-        !filter.accessibleClassIds.includes(card.classId)
-      ) {
-        return false
-      }
-      if (filter.releasedOnly) {
-        const hasReleased = [...this.versions.values()].some(
-          (version) =>
-            version.reportCardId === card.id &&
-            this.withReleaseStatus(version).releaseStatus === 'RELEASED',
-        )
-        if (!hasReleased) return false
-      }
-      return true
-    })
+    return [...this.cards.values()]
+      .map((card) => this.withCardContext(card))
+      .filter((card) => {
+        if (card.schoolId !== actor.schoolId) return false
+        if (
+          filter.academicTermId &&
+          card.academicTermId !== filter.academicTermId
+        ) {
+          return false
+        }
+        if (filter.classId && card.classId !== filter.classId) return false
+        if (
+          filter.accessibleClassIds !== null &&
+          !filter.accessibleClassIds.includes(card.classId)
+        ) {
+          return false
+        }
+        if (filter.releasedOnly) {
+          const hasReleased = [...this.versions.values()].some(
+            (version) =>
+              version.reportCardId === card.id &&
+              this.withReleaseStatus(version).releaseStatus === 'RELEASED',
+          )
+          if (!hasReleased) return false
+        }
+        return true
+      })
   }
 
   async listCollectionSources(
@@ -1064,7 +1088,7 @@ export class FakeReportRepository implements ReportRepository {
         return true
       })
       .map((card) => ({
-        card,
+        card: this.withCardContext(card),
         versions: [...this.versions.values()]
           .filter((item) => item.reportCardId === card.id)
           .sort((a, b) => b.version - a.version)
@@ -1095,7 +1119,7 @@ export class FakeReportRepository implements ReportRepository {
         key(actor.schoolId, card.academicTermId, card.pupilId),
       ) ?? null
 
-    return { card, versions, input }
+    return { card: this.withCardContext(card), versions, input }
   }
 
   async setReleasedArtifact(
@@ -1132,10 +1156,43 @@ export class FakeReportRepository implements ReportRepository {
     }
 
     return {
-      card,
+      card: this.withCardContext(card),
       version: this.withReleaseStatus(found),
       storageKey: found.storageKey,
     }
+  }
+
+  async getVersionsForCards(
+    actor: ReportActor,
+    refs: Array<{ reportCardId: string; version: number }>,
+  ) {
+    const results: Array<{
+      card: ReportCardRecord
+      version: ReportVersionRecord
+      storageKey: string
+    }> = []
+
+    for (const ref of refs) {
+      const card = [...this.cards.values()].find(
+        (item) =>
+          item.id === ref.reportCardId && item.schoolId === actor.schoolId,
+      )
+      const found = this.versions.get(
+        key(ref.reportCardId, String(ref.version)),
+      )
+
+      if (!card || !found || found.schoolId !== actor.schoolId) {
+        continue
+      }
+
+      results.push({
+        card: this.withCardContext(card),
+        version: this.withReleaseStatus(found),
+        storageKey: found.storageKey,
+      })
+    }
+
+    return results
   }
 
   /**
@@ -1211,6 +1268,7 @@ export class FakeReportRepository implements ReportRepository {
           classId: card.classId,
           version: version.version,
           generatedAt: version.generatedAt,
+          fingerprint: snapshotFingerprint(version.snapshot),
           acceptedResultCount: acceptedSubmissionsFromSnapshot(
             version.snapshot,
           ),
@@ -1264,6 +1322,12 @@ export class FakeReportRepository implements ReportRepository {
           filter.batchStatuses &&
           filter.batchStatuses.length > 0 &&
           !filter.batchStatuses.includes(batch.status)
+        ) {
+          return false
+        }
+        if (
+          (!filter.batchStatuses || filter.batchStatuses.length === 0) &&
+          batch.status === 'SUPERSEDED'
         ) {
           return false
         }

@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { buildZipArchive, safeZipName } from '../src/reports/zip.js'
+import {
+  buildZipArchive,
+  reportArchiveFolder,
+  safeZipName,
+  safeZipPath,
+} from '../src/reports/zip.js'
 
 interface ParsedEntry {
   name: string
@@ -68,5 +73,41 @@ describe('report ZIP archive', () => {
     expect(safeZipName('   ')).toBe('report')
     expect(safeZipName('', 'fallback')).toBe('fallback')
     expect(safeZipName('Pupil: 1/2 * "quoted"')).toBe('Pupil- 1-2 - -quoted-')
+  })
+
+  it('preserves canonical nested archive paths while sanitising each segment', () => {
+    expect(safeZipPath('Wise Grade - School - Year - Term/Basic 6/Ada.pdf')).toBe(
+      'Wise Grade - School - Year - Term/Basic 6/Ada.pdf',
+    )
+    expect(safeZipPath('../evil/../../Ada.pdf')).toBe('evil/Ada.pdf')
+    expect(safeZipPath('School\\Term/../Class/Ada.pdf')).toBe(
+      'School/Term/Class/Ada.pdf',
+    )
+    expect(
+      reportArchiveFolder({
+        schoolName: 'Green Valley: Academy',
+        academicYearName: '2025/2026',
+        academicTermName: 'Term 1',
+        className: 'Basic 6',
+      }),
+    ).toBe(
+      'Wise Grade - Green Valley- Academy - 2025-2026 - Term 1/Basic 6',
+    )
+    expect(reportArchiveFolder({})).toBe(
+      'Wise Grade - School - Academic Year - Term/Class',
+    )
+
+    const archive = buildZipArchive([
+      {
+        name: 'Wise Grade - School - Year - Term/Basic 6/Ada.pdf',
+        data: Buffer.from('%PDF-ada'),
+      },
+    ])
+    expect(readZip(archive)).toEqual([
+      {
+        name: 'Wise Grade - School - Year - Term/Basic 6/Ada.pdf',
+        data: '%PDF-ada',
+      },
+    ])
   })
 })

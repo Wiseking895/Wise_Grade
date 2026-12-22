@@ -20,6 +20,7 @@ import {
   type ReportPdfResult,
   type ReportTemplate,
 } from './pdf.js'
+import { canonicalReportBatchKey } from './repository.js'
 import type {
   ReportActor,
   ReportAssetRecord,
@@ -50,7 +51,11 @@ import {
   type RankingStatus,
   type ReportSnapshot,
 } from './snapshot.js'
-import { buildZipArchive, safeZipName } from './zip.js'
+import {
+  buildZipArchive,
+  reportArchiveFolder,
+  safeZipName,
+} from './zip.js'
 import { averageCenti } from './ranking.js'
 import {
   CHRISTMAS_FIGURE_KEYS,
@@ -96,6 +101,14 @@ export interface GenerateReportsResult {
 }
 
 type ReportSetBuild = ReturnType<typeof buildReportSet>['builds'][number]
+
+/** Thrown when live source data changed while a PDF was being rendered. */
+export class ReportSourceChangedError extends Error {
+  constructor(message = 'Report source data changed during generation') {
+    super(message)
+    this.name = 'ReportSourceChangedError'
+  }
+}
 
 export interface ReportWorkerTarget {
   data: ReportGenerationData
@@ -404,8 +417,11 @@ export class ReportService {
     storageKey: string,
     expected: { checksum: string; byteSize: number },
     messages: { missing: string; integrity: string },
+    signal?: AbortSignal,
   ): Promise<void> {
-    const stat = await this.storage.statObject(storageKey)
+    throwIfAborted(signal)
+    const stat = await this.storage.statObject(storageKey, { signal })
+    throwIfAborted(signal)
 
     if (stat) {
       if (
@@ -421,7 +437,8 @@ export class ReportService {
       }
     }
 
-    const data = await this.storage.getObject(storageKey)
+    const data = await this.storage.getObject(storageKey, { signal })
+    throwIfAborted(signal)
 
     if (!data) {
       throw new HttpError(404, messages.missing)
@@ -444,6 +461,7 @@ export class ReportService {
     actor: ReportActor,
     reportCardId: string,
     version: ReportVersionRecord,
+    signal?: AbortSignal,
   ): Promise<{ data: Buffer; checksum: string; byteSize: number } | null> {
     const expectedKey = this.releasedArtifactKey(
       actor.schoolId,
@@ -460,9 +478,11 @@ export class ReportService {
       return null
     }
 
+    throwIfAborted(signal)
     const cached = await withTiming('r2.get_released_cache', () =>
-      this.storage.getObject(expectedKey),
+      this.storage.getObject(expectedKey, { signal }),
     )
+    throwIfAborted(signal)
 
     if (
       !cached ||
@@ -485,7 +505,10 @@ export class ReportService {
     reportCardId: string,
     version: ReportVersionRecord,
     rendered: { data: Buffer; checksum: string },
+    signal?: AbortSignal,
   ): Promise<void> {
+    throwIfAborted(signal)
+
     if (!this.repository.setReleasedArtifact) {
       return
     }
@@ -499,17 +522,29 @@ export class ReportService {
 
     try {
       const stored = await withTiming('r2.put_released_cache', () =>
-        this.storage.putObject(key, rendered.data, 'application/pdf'),
-      )
-      await withTiming('db.set_released_artifact', () =>
-        this.repository.setReleasedArtifact!(actor, version.id, {
-          storageKey: stored.key,
-          checksum: stored.checksum,
-          byteSize: stored.byteSize,
+        this.storage.putObject(key, rendered.data, 'application/pdf', {
+          signal,
         }),
       )
-    } catch {
+      throwIfAborted(signal)
+      await raceWithAbort(
+        withTiming('db.set_released_artifact', () =>
+          this.repository.setReleasedArtifact!(actor, version.id, {
+            storageKey: stored.key,
+            checksum: stored.checksum,
+            byteSize: stored.byteSize,
+          }),
+        ),
+        signal,
+      )
+      throwIfAborted(signal)
+    } catch (error) {
       // Caching is an optimisation; the released rendering is still valid.
+      // A deadline/storage interruption must still stop the caller so the
+      // worker can release its lease without recording a false failure.
+      if (signal?.aborted || isWorkerInterruption(error)) {
+        throw error
+      }
     }
   }
 
@@ -1085,27 +1120,115 @@ export class ReportService {
       )
     }
 
-    const batch = await this.repository.createBatch(
-      actor,
-      {
-        academicYearId: input.academicYearId,
-        academicTermId: input.academicTermId,
-        classId: input.scope === 'TERM' ? null : input.classId!,
-        scope: input.scope,
-        requestedPupilCount: targets.length,
-      },
-      audit,
+    const canonicalKey = canonicalReportBatchKey({
+      schoolId: actor.schoolId,
+      academicYearId: input.academicYearId,
+      academicTermId: input.academicTermId,
+      scope: input.scope,
+      classId: input.scope === 'TERM' ? null : input.classId,
+      pupilIds:
+        input.scope === 'INDIVIDUAL'
+          ? targets.map((item) => item.build.pupil.id)
+          : undefined,
+    })
+    const sourceFingerprint = sha256(
+      Buffer.from(
+        targets
+          .map(
+            (item) =>
+              `${item.build.pupil.id}:${item.build.snapshot?.fingerprint ?? ''}`,
+          )
+          .sort()
+          .join('|'),
+      ),
     )
+    let batch: ReportBatchRecord
 
-    await this.repository.markBatchRunning(actor, batch.id)
+    if (typeof this.repository.ensureCanonicalBatch === 'function') {
+      const canonical = await this.repository.ensureCanonicalBatch(
+        actor,
+        {
+          academicYearId: input.academicYearId,
+          academicTermId: input.academicTermId,
+          classId: input.scope === 'TERM' ? null : input.classId!,
+          scope: input.scope,
+          requestedPupilCount: targets.length,
+          canonicalKey,
+          sourceFingerprint,
+        },
+        audit,
+      )
+      batch = canonical.batch
 
+      if (batch.status === 'RUNNING') {
+        return { batch, results: [] }
+      }
+
+      if (this.repository.prepareCanonicalBatchRun) {
+        batch = await this.repository.prepareCanonicalBatchRun(
+          actor,
+          batch.id,
+          { requestedPupilCount: targets.length },
+        )
+      }
+
+      if (batch.status === 'RUNNING') {
+        return { batch, results: [] }
+      }
+    } else {
+      batch = await this.repository.createBatch(
+        actor,
+        {
+          academicYearId: input.academicYearId,
+          academicTermId: input.academicTermId,
+          classId: input.scope === 'TERM' ? null : input.classId!,
+          scope: input.scope,
+          requestedPupilCount: targets.length,
+          canonicalKey,
+          sourceFingerprint,
+        },
+        audit,
+      )
+    }
+
+    try {
+      await this.repository.markBatchRunning(actor, batch.id, targets.length)
+    } catch (error) {
+      // Simultaneous Generate clicks both reach the canonical row; only one
+      // atomically claims RUNNING. The other resumes/returns that same process
+      // instead of surfacing a competing-batch conflict to the user.
+      if (
+        typeof this.repository.ensureCanonicalBatch === 'function' &&
+        error instanceof HttpError &&
+        error.statusCode === 409
+      ) {
+        const current = await this.repository.getBatch(actor, batch.id)
+        if (
+          current &&
+          (current.status === 'RUNNING' || current.status === 'COMPLETED')
+        ) {
+          return { batch: current, results: [] }
+        }
+      }
+      throw error
+    }
+
+    const selectedPupilIds = targets.map((item) => item.build.pupil.id)
+    const selectedPupilOrder = new Map(
+      selectedPupilIds.map((pupilId, index) => [pupilId, index]),
+    )
     const results: GenerationItemResult[] = []
     let generatedCount = 0
     let skippedCount = 0
     let failedCount = 0
+    let passTargets = targets
+    let sourceRetry = 0
 
-    for (const { data, build } of targets) {
-      const pupilName = fullName(build.pupil)
+    while (true) {
+      let sourceChanged = false
+
+      for (const { data, build } of passTargets) {
+        const pupilName = fullName(build.pupil)
 
       if (!build.eligible || !build.snapshot) {
         const failure = build.failure ?? {
@@ -1177,6 +1300,13 @@ export class ReportService {
         uploaded = true
         await this.verifyStoredPdf(storageKey, pdf)
         phase = 'PERSISTENCE'
+        await this.assertLiveSnapshotMatches(actor, {
+          academicYearId: input.academicYearId,
+          academicTermId: input.academicTermId,
+          classId: data.class.id,
+          pupilId: build.pupil.id,
+          snapshot: build.snapshot,
+        })
         const saved = await this.repository.saveGeneratedReport(
           actor,
           {
@@ -1215,6 +1345,13 @@ export class ReportService {
           await this.storage.deleteObject(storageKey).catch(() => undefined)
         }
 
+        if (error instanceof ReportSourceChangedError) {
+          // Never persist or count stale source data as a failure. Abort this
+          // pass and rebuild the full set from the latest accepted data.
+          sourceChanged = true
+          break
+        }
+
         const message = safeFailureMessage(error)
 
         await this.repository
@@ -1242,14 +1379,66 @@ export class ReportService {
           failureMessage: message,
         })
       }
+      }
+
+      if (!sourceChanged) {
+        break
+      }
+
+      sourceRetry += 1
+      if (sourceRetry > 2) {
+        // Still changing. Leave the canonical process RUNNING without a false
+        // failure so the durable worker resumes with a fresh plan.
+        return {
+          batch: (await this.repository.getBatch(actor, batch.id)) ?? batch,
+          results,
+        }
+      }
+
+      const freshDatasets: ReportGenerationData[] = []
+      for (const classId of classIds) {
+        freshDatasets.push(
+          await this.repository.loadGenerationData(actor, {
+            academicYearId: input.academicYearId,
+            academicTermId: input.academicTermId,
+            classId,
+          }),
+        )
+      }
+      const originalPupils = new Set(selectedPupilIds)
+      passTargets = freshDatasets
+        .flatMap((freshData) =>
+          buildReportSet(freshData).builds.map((build) => ({
+            data: freshData,
+            build,
+          })),
+        )
+        .filter((item) => originalPupils.has(item.build.pupil.id))
+        .sort(
+          (left, right) =>
+            (selectedPupilOrder.get(left.build.pupil.id) ?? 0) -
+            (selectedPupilOrder.get(right.build.pupil.id) ?? 0),
+        )
+      await this.repository.deleteFailures(actor, batch.id, selectedPupilIds)
+      results.length = 0
+      generatedCount = 0
+      skippedCount = 0
+      failedCount = 0
     }
 
-    const status =
+    const proposedStatus:
+      | 'COMPLETED'
+      | 'COMPLETED_WITH_FAILURES'
+      | 'FAILED' =
       generatedCount + skippedCount === 0 && failedCount > 0
         ? 'FAILED'
         : failedCount > 0
           ? 'COMPLETED_WITH_FAILURES'
           : 'COMPLETED'
+    const status = await this.canonicalSettlementStatus(
+      batch.id,
+      proposedStatus,
+    )
 
     const completed = await this.repository.completeBatch(actor, batch.id, {
       status,
@@ -1410,6 +1599,45 @@ export class ReportService {
       (total, item) => total + item.pupilCount,
       0,
     )
+
+    if (
+      this.supportsCanonicalBatches() &&
+      typeof this.repository.ensureCanonicalBatch === 'function'
+    ) {
+      const canonicalKey = canonicalReportBatchKey({
+        schoolId: actor.schoolId,
+        academicYearId: input.academicYearId,
+        academicTermId: input.academicTermId,
+        scope: 'TERM',
+      })
+      const canonical = await this.repository.ensureCanonicalBatch(
+        actor,
+        {
+          academicYearId: input.academicYearId,
+          academicTermId: input.academicTermId,
+          classId: null,
+          scope: 'TERM',
+          requestedPupilCount,
+          status: 'PENDING',
+          releaseStatus: 'APPROVED',
+          submittedAt: new Date(),
+          submittedByMembershipId: actor.membershipId,
+          auditAction: 'REPORT_REQUEST_SUBMITTED',
+          canonicalKey,
+        },
+        audit,
+      )
+      let batch = canonical.batch
+      if (batch.status === 'PENDING' || batch.status === 'RUNNING') {
+        return { batch, classes }
+      }
+      if (this.repository.prepareCanonicalBatchRun) {
+        batch = await this.repository.prepareCanonicalBatchRun(actor, batch.id, {
+          requestedPupilCount,
+        })
+      }
+      return { batch, classes }
+    }
 
     const batch = await this.repository.createRequestBatch(
       actor,
@@ -1670,11 +1898,82 @@ export class ReportService {
       }
     }
 
-    const snapshot = this.requestPupilSnapshot(
-      batch,
-      builds,
-      new Set(skipEvents.map((event) => event.pupilId)),
-    )
+    const skipPupilIds = new Set(skipEvents.map((event) => event.pupilId))
+    const snapshot = this.requestPupilSnapshot(batch, builds, skipPupilIds)
+
+    if (this.supportsCanonicalBatches() && batch.canonicalKey) {
+      // Canonical process plan: a stored version is done only when its
+      // fingerprint still matches the live accepted data and its artifact is
+      // valid. Stale versions become targets; matching versions from another
+      // consolidated batch are reused as skipped instead of duplicated.
+      const population =
+        batch.scope === 'INDIVIDUAL'
+          ? new Set<string>([
+              ...batch.versions.map((version) => version.pupilId),
+              ...batch.failures
+                .map((failure) => failure.pupilId)
+                .filter((pupilId): pupilId is string => Boolean(pupilId)),
+              ...skipPupilIds,
+            ])
+          : new Set(builds.map(({ build }) => build.pupil.id))
+      const scopedBuilds = builds.filter(({ build }) =>
+        population.size === 0 || population.has(build.pupil.id),
+      )
+      const latestRows =
+        await this.repository.listLatestVersionsForTerm!(
+          actor,
+          batch.academicTermId,
+          scopedBuilds.map(({ build }) => build.pupil.id),
+        )
+      throwIfAborted(signal)
+      const latestByPupil = new Map(
+        latestRows.map((row) => [row.pupilId, row]),
+      )
+      const generatedPupilIds = new Set<string>()
+      const failedPupilIds = new Set<string>()
+      const skippedPupilIds = new Set<string>()
+      const activeFailurePupils = new Set(
+        batch.failures
+          .map((failure) => failure.pupilId)
+          .filter((pupilId): pupilId is string => Boolean(pupilId)),
+      )
+      const targets: ReportWorkerTarget[] = []
+
+      for (const item of scopedBuilds) {
+        const pupilId = item.build.pupil.id
+        if (activeFailurePupils.has(pupilId)) {
+          failedPupilIds.add(pupilId)
+          continue
+        }
+        if (!item.build.eligible || !item.build.snapshot) {
+          targets.push(item)
+          continue
+        }
+        const latest = latestByPupil.get(pupilId)
+        if (
+          latest &&
+          latest.fingerprint === item.build.snapshot.fingerprint &&
+          (await this.isLatestArtifactValid(latest))
+        ) {
+          if (latest.batchId === batch.id) {
+            generatedPupilIds.add(pupilId)
+          } else {
+            skippedPupilIds.add(pupilId)
+          }
+          continue
+        }
+        targets.push(item)
+      }
+
+      return {
+        totalEligible: scopedBuilds.length,
+        targets,
+        generatedPupilIds,
+        failedPupilIds,
+        skippedPupilIds,
+      }
+    }
+
     const generatedPupilIds = new Set(
       batch.versions.map((version) => version.pupilId),
     )
@@ -1849,6 +2148,17 @@ export class ReportService {
       throwIfAborted(signal)
 
       phase = 'PERSISTENCE'
+      await raceWithAbort(
+        this.assertLiveSnapshotMatches(actor, {
+          academicYearId: batch.academicYearId,
+          academicTermId: batch.academicTermId,
+          classId: data.class.id,
+          pupilId: build.pupil.id,
+          snapshot: build.snapshot,
+        }),
+        signal,
+      )
+      throwIfAborted(signal)
       const saved = await this.repository.saveGeneratedReport(
         actor,
         {
@@ -1897,11 +2207,14 @@ export class ReportService {
       // A deadline or storage timeout means the pupil was not completed. Do
       // not write a permanent failure row: the durable batch stays RUNNING and
       // the next invocation resumes from the last persisted pupil outcome.
-      if (interrupted) {
+      const sourceChanged = error instanceof ReportSourceChangedError
+      if (interrupted || sourceChanged) {
         throw new ReportWorkerDeferredError(
-          signal?.reason instanceof Error
-            ? signal.reason.message
-            : 'Report worker time budget reached',
+          sourceChanged
+            ? error.message
+            : signal?.reason instanceof Error
+              ? signal.reason.message
+              : 'Report worker time budget reached',
         )
       }
 
@@ -1928,6 +2241,282 @@ export class ReportService {
         failureCode: 'GENERATION_FAILED',
         failureMessage: message,
       }
+    }
+  }
+
+  /**
+   * True only when the active repository enforces canonical DB uniqueness and
+   * batched version lookups. Legacy in-memory test doubles omit these optional
+   * methods and keep their historical behaviour untouched.
+   */
+  supportsCanonicalBatches(): boolean {
+    return (
+      typeof this.repository.ensureCanonicalBatch === 'function' &&
+      typeof this.repository.listLatestVersionsForTerm === 'function'
+    )
+  }
+
+  /**
+   * Bounded cache of recently constructed report sets keyed by a hash of the
+   * complete raw generation data. Live-fencing re-reads source data before
+   * persisting each rendered PDF; caching by source content avoids rebuilding
+   * every pupil's snapshot for an unchanged class while still rebuilding
+   * immediately when any rendered input changes.
+   */
+  private readonly verifiedSnapshotCache = new Map<
+    string,
+    ReturnType<typeof buildReportSet>
+  >()
+
+  private async assertLiveSnapshotMatches(
+    actor: ReportActor,
+    input: {
+      academicYearId: string
+      academicTermId: string
+      classId: string
+      pupilId: string
+      snapshot: ReportSnapshot
+    },
+  ): Promise<void> {
+    const data = await this.repository.loadGenerationData(actor, {
+      academicYearId: input.academicYearId,
+      academicTermId: input.academicTermId,
+      classId: input.classId,
+    })
+    const dataFingerprint = sha256(Buffer.from(JSON.stringify(data)))
+    let builtSet = this.verifiedSnapshotCache.get(dataFingerprint)
+    if (!builtSet) {
+      builtSet = buildReportSet(data)
+      if (this.verifiedSnapshotCache.size >= 8) {
+        const oldest = this.verifiedSnapshotCache.keys().next().value
+        if (oldest !== undefined) {
+          this.verifiedSnapshotCache.delete(oldest)
+        }
+      }
+      this.verifiedSnapshotCache.set(dataFingerprint, builtSet)
+    }
+    const built = builtSet.builds.find(
+      (item) => item.pupil.id === input.pupilId,
+    )
+
+    if (
+      !built?.snapshot ||
+      built.snapshot.fingerprint !== input.snapshot.fingerprint
+    ) {
+      throw new ReportSourceChangedError(
+        'Report source data changed while the report was being rendered; the latest accepted data will be regenerated.',
+      )
+    }
+  }
+
+  private async canonicalSettlementStatus(
+    batchId: string,
+    proposed: 'COMPLETED' | 'COMPLETED_WITH_FAILURES' | 'FAILED',
+  ): Promise<'COMPLETED' | 'COMPLETED_WITH_FAILURES' | 'FAILED'> {
+    if (proposed !== 'COMPLETED' || !this.supportsCanonicalBatches()) {
+      return proposed
+    }
+
+    if (typeof this.repository.countActiveRefreshTasks !== 'function') {
+      return proposed
+    }
+
+    const active = await this.repository.countActiveRefreshTasks(batchId)
+    return active.pending + active.processing + active.awaitingAcceptance > 0
+      ? 'COMPLETED_WITH_FAILURES'
+      : proposed
+  }
+
+  /**
+   * Resolves the canonical batch that owns refresh work for a released card.
+   * Legacy released batches are adopted/converted on first refresh so a new
+   * version never lands in a historical duplicate row.
+   */
+  async resolveRefreshBatchId(
+    schoolId: string,
+    input: {
+      batchId: string
+      academicYearId: string
+      academicTermId: string
+      classId: string
+      pupilId: string
+    },
+  ): Promise<string> {
+    if (
+      !this.supportsCanonicalBatches() ||
+      typeof this.repository.ensureCanonicalBatch !== 'function'
+    ) {
+      return input.batchId
+    }
+
+    const actor = systemActor(schoolId)
+    let detail: ReportBatchDetail | null = null
+    try {
+      detail = await this.repository.getBatch(actor, input.batchId)
+    } catch {
+      detail = null
+    }
+
+    if (!detail) {
+      return input.batchId
+    }
+
+    if (detail.status === 'SUPERSEDED' && detail.canonicalBatchId) {
+      return detail.canonicalBatchId
+    }
+
+    if (detail.canonicalKey) {
+      return detail.id
+    }
+
+    const scope = detail.scope
+    const classId = scope === 'TERM' ? null : detail.classId ?? input.classId
+    const canonicalKey = canonicalReportBatchKey({
+      schoolId,
+      academicYearId: detail.academicYearId,
+      academicTermId: detail.academicTermId,
+      scope,
+      classId,
+      pupilIds: scope === 'INDIVIDUAL' ? [input.pupilId] : undefined,
+    })
+    const canonical = await this.repository.ensureCanonicalBatch(
+      actor,
+      {
+        academicYearId: detail.academicYearId,
+        academicTermId: detail.academicTermId,
+        classId,
+        scope,
+        requestedPupilCount: detail.requestedPupilCount,
+        releaseStatus: detail.releaseStatus,
+        canonicalKey,
+        preferredBatchId: input.batchId,
+      },
+      {
+        actorUserId: null,
+        actorMembershipId: null,
+        ipAddress: null,
+        userAgent: null,
+      },
+    )
+    return canonical.batch.id
+  }
+
+  /**
+   * Explicit, non-destructive canonical reconciliation. Groups historical
+   * batches by canonical identity and marks duplicate rows SUPERSEDED through
+   * ensureCanonicalBatch; versions, PDFs, failures and audit rows are retained.
+   */
+  async reconcileCanonicalBatches(
+    filter: {
+      schoolId?: string
+      academicYearId?: string
+      academicTermId?: string
+    },
+    audit: ReportAuditContext,
+    options: { dryRun?: boolean } = {},
+  ): Promise<{
+    dryRun: boolean
+    groups: Array<{
+      canonicalKey: string
+      batchIds: string[]
+      canonicalBatchId: string | null
+      supersededBatchIds: string[]
+    }>
+    skippedIndividualBatchIds: string[]
+  }> {
+    if (
+      !this.supportsCanonicalBatches() ||
+      typeof this.repository.listCanonicalCandidates !== 'function' ||
+      typeof this.repository.ensureCanonicalBatch !== 'function'
+    ) {
+      return {
+        dryRun: options.dryRun === true,
+        groups: [],
+        skippedIndividualBatchIds: [],
+      }
+    }
+
+    const candidates = await this.repository.listCanonicalCandidates(filter)
+    const groups = new Map<string, ReportBatchRecord[]>()
+    const skippedIndividualBatchIds: string[] = []
+
+    for (const batch of candidates) {
+      if (
+        batch.status === 'SUPERSEDED' &&
+        batch.canonicalBatchId &&
+        batch.canonicalBatchId !== batch.id
+      ) {
+        continue
+      }
+      if (batch.scope === 'INDIVIDUAL' && !batch.canonicalKey) {
+        skippedIndividualBatchIds.push(batch.id)
+        continue
+      }
+      const key =
+        batch.canonicalKey ??
+        canonicalReportBatchKey({
+          schoolId: batch.schoolId,
+          academicYearId: batch.academicYearId,
+          academicTermId: batch.academicTermId,
+          scope: batch.scope,
+          classId: batch.scope === 'TERM' ? null : batch.classId,
+        })
+      const list = groups.get(key) ?? []
+      list.push(batch)
+      groups.set(key, list)
+    }
+
+    const results: Array<{
+      canonicalKey: string
+      batchIds: string[]
+      canonicalBatchId: string | null
+      supersededBatchIds: string[]
+    }> = []
+
+    for (const [canonicalKey, batches] of groups) {
+      const batchIds = batches.map((batch) => batch.id)
+      if (options.dryRun) {
+        results.push({
+          canonicalKey,
+          batchIds,
+          canonicalBatchId: batches.find((b) => b.canonicalKey)?.id ?? null,
+          supersededBatchIds: [],
+        })
+        continue
+      }
+      const first = batches[0]!
+      const preferred =
+        batches.find((batch) => batch.canonicalKey === canonicalKey) ??
+        batches.find((batch) => batch.releaseStatus === 'RELEASED') ??
+        first
+      const canonical = await this.repository.ensureCanonicalBatch(
+        systemActor(first.schoolId),
+        {
+          academicYearId: first.academicYearId,
+          academicTermId: first.academicTermId,
+          classId: first.classId,
+          scope: first.scope,
+          requestedPupilCount: Math.max(
+            ...batches.map((batch) => batch.requestedPupilCount),
+          ),
+          canonicalKey,
+          releaseStatus: preferred.releaseStatus,
+          preferredBatchId: preferred.id,
+        },
+        audit,
+      )
+      results.push({
+        canonicalKey,
+        batchIds,
+        canonicalBatchId: canonical.batch.id,
+        supersededBatchIds: canonical.supersededBatchIds,
+      })
+    }
+
+    return {
+      dryRun: options.dryRun === true,
+      groups: results,
+      skippedIndividualBatchIds,
     }
   }
 
@@ -2001,7 +2590,10 @@ export class ReportService {
     },
   ): Promise<ReportBatchRecord> {
     const fatalError = counts.fatalError ?? null
-    const status = fatalError
+    const proposedStatus:
+      | 'COMPLETED'
+      | 'COMPLETED_WITH_FAILURES'
+      | 'FAILED' = fatalError
       ? 'FAILED'
       : counts.generatedCount + counts.skippedCount === 0 &&
           counts.failedCount > 0
@@ -2009,6 +2601,10 @@ export class ReportService {
         : counts.failedCount > 0
           ? 'COMPLETED_WITH_FAILURES'
           : 'COMPLETED'
+    const status = await this.canonicalSettlementStatus(
+      batchId,
+      proposedStatus,
+    )
     const completed = await this.repository.completeBatch(actor, batchId, {
       status,
       generatedCount: counts.generatedCount,
@@ -2456,6 +3052,13 @@ export class ReportService {
         uploaded = true
         await this.verifyStoredPdf(storageKey, pdf)
         phase = 'PERSISTENCE'
+        await this.assertLiveSnapshotMatches(actor, {
+          academicYearId: batch.academicYearId,
+          academicTermId: batch.academicTermId,
+          classId: data.class.id,
+          pupilId: build.pupil.id,
+          snapshot: build.snapshot,
+        })
         const saved = await this.repository.saveGeneratedReport(
           actor,
           {
@@ -2655,6 +3258,8 @@ export class ReportService {
         pageCount: version.pageCount,
         generatedAt: version.generatedAt,
         generatedByName: version.generatedByName,
+        generationActorType: version.generationActorType ?? null,
+        generationActorName: version.generationActorName ?? null,
       })),
       input: detail.input,
     }
@@ -3323,15 +3928,24 @@ export class ReportService {
           }),
         )
 
+        const snapshot = version.snapshot as ReportSnapshot
+        const folder = reportArchiveFolder({
+          schoolName: snapshot.school?.name ?? card.schoolName,
+          academicYearName:
+            snapshot.academicYear?.name ?? card.academicYearName,
+          academicTermName:
+            snapshot.academicTerm?.name ?? card.academicTermName,
+          className: snapshot.class?.name ?? card.className,
+        })
         const baseName = safeZipName(
           `${card.pupilName} - ${card.admissionNumber}`,
           `report-${card.id.slice(0, 8)}`,
         )
-        let fileName = `${baseName}.pdf`
+        let fileName = `${folder}/${baseName}.pdf`
         let suffix = 2
 
         while (usedNames.has(fileName)) {
-          fileName = `${baseName} (${suffix}).pdf`
+          fileName = `${folder}/${baseName} (${suffix}).pdf`
           suffix += 1
         }
 
@@ -3395,12 +4009,14 @@ export class ReportService {
   async resolveArchiveSources(
     actor: ReportActor,
     filter: { academicTermId: string; classId?: string },
+    options?: { includeSnapshots?: boolean },
   ): Promise<{
     items: ReportArchiveSource[]
     excluded: ReportCollectionExclusion[]
   }> {
+    const includeSnapshots = options?.includeSnapshots ?? true
     const { items, excluded } = await withTiming('report.collect_sources', () =>
-      this.collectReleasedCards(actor, filter, true),
+      this.collectReleasedCards(actor, filter, includeSnapshots),
     )
     const sources: ReportArchiveSource[] = []
     const finalExcluded = [...excluded]
@@ -3412,13 +4028,21 @@ export class ReportService {
 
       // The card detail already carries the immutable snapshot and private
       // object key, so no per-card version lookup is needed on the normal
-      // path. Fall back only when a repository omitted either field.
-      if (!isSnapshot(sourceVersion.snapshot) || !storageKey) {
+      // path. Fall back only when a repository omitted either field that the
+      // caller actually needs.
+      if (
+        (includeSnapshots && !isSnapshot(sourceVersion.snapshot)) ||
+        !storageKey
+      ) {
         const found = await withTiming('db.get_version', () =>
           this.repository.getVersion(actor, card.id, version.version),
         )
 
-        if (!found || !isSnapshot(found.version.snapshot)) {
+        if (
+          !found ||
+          !found.storageKey ||
+          (includeSnapshots && !isSnapshot(found.version.snapshot))
+        ) {
           finalExcluded.push({
             reportCardId: card.id,
             pupilName: card.pupilName,
@@ -3446,6 +4070,63 @@ export class ReportService {
   }
 
   /**
+   * Hydrates any metadata-only archive sources that are still missing their
+   * immutable snapshot. Uses one batched query per worker wave instead of one
+   * query per report, keeping archive work bounded.
+   */
+  async hydrateArchiveSources(
+    actor: ReportActor,
+    sources: ReportArchiveSource[],
+  ): Promise<ReportArchiveSource[]> {
+    const missing = sources.filter(
+      (source) => !isSnapshot(source.version.snapshot),
+    )
+
+    if (missing.length === 0) {
+      return sources
+    }
+
+    const loaded = await withTiming('db.get_versions_batch', () =>
+      this.repository.getVersionsForCards(
+        actor,
+        missing.map((source) => ({
+          reportCardId: source.card.id,
+          version: source.version.version,
+        })),
+      ),
+    )
+    const byKey = new Map(
+      loaded.map((item) => [
+        `${item.card.id}:${item.version.version}`,
+        item,
+      ]),
+    )
+
+    return sources.map((source) => {
+      if (isSnapshot(source.version.snapshot)) {
+        return source
+      }
+
+      const found = byKey.get(
+        `${source.card.id}:${source.version.version}`,
+      )
+
+      if (!found || !isSnapshot(found.version.snapshot)) {
+        throw new HttpError(
+          409,
+          `Report version ${source.version.version} for ${source.card.pupilName} is no longer available. Request a new archive.`,
+        )
+      }
+
+      return {
+        card: found.card,
+        version: found.version,
+        storageKey: found.storageKey,
+      }
+    })
+  }
+
+  /**
    * Returns the released rendering of one exact version as bytes suitable for
    * ZIP packaging. A previously cached released copy is integrity-checked
    * first; otherwise the PDF is rendered from the immutable snapshot and the
@@ -3455,8 +4136,11 @@ export class ReportService {
     actor: ReportActor,
     source: ReportArchiveSource,
     template?: ReportTemplate,
+    options: { signal?: AbortSignal } = {},
   ): Promise<{ data: Buffer; pageCount: number; checksum: string }> {
     const effectiveTemplate = template ?? this.deploymentTemplate
+    const signal = options.signal
+    throwIfAborted(signal)
 
     // The pinned source version's stored PDF must still exist and match the
     // checksum captured in the manifest. A missing/corrupt source is an
@@ -3472,15 +4156,19 @@ export class ReportService {
           missing: `Stored report PDF for ${source.card.pupilName} is missing from private storage.`,
           integrity: `Stored report PDF for ${source.card.pupilName} failed integrity verification.`,
         },
+        signal,
       ),
     )
+    throwIfAborted(signal)
 
     if (effectiveTemplate === this.deploymentTemplate) {
       const cached = await this.loadVerifiedReleasedArtifact(
         actor,
         source.card.id,
         source.version,
+        signal,
       )
+      throwIfAborted(signal)
 
       if (cached) {
         return {
@@ -3496,14 +4184,19 @@ export class ReportService {
     }
 
     const assets = await withTiming('report.load_assets', () =>
-      this.loadAssets(source.version.snapshot as ReportSnapshot),
+      this.loadAssets(source.version.snapshot as ReportSnapshot, true, signal),
     )
+    throwIfAborted(signal)
     const rendered = await withTiming('report.render_entry', () =>
-      this.render(source.version.snapshot as ReportSnapshot, assets, {
-        released: true,
-        template: effectiveTemplate,
-      }),
+      raceWithAbort(
+        this.render(source.version.snapshot as ReportSnapshot, assets, {
+          released: true,
+          template: effectiveTemplate,
+        }),
+        signal,
+      ),
     )
+    throwIfAborted(signal)
 
     if (effectiveTemplate === this.deploymentTemplate) {
       await this.cacheReleasedArtifact(
@@ -3511,6 +4204,7 @@ export class ReportService {
         source.card.id,
         source.version,
         rendered,
+        signal,
       )
     }
 
@@ -3666,7 +4360,16 @@ export class ReportService {
     try {
       await this.storage.putObject(storageKey, pdf.data, 'application/pdf')
       await this.verifyStoredPdf(storageKey, pdf)
-      return await this.repository.saveGeneratedReport(
+      // Fence against source updates that land while the PDF is rendering or
+      // uploading: a stale rendering must never be persisted as current.
+      await this.assertLiveSnapshotMatches(actor, {
+        academicYearId: input.academicYearId,
+        academicTermId: input.academicTermId,
+        classId: input.classId,
+        pupilId: input.pupilId,
+        snapshot: input.snapshot,
+      })
+      const saved = await this.repository.saveGeneratedReport(
         actor,
         {
           versionId,
@@ -3689,6 +4392,10 @@ export class ReportService {
         },
         audit,
       )
+      if (saved.id !== versionId) {
+        await this.storage.deleteObject(storageKey).catch(() => undefined)
+      }
+      return saved
     } catch (error) {
       await this.storage.deleteObject(storageKey).catch(() => undefined)
       throw error
@@ -3878,6 +4585,29 @@ export class ReportService {
         403,
         'You do not have access to reports for this class',
       )
+    }
+  }
+
+  private async isLatestArtifactValid(latest: {
+    storageKey?: string | null
+    checksum?: string | null
+  }): Promise<boolean> {
+    if (!latest.storageKey || !latest.checksum) {
+      return true
+    }
+    try {
+      if (typeof this.storage.statObject === 'function') {
+        const metadata = await this.storage.statObject(latest.storageKey)
+        if (!metadata) return false
+        if (metadata.checksum !== null) {
+          return metadata.checksum === latest.checksum
+        }
+      }
+      const existing = await this.storage.getObject(latest.storageKey)
+      if (!existing) return false
+      return sha256(existing) === latest.checksum
+    } catch {
+      return false
     }
   }
 

@@ -1,4 +1,41 @@
+import { createHash } from 'node:crypto'
 import type { SchoolRole } from '../auth/roles.js'
+
+/**
+ * Deterministic identity for one canonical report-generation process.
+ * Repeated Generate clicks, duplicate tabs and request/refresh paths for the
+ * same school, year, term, scope and population converge on this key; the
+ * database enforces it with a unique index.
+ */
+export function canonicalReportBatchKey(input: {
+  schoolId: string
+  academicYearId: string
+  academicTermId: string
+  scope: ReportGenerationScope
+  classId?: string | null
+  pupilIds?: string[] | null
+}): string {
+  const population =
+    input.scope === 'INDIVIDUAL' && input.pupilIds && input.pupilIds.length > 0
+      ? createHash('sha256')
+          .update([...new Set(input.pupilIds)].sort().join(','))
+          .digest('hex')
+          .slice(0, 24)
+      : input.scope === 'INDIVIDUAL'
+        ? 'NONE'
+        : 'ALL'
+  const raw = [
+    input.schoolId,
+    input.academicYearId,
+    input.academicTermId,
+    input.scope,
+    input.classId ?? 'TERM',
+    population,
+  ].join(':')
+  return raw.length <= 320
+    ? raw
+    : `${raw.slice(0, 240)}:${createHash('sha256').update(raw).digest('hex').slice(0, 64)}`
+}
 
 export type ReportAssetKind = 'EMBLEM' | 'CREST' | 'SIGNATURE'
 export type ReportTiePolicy = 'COMPETITION' | 'DENSE' | 'ORDINAL'
@@ -14,6 +51,7 @@ export type ReportBatchStatus =
   | 'COMPLETED'
   | 'COMPLETED_WITH_FAILURES'
   | 'FAILED'
+  | 'SUPERSEDED'
 export type ReportReleaseStatus =
   | 'GENERATED'
   | 'PENDING_PLATFORM_REVIEW'
@@ -340,6 +378,9 @@ export interface ReportBatchCreateInput {
   classId: string | null
   scope: ReportGenerationScope
   requestedPupilCount: number
+  /** Canonical process identity; unique per school/year/term/scope/population. */
+  canonicalKey?: string | null
+  sourceFingerprint?: string | null
   /** Request batches start PENDING; direct generation starts PENDING too. */
   status?: ReportBatchStatus
   /** A school request is created directly in the platform review queue. */
@@ -379,6 +420,17 @@ export interface ReportBatchRecord {
   releasedByUserId: string | null
   createdAt: Date
   updatedAt: Date
+  canonicalKey?: string | null
+  canonicalBatchId?: string | null
+  supersededAt?: Date | null
+  supersededReason?: string | null
+  sourceFingerprint?: string | null
+}
+
+export interface ReportCanonicalBatchResult {
+  batch: ReportBatchRecord
+  created: boolean
+  supersededBatchIds: string[]
 }
 
 export interface ReportFailureRecord {
@@ -408,6 +460,10 @@ export interface ReportCardRecord {
   academicTermId: string
   classId: string
   className: string
+  /** Display names captured for canonical ZIP folder structure. */
+  schoolName?: string | null
+  academicYearName?: string | null
+  academicTermName?: string | null
   pupilId: string
   pupilName: string
   admissionNumber: string
@@ -428,6 +484,8 @@ export interface ReportVersionRecord {
   pageCount: number
   generatedAt: Date
   generatedByName: string | null
+  generationActorType?: string | null
+  generationActorName?: string | null
   snapshot: unknown
   /** Private source object key; never exposed in public version summaries. */
   storageKey?: string | null
@@ -534,6 +592,8 @@ export interface ReportBatchDetail extends ReportBatchRecord {
     classId: string
     version: number
     generatedAt: Date
+    /** Deterministic source snapshot fingerprint stored with this version. */
+    fingerprint?: string | null
     /** Accepted subject results captured in this version's immutable snapshot. */
     acceptedResultCount: number
   }>
@@ -647,6 +707,68 @@ export interface ReportRepository {
     input: ReportBatchCreateInput,
     audit: ReportAuditContext,
   ): Promise<ReportBatchRecord>
+
+  /**
+   * Finds or creates the single canonical batch for a canonical key and
+   * consolidates legacy duplicate rows into it (marking them SUPERSEDED with a
+   * canonicalBatchId; never deleting history or versions).
+   */
+  ensureCanonicalBatch?(
+    actor: ReportActor,
+    input: ReportBatchCreateInput & {
+      canonicalKey: string
+      /** Prefer adopting this existing released/legacy row as canonical. */
+      preferredBatchId?: string
+    },
+    audit: ReportAuditContext,
+  ): Promise<ReportCanonicalBatchResult>
+
+  /** Reopens/reset a canonical batch for a fresh bounded run. */
+  prepareCanonicalBatchRun?(
+    actor: ReportActor,
+    batchId: string,
+    input: { requestedPupilCount: number },
+  ): Promise<ReportBatchRecord>
+
+  /**
+   * Batched latest-version lookup for a term, used by the canonical worker plan
+   * to decide per pupil whether the latest stored version already matches live
+   * data instead of issuing one query per pupil.
+   */
+  listLatestVersionsForTerm?(
+    actor: ReportActor,
+    academicTermId: string,
+    pupilIds?: string[],
+  ): Promise<
+    Array<{
+      reportCardId: string
+      pupilId: string
+      version: number
+      fingerprint: string | null
+      batchId: string | null
+      releaseStatus: ReportReleaseStatus | null
+      storageKey?: string | null
+      checksum?: string | null
+    }>
+  >
+
+  /** Active canonical refresh work linked to a batch (dashboard/status). */
+  countActiveRefreshTasks?(batchId: string): Promise<{
+    pending: number
+    processing: number
+    awaitingAcceptance: number
+  }>
+
+  /**
+   * Lists historical batches for explicit canonical reconciliation. Read-only:
+   * the reconciliation service inspects them and only marks duplicates
+   * SUPERSEDED through ensureCanonicalBatch; nothing is deleted.
+   */
+  listCanonicalCandidates?(filter: {
+    schoolId?: string
+    academicYearId?: string
+    academicTermId?: string
+  }): Promise<ReportBatchRecord[]>
 
   /**
    * Atomically claims the batch for generation. For a first run the caller can
@@ -800,6 +922,21 @@ export interface ReportRepository {
     version: ReportVersionRecord
     storageKey: string
   } | null>
+
+  /**
+   * Batched immutable-version lookup for archive/print worker waves. Each ref
+   * is scoped to the actor's school; missing or cross-school refs are omitted.
+   */
+  getVersionsForCards(
+    actor: ReportActor,
+    refs: Array<{ reportCardId: string; version: number }>,
+  ): Promise<
+    Array<{
+      card: ReportCardRecord
+      version: ReportVersionRecord
+      storageKey: string
+    }>
+  >
 
   listBatches(
     actor: ReportActor,

@@ -122,16 +122,32 @@ export class ReportWorkerService {
   }
 
   async run(
-    options: { batchId?: string; maxBatches?: number } = {},
+    options: {
+      batchId?: string
+      maxBatches?: number
+      /**
+       * Optional per-invocation budget override (for example when a shared
+       * cron endpoint reserves time for reconciliation). It can tighten the
+       * configured budget but never extend it.
+       */
+      timeBudgetMs?: number
+    } = {},
   ): Promise<ReportWorkerRunResult> {
+    const effectiveBudgetMs =
+      options.timeBudgetMs === undefined
+        ? this.timeBudgetMs
+        : Math.min(
+            this.timeBudgetMs,
+            Math.max(1, Math.floor(options.timeBudgetMs)),
+          )
     const startedAt = this.clock().getTime()
-    const hardDeadlineAt = startedAt + this.timeBudgetMs
+    const hardDeadlineAt = startedAt + effectiveBudgetMs
     // Reserve enough time to persist the final progress snapshot and, when a
     // chunk finishes the batch, complete it and run the automatic release.
     // Keep the reserve bounded so tiny test budgets still make progress.
     const reserveMs = Math.min(
       10_000,
-      Math.max(250, Math.floor(this.timeBudgetMs * 0.25)),
+      Math.max(250, Math.floor(effectiveBudgetMs * 0.25)),
     )
     const deadline: InvocationDeadline = {
       hardDeadlineAt,
@@ -202,8 +218,15 @@ export class ReportWorkerService {
 
     try {
       const batch = await this.reports.getWorkerBatch(batchId)
+      const canonical =
+        typeof this.reports.supportsCanonicalBatches === 'function' &&
+        this.reports.supportsCanonicalBatches() &&
+        Boolean(batch?.canonicalKey)
+      // A released canonical process may be reopened for newly eligible pupils
+      // or a refresh while preserving its RELEASED outputs. Legacy released
+      // batches remain immutable, and ON_HOLD/RETURNED always block work.
       const blockedRelease =
-        batch?.releaseStatus === 'RELEASED' ||
+        (batch?.releaseStatus === 'RELEASED' && !canonical) ||
         batch?.releaseStatus === 'ON_HOLD' ||
         batch?.releaseStatus === 'RETURNED'
 

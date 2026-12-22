@@ -7,6 +7,7 @@ import {
 import type {
   GenerateReportsInput,
   GenerateReportsResult,
+  CanonicalReconciliationResult,
   PlatformReportBatchFilter,
   PlatformReportRecoveryFilter,
   PlatformReportSchoolScope,
@@ -671,7 +672,32 @@ export function listPlatformReportBatches(filter: PlatformReportBatchFilter) {
       status: filter.status,
       submittedFrom: filter.submittedFrom,
       submittedTo: filter.submittedTo,
+      history: filter.history ? 'true' : undefined,
     })}`,
+  )
+}
+
+/**
+ * Consolidates legacy duplicate batches for the same school, year, term and
+ * scope into one canonical process. Defaults to a non-mutating dry run unless
+ * the operator explicitly passes dryRun: false behind reauthentication.
+ */
+export function reconcilePlatformReportBatches(
+  input: {
+    schoolId?: string
+    academicYearId?: string
+    academicTermId?: string
+    dryRun?: boolean
+  },
+  reauthToken?: string,
+) {
+  return apiRequest<CanonicalReconciliationResult>(
+    '/api/platform/reports/reconcile',
+    {
+      method: 'POST',
+      body: input,
+      headers: reauthToken ? { 'X-Platform-Reauth': reauthToken } : undefined,
+    },
   )
 }
 

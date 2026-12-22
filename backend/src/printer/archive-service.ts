@@ -1,17 +1,23 @@
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { PDFDocument } from 'pdf-lib'
 import { generateOpaqueToken, hashToken } from '../auth/tokens.js'
 import { HttpError } from '../errors/http-error.js'
 import { withTiming, withTimingContext } from '../lib/timing.js'
 import type { ReportActor } from '../reports/repository.js'
-import type { ReportService } from '../reports/service.js'
+import type { ReportArchiveSource, ReportService } from '../reports/service.js'
 import {
   buildZipCentralSegment,
   buildZipSegment,
+  reportArchiveFolder,
   safeZipName,
   zipCrc32,
   type ZipSegmentDescriptor,
 } from '../reports/zip.js'
+import {
+  createDeadlineSignal,
+  isReportWorkerDeferredError,
+  raceWithAbort,
+} from '../reports/worker-abort.js'
 import {
   isStorageAbortError,
   sha256,
@@ -20,9 +26,11 @@ import {
   type StorageAdapter,
 } from '../storage/storage.js'
 import type {
+  PrinterArchiveJobPatch,
   PrinterArchiveJobRecord,
   PrinterArchiveJobType,
   PrinterArchiveManifest,
+  PrinterArchiveProgressState,
   PrinterArchiveRepository,
   PrinterArchiveRequesterKind,
   PrinterArchiveScopeInput,
@@ -37,17 +45,37 @@ export type ArchiveRequester =
   | PrinterSessionContext
   | { kind: 'SCHOOL_ADMIN'; actor: ReportActor }
 
+export type ArchiveConstructionStatus =
+  | 'NOT_STARTED'
+  | 'IN_PROGRESS'
+  | 'VERIFYING'
+  | 'READY'
+  | 'FAILED'
+  | 'EXPIRED'
+
 export interface PublicPrinterArchiveJob {
   id: string
   jobType: PrinterArchiveJobType
   status: PrinterArchiveStatus
   stage: string
+  /** Persisted current stage, falling back to the status stage label. */
+  currentStage: string
+  /** Machine-readable construction phase persisted in the manifest. */
+  phase: string
+  /** High-level archive construction state derived from status and progress. */
+  archiveConstructionStatus: ArchiveConstructionStatus
   fileName: string
   academicTermId: string
   classId: string | null
   versionSetHash: string
   totalEntries: number
   completedEntries: number
+  /** Reports whose segments have been collected, based on persisted progress. */
+  collectedEntries: number
+  /** Reports whose stored segments have been verified. */
+  verifiedEntries: number
+  /** ISO timestamp of the last persisted progress checkpoint. */
+  lastProgressAt: string | null
   progress: number
   includedCount: number
   excludedCount: number
@@ -92,6 +120,8 @@ export interface PrinterArchiveServiceOptions {
   downloadTtlMs?: number
   /** Worker lease duration. */
   leaseTtlMs?: number
+  /** Bounded concurrency for per-report archive collection/verification waves. */
+  concurrency?: number
   /** Bounded number of work units processed per worker invocation. */
   maxEntriesPerRun?: number
   /** Maximum transient failures before a job is permanently failed. */
@@ -135,6 +165,75 @@ const STRICT_PDF_LOAD_OPTIONS = {
   updateMetadata: false,
   throwOnInvalidObject: true,
 } as const
+
+export const DEFAULT_ARCHIVE_WORKER_CONCURRENCY = 4
+export const MAX_ARCHIVE_WORKER_CONCURRENCY = 8
+const ZIP_VERIFICATION_SEED = 'gradely-printer-archive-v1'
+
+class ArchiveLeaseLostError extends Error {
+  constructor() {
+    super('Archive worker lease was lost')
+    this.name = 'ArchiveLeaseLostError'
+  }
+}
+
+interface LeaseHeartbeat {
+  state: { lost: boolean }
+  stop: () => void
+}
+
+interface ArchiveWorkerResult {
+  jobId: string
+  processed: number
+  status: PrinterArchiveStatus | null
+  error: string | null
+}
+
+function stageLabelsFor(jobType: PrinterArchiveJobType): Record<
+  PrinterArchiveStatus,
+  string
+> {
+  return jobType === 'BULK_PRINT' ? PRINT_STAGE_LABELS : STAGE_LABELS
+}
+
+function derivedArchivePhase(job: PrinterArchiveJobRecord): string {
+  const persisted = job.manifest.progress?.phase
+  if (persisted) {
+    return persisted
+  }
+
+  switch (job.status) {
+    case 'PREPARING':
+      return 'QUEUED'
+    case 'COLLECTING':
+      return 'COLLECTING'
+    case 'COMPRESSING':
+      return job.jobType === 'BULK_PRINT' ? 'ASSEMBLING' : 'PACKAGING'
+    case 'READY':
+    case 'DOWNLOADING':
+      return 'READY'
+    case 'FAILED':
+      return 'FAILED'
+    case 'EXPIRED':
+      return 'EXPIRED'
+  }
+}
+
+function archiveConstructionStatusFor(
+  job: PrinterArchiveJobRecord,
+): ArchiveConstructionStatus {
+  if (job.status === 'FAILED') return 'FAILED'
+  if (job.status === 'EXPIRED') return 'EXPIRED'
+  if (job.status === 'READY' || job.status === 'DOWNLOADING') return 'READY'
+
+  const phase = job.manifest.progress?.phase
+  if (phase === 'VERIFYING') return 'VERIFYING'
+  if (job.status === 'PREPARING' && (!phase || phase === 'QUEUED')) {
+    return 'NOT_STARTED'
+  }
+
+  return 'IN_PROGRESS'
+}
 
 function archivePrefix(schoolId: string, jobId: string): string {
   return `schools/${schoolId}/printer-archives/${jobId}/`
@@ -266,6 +365,26 @@ function isStorageFailure(error: unknown): boolean {
   return false
 }
 
+function isArchiveInterruption(error: unknown): boolean {
+  if (
+    isReportWorkerDeferredError(error) ||
+    error instanceof StorageAbortError
+  ) {
+    return true
+  }
+
+  if (error && typeof error === 'object') {
+    const value = error as { name?: unknown; code?: unknown }
+
+    return (
+      value.name === 'AbortError' ||
+      value.code === 'STORAGE_REQUEST_ABORTED'
+    )
+  }
+
+  return false
+}
+
 /**
  * Durable bulk report job orchestration for both printer grants and school
  * administrators.
@@ -285,6 +404,7 @@ export class PrinterArchiveService {
   private readonly jobTtlMs: number
   private readonly downloadTtlMs: number
   private readonly leaseTtlMs: number
+  private readonly concurrency: number
   private readonly maxEntriesPerRun: number
   private readonly maxTransientFailures: number
   private readonly retryBackoffMs: number
@@ -304,6 +424,13 @@ export class PrinterArchiveService {
     this.jobTtlMs = options.jobTtlMs ?? 6 * 60 * 60 * 1000
     this.downloadTtlMs = options.downloadTtlMs ?? 15 * 60 * 1000
     this.leaseTtlMs = options.leaseTtlMs ?? 2 * 60 * 1000
+    this.concurrency = Math.min(
+      MAX_ARCHIVE_WORKER_CONCURRENCY,
+      Math.max(
+        1,
+        Math.floor(options.concurrency ?? DEFAULT_ARCHIVE_WORKER_CONCURRENCY),
+      ),
+    )
     this.maxEntriesPerRun = Math.max(1, options.maxEntriesPerRun ?? 200)
     this.maxTransientFailures = Math.max(
       1,
@@ -437,11 +564,46 @@ export class PrinterArchiveService {
         status: 'EXPIRED',
         workerLeaseUntil: null,
         workerOwner: null,
+        centralKey: null,
+        objectKey: null,
+        manifest: this.expiredManifest(job, this.now()),
       })
       return updated ?? { ...job, status: 'EXPIRED' }
     }
 
     return job
+  }
+
+  private expiredManifest(
+    job: PrinterArchiveJobRecord,
+    now: Date,
+  ): PrinterArchiveManifest {
+    const stageLabels = stageLabelsFor(job.jobType)
+    const progress = job.manifest.progress ?? {}
+
+    return {
+      entries: job.manifest.entries.map((entry) => ({
+        ...entry,
+        segmentKey: null,
+      })),
+      excluded: job.manifest.excluded.map((entry) => ({ ...entry })),
+      ...(job.manifest.assembly
+        ? {
+            assembly: {
+              assembledEntries: job.manifest.assembly.assembledEntries,
+              workingKey: null,
+            },
+          }
+        : {}),
+      progress: {
+        ...progress,
+        phase: 'EXPIRED',
+        currentStage: stageLabels.EXPIRED,
+        collectedEntries: progress.collectedEntries ?? 0,
+        centralVerified: false,
+        lastProgressAt: now.toISOString(),
+      },
+    }
   }
 
   private jobObjectKeys(job: PrinterArchiveJobRecord): string[] {
@@ -521,20 +683,42 @@ export class PrinterArchiveService {
       )
     }
 
-    const stageLabels =
-      job.jobType === 'BULK_PRINT' ? PRINT_STAGE_LABELS : STAGE_LABELS
+    const stageLabels = stageLabelsFor(job.jobType)
+    const progressState = job.manifest.progress ?? {}
+    const collectedEntries = Math.min(
+      totalEntries,
+      Math.max(
+        progressState.collectedEntries ?? 0,
+        job.manifest.entries.filter((entry) => Boolean(entry.segmentKey))
+          .length,
+      ),
+    )
+    const verifiedEntries = Math.min(
+      totalEntries,
+      progressState.verifiedEntries ??
+        (job.status === 'READY' || job.status === 'DOWNLOADING'
+          ? totalEntries
+          : 0),
+    )
 
     return {
       id: job.id,
       jobType: job.jobType,
       status: job.status,
       stage: stageLabels[job.status],
+      currentStage: progressState.currentStage ?? stageLabels[job.status],
+      phase: derivedArchivePhase(job),
+      archiveConstructionStatus: archiveConstructionStatusFor(job),
       fileName: job.fileName,
       academicTermId: job.academicTermId,
       classId: job.classId,
       versionSetHash: job.versionSetHash,
       totalEntries,
       completedEntries,
+      collectedEntries,
+      verifiedEntries,
+      lastProgressAt:
+        progressState.lastProgressAt ?? job.updatedAt.toISOString(),
       progress:
         job.status === 'READY' || job.status === 'DOWNLOADING'
           ? 100
@@ -626,10 +810,14 @@ export class PrinterArchiveService {
     const { items, excluded } = await withTiming(
       'archive.resolve_sources',
       () =>
-        this.reports.resolveArchiveSources(actor, {
-          academicTermId,
-          classId,
-        }),
+        this.reports.resolveArchiveSources(
+          actor,
+          {
+            academicTermId,
+            classId,
+          },
+          { includeSnapshots: false },
+        ),
     )
 
     if (items.length === 0) {
@@ -680,15 +868,21 @@ export class PrinterArchiveService {
 
     const usedNames = new Set<string>()
     const entries = items.map((item) => {
+      const folder = reportArchiveFolder({
+        schoolName: item.card.schoolName,
+        academicYearName: item.card.academicYearName,
+        academicTermName: item.card.academicTermName,
+        className: item.card.className,
+      })
       const baseName = safeZipName(
         `${item.card.pupilName} - ${item.card.admissionNumber}`,
         `report-${item.card.id.slice(0, 8)}`,
       )
-      let fileName = `${baseName}.pdf`
+      let fileName = `${folder}/${baseName}.pdf`
       let suffix = 2
 
       while (usedNames.has(fileName)) {
-        fileName = `${baseName} (${suffix}).pdf`
+        fileName = `${folder}/${baseName} (${suffix}).pdf`
         suffix += 1
       }
 
@@ -722,6 +916,21 @@ export class PrinterArchiveService {
       ...(jobType === 'BULK_PRINT'
         ? { assembly: { assembledEntries: 0, workingKey: null } }
         : {}),
+      progress: {
+        phase: 'QUEUED',
+        currentStage:
+          jobType === 'BULK_PRINT'
+            ? PRINT_STAGE_LABELS.PREPARING
+            : STAGE_LABELS.PREPARING,
+        collectedEntries: 0,
+        verifiedEntries: 0,
+        verifiedBytes: 0,
+        verificationChain: null,
+        centralChecksum: null,
+        centralByteSize: 0,
+        centralVerified: false,
+        lastProgressAt: now.toISOString(),
+      },
     }
 
     const scope = classId ? `class-${classId.slice(0, 8)}` : 'term'
@@ -828,8 +1037,25 @@ export class PrinterArchiveService {
       return this.toPublic(tokenJob, token)
     }
 
+    const now = this.now()
+    const stageLabels = stageLabelsFor(job.jobType)
+    const retryManifest: PrinterArchiveManifest = {
+      entries: job.manifest.entries.map((entry) => ({ ...entry })),
+      excluded: job.manifest.excluded.map((entry) => ({ ...entry })),
+      ...(job.manifest.assembly
+        ? { assembly: { ...job.manifest.assembly } }
+        : {}),
+      progress: {
+        ...(job.manifest.progress ?? {}),
+        phase: 'QUEUED',
+        currentStage: stageLabels.PREPARING,
+        centralVerified: false,
+        lastProgressAt: now.toISOString(),
+      },
+    }
     const updated = await this.repository.update(job.id, {
       status: 'PREPARING',
+      manifest: retryManifest,
       error: null,
       errorCategory: null,
       failureCount: 0,
@@ -1140,15 +1366,11 @@ export class PrinterArchiveService {
     job: PrinterArchiveJobRecord,
     owner: string,
     deadline: number,
-  ): Promise<{
-    jobId: string
-    processed: number
-    status: PrinterArchiveStatus | null
-    error: string | null
-  }> {
+  ): Promise<ArchiveWorkerResult> {
     const actor = this.workerActor(job)
     let processed = 0
     let activeStatus: PrinterArchiveStatus = job.status
+    const heartbeat = this.startLeaseHeartbeat(job.id, owner)
 
     try {
       if (this.authorizeRequester) {
@@ -1165,52 +1387,15 @@ export class PrinterArchiveService {
       }
 
       if (job.status === 'PREPARING') {
-        await this.repository.update(job.id, {
+        await this.updateOwnedRecord(job.id, owner, heartbeat, {
           status: 'COLLECTING',
-          startedAt: this.now(),
+          startedAt: job.startedAt ?? this.now(),
           error: null,
           errorCategory: null,
           nextAttemptAt: null,
-          workerOwner: owner,
-          workerLeaseUntil: new Date(this.now().getTime() + this.leaseTtlMs),
         })
         activeStatus = 'COLLECTING'
       }
-
-      const { items, excluded } = await withTiming(
-        'archive.resolve_sources',
-        () =>
-          this.reports.resolveArchiveSources(actor, {
-            academicTermId: job.academicTermId,
-            classId: job.classId ?? undefined,
-          }),
-      )
-      const currentHash = sha256(
-        Buffer.from(
-          JSON.stringify(
-            items
-              .map(
-                (item) =>
-                  `${item.card.id}:${item.version.version}:${item.version.checksum}`,
-              )
-              .sort(),
-          ),
-        ),
-      )
-
-      if (currentHash !== job.versionSetHash) {
-        throw new HttpError(
-          409,
-          'Released report versions changed while this archive was being prepared. Request a new archive.',
-        )
-      }
-
-      const sourcesByKey = new Map(
-        items.map((item) => [
-          `${item.card.id}:${item.version.version}`,
-          item,
-        ]),
-      )
 
       let manifest: PrinterArchiveManifest = {
         entries: job.manifest.entries.map((entry) => ({ ...entry })),
@@ -1218,143 +1403,358 @@ export class PrinterArchiveService {
         ...(job.manifest.assembly
           ? { assembly: { ...job.manifest.assembly } }
           : {}),
+        ...(job.manifest.progress
+          ? { progress: { ...job.manifest.progress } }
+          : {}),
       }
-      let completedBytes = job.completedBytes
-      let completedEntries = job.completedEntries
 
       // Recompute offsets/counts from whatever was already persisted so a
       // resumed run continues at the exact byte boundary.
-      completedBytes = manifest.entries.reduce(
+      let completedBytes = manifest.entries.reduce(
         (total, entry) => total + (entry.segmentKey ? entry.localSize : 0),
         0,
       )
-      completedEntries = manifest.entries.filter(
+      let completedEntries = manifest.entries.filter(
         (entry) => entry.segmentKey,
       ).length
+      let progress: PrinterArchiveProgressState = {
+        phase:
+          manifest.progress?.phase ??
+          (job.status === 'PREPARING' ? 'QUEUED' : 'COLLECTING'),
+        currentStage:
+          manifest.progress?.currentStage ??
+          stageLabelsFor(job.jobType)[job.status],
+        collectedEntries: Math.max(
+          manifest.progress?.collectedEntries ?? 0,
+          completedEntries,
+        ),
+        verifiedEntries: manifest.progress?.verifiedEntries ?? 0,
+        verifiedBytes: manifest.progress?.verifiedBytes ?? 0,
+        verificationChain: manifest.progress?.verificationChain ?? null,
+        centralChecksum: manifest.progress?.centralChecksum ?? null,
+        centralByteSize: manifest.progress?.centralByteSize ?? 0,
+        centralVerified: manifest.progress?.centralVerified ?? false,
+        lastProgressAt:
+          manifest.progress?.lastProgressAt ?? job.updatedAt.toISOString(),
+      }
 
-      for (let index = 0; index < manifest.entries.length; index += 1) {
-        const entry = manifest.entries[index]!
+      const allCollected = manifest.entries.every((entry) => entry.segmentKey)
+      let excluded = manifest.excluded.map((item) => ({ ...item }))
+      let sourcesByKey: Map<string, ReportArchiveSource> | null = null
 
-        if (entry.segmentKey) {
-          continue
-        }
-
-        if (
-          this.now().getTime() >= deadline ||
-          processed >= this.maxEntriesPerRun
-        ) {
-          break
-        }
-
-        const source = sourcesByKey.get(
-          `${entry.reportCardId}:${entry.version}`,
+      if (!allCollected) {
+        const resolved = await withTiming('archive.resolve_sources', () =>
+          this.reports.resolveArchiveSources(
+            actor,
+            {
+              academicTermId: job.academicTermId,
+              classId: job.classId ?? undefined,
+            },
+            { includeSnapshots: false },
+          ),
+        )
+        const currentHash = sha256(
+          Buffer.from(
+            JSON.stringify(
+              resolved.items
+                .map(
+                  (item) =>
+                    `${item.card.id}:${item.version.version}:${item.version.checksum}`,
+                )
+                .sort(),
+            ),
+          ),
         )
 
-        if (!source) {
+        if (currentHash !== job.versionSetHash) {
           throw new HttpError(
             409,
-            `Report version ${entry.version} for ${entry.pupilName} is no longer available. Request a new archive.`,
+            'Released report versions changed while this archive was being prepared. Request a new archive.',
           )
         }
 
-        const rendered = await withTiming('pdf.retrieve_or_render', () =>
-          this.reports.renderArchiveEntry(actor, source),
+        sourcesByKey = new Map(
+          resolved.items.map((item) => [
+            `${item.card.id}:${item.version.version}`,
+            item,
+          ]),
         )
+        excluded = resolved.excluded.map((item) => ({
+          reportCardId: item.reportCardId,
+          pupilName: item.pupilName,
+          admissionNumber: item.admissionNumber,
+          className: item.className,
+          reason: item.reason,
+        }))
+      }
 
-        let segmentKey: string
-        let nextEntry:
-          | PrinterArchiveManifest['entries'][number]
-        let nextCompletedBytes: number
+      const pending = manifest.entries
+        .map((entry, index) => ({ entry, index }))
+        .filter(({ entry }) => !entry.segmentKey)
+      const hydrateSources = (
+        this.reports as unknown as {
+          hydrateArchiveSources?: (
+            actor: ReportActor,
+            sources: ReportArchiveSource[],
+          ) => Promise<ReportArchiveSource[]>
+        }
+      ).hydrateArchiveSources
+      const prefix = archivePrefix(job.schoolId, job.id)
+      let cursor = 0
 
-        if (job.jobType === 'BULK_PRINT') {
-          const document = await withTiming('pdf.validate_source', () =>
-            loadStrictPdf(rendered.data, entry.pupilName),
-          )
-          // Ensure the source snapshot's pinned page count is consistent with
-          // the actual PDF that will be merged into the combined print output.
-          if (document.getPageCount() !== entry.pageCount) {
-            throw new HttpError(
-              500,
-              `Report PDF for ${entry.pupilName} page count does not match its pinned version.`,
+      while (cursor < pending.length && processed < this.maxEntriesPerRun) {
+        if (this.now().getTime() >= deadline) {
+          break
+        }
+        if (heartbeat.state.lost) {
+          throw new ArchiveLeaseLostError()
+        }
+
+        const waveSize = Math.min(
+          this.concurrency,
+          this.maxEntriesPerRun - processed,
+          pending.length - cursor,
+        )
+        const wave = pending.slice(cursor, cursor + waveSize)
+        const waveBudget = createDeadlineSignal(
+          undefined,
+          Math.max(1, deadline - this.now().getTime()),
+        )
+        const signal = waveBudget.signal
+
+        try {
+          const waveSources = wave.map(({ entry }) => {
+            const source = sourcesByKey?.get(
+              `${entry.reportCardId}:${entry.version}`,
             )
-          }
 
-          segmentKey = `${archivePrefix(job.schoolId, job.id)}entries/${index}.pdf`
-          const stored = await withTiming('r2.put_segment', () =>
-            this.storage.putObject(
-              segmentKey,
-              rendered.data,
-              'application/pdf',
+            if (!source) {
+              throw new HttpError(
+                409,
+                `Report version ${entry.version} for ${entry.pupilName} is no longer available. Request a new archive.`,
+              )
+            }
+
+            return source
+          })
+          const hydrated = hydrateSources
+            ? await raceWithAbort(
+                withTiming('archive.hydrate_wave', () =>
+                  hydrateSources.call(this.reports, actor, waveSources),
+                ),
+                signal,
+              )
+            : waveSources
+          const waveSourceByKey = new Map(
+            hydrated.map((source) => [
+              `${source.card.id}:${source.version.version}`,
+              source,
+            ]),
+          )
+
+          const rendered = await raceWithAbort(
+            Promise.all(
+              wave.map(async ({ entry, index }) => {
+                const source = waveSourceByKey.get(
+                  `${entry.reportCardId}:${entry.version}`,
+                )
+
+                if (!source) {
+                  throw new HttpError(
+                    409,
+                    `Report version ${entry.version} for ${entry.pupilName} is no longer available. Request a new archive.`,
+                  )
+                }
+
+                const result = await raceWithAbort(
+                  withTiming('pdf.retrieve_or_render', () =>
+                    this.reports.renderArchiveEntry(
+                      actor,
+                      source,
+                      undefined,
+                      { signal },
+                    ),
+                  ),
+                  signal,
+                )
+
+                if (job.jobType === 'BULK_PRINT') {
+                  const document = await withTiming(
+                    'pdf.validate_source',
+                    () => loadStrictPdf(result.data, entry.pupilName),
+                  )
+
+                  if (document.getPageCount() !== entry.pageCount) {
+                    throw new HttpError(
+                      500,
+                      `Report PDF for ${entry.pupilName} page count does not match its pinned version.`,
+                    )
+                  }
+                }
+
+                return { index, entry, rendered: result }
+              }),
             ),
+            signal,
           )
-          nextEntry = {
-            ...entry,
-            crc32: zipCrc32(rendered.data),
-            byteSize: rendered.data.length,
-            localOffset: 0,
-            localSize: rendered.data.length,
-            segmentKey: stored.key,
-          }
-          nextCompletedBytes = completedBytes + rendered.data.length
-        } else {
-          const { segment, descriptor } = buildZipSegment(
-            { name: entry.fileName, data: rendered.data },
-            completedBytes,
+
+          let waveOffset = completedBytes
+          const planned = rendered.map(
+            ({ index, entry, rendered: result }) => {
+              if (job.jobType === 'BULK_PRINT') {
+                const data = result.data
+                const checksum = sha256(data)
+                waveOffset += data.length
+                return {
+                  index,
+                  segmentKey: `${prefix}entries/${index}.pdf`,
+                  data,
+                  contentType: 'application/pdf',
+                  segmentChecksum: checksum,
+                  endOffset: waveOffset,
+                  nextEntry: {
+                    ...entry,
+                    crc32: zipCrc32(data),
+                    byteSize: data.length,
+                    localOffset: 0,
+                    localSize: data.length,
+                    segmentKey: null as string | null,
+                    segmentChecksum: checksum,
+                  },
+                }
+              }
+
+              const { segment, descriptor } = buildZipSegment(
+                { name: entry.fileName, data: result.data },
+                waveOffset,
+              )
+              waveOffset = descriptor.localOffset + descriptor.localSize
+              const checksum = sha256(segment)
+              return {
+                index,
+                segmentKey: `${prefix}entries/${index}.zip`,
+                data: segment,
+                contentType: 'application/octet-stream',
+                segmentChecksum: checksum,
+                endOffset: waveOffset,
+                nextEntry: {
+                  ...entry,
+                  crc32: descriptor.crc32,
+                  byteSize: descriptor.byteSize,
+                  localOffset: descriptor.localOffset,
+                  localSize: descriptor.localSize,
+                  segmentKey: null as string | null,
+                  segmentChecksum: checksum,
+                },
+              }
+            },
           )
-          segmentKey = `${archivePrefix(job.schoolId, job.id)}entries/${index}.zip`
-          const stored = await withTiming('r2.put_segment', () =>
-            this.storage.putObject(
-              segmentKey,
-              segment,
-              'application/octet-stream',
+
+          const storedSegments = await raceWithAbort(
+            Promise.all(
+              planned.map((item) =>
+                withTiming('r2.put_segment', () =>
+                  this.storage.putObject(
+                    item.segmentKey,
+                    item.data,
+                    item.contentType,
+                    { signal },
+                  ),
+                ).then((stored) => {
+                  if (
+                    stored.checksum &&
+                    stored.checksum.toLowerCase() !==
+                      item.segmentChecksum.toLowerCase()
+                  ) {
+                    throw new HttpError(
+                      500,
+                      `Archive segment for ${item.nextEntry.pupilName} failed storage verification.`,
+                    )
+                  }
+
+                  return stored
+                }),
+              ),
             ),
+            signal,
           )
-          nextEntry = {
-            ...entry,
-            crc32: descriptor.crc32,
-            byteSize: descriptor.byteSize,
-            localOffset: descriptor.localOffset,
-            localSize: descriptor.localSize,
-            segmentKey: stored.key,
+
+          for (
+            let waveIndex = 0;
+            waveIndex < planned.length;
+            waveIndex += 1
+          ) {
+            const item = planned[waveIndex]!
+            const stored = storedSegments[waveIndex]!
+            const nextEntry = {
+              ...item.nextEntry,
+              segmentKey: stored.key,
+            }
+            completedBytes = item.endOffset
+            completedEntries += 1
+            const now = this.now()
+            progress = {
+              ...progress,
+              phase: 'COLLECTING',
+              currentStage:
+                job.jobType === 'BULK_PRINT'
+                  ? PRINT_STAGE_LABELS.COLLECTING
+                  : STAGE_LABELS.COLLECTING,
+              collectedEntries: completedEntries,
+              lastProgressAt: now.toISOString(),
+            }
+            manifest = {
+              entries: manifest.entries.map((existing, existingIndex) =>
+                existingIndex === item.index ? nextEntry : existing,
+              ),
+              excluded,
+              ...(manifest.assembly
+                ? { assembly: { ...manifest.assembly } }
+                : {}),
+              progress,
+            }
+            await this.updateOwnedRecord(job.id, owner, heartbeat, {
+              status: 'COLLECTING',
+              manifest,
+              completedEntries,
+              completedBytes,
+              totalBytes: completedBytes,
+              includedCount: manifest.entries.length,
+              excludedCount: excluded.length,
+              error: null,
+              errorCategory: null,
+              nextAttemptAt: null,
+            })
+            processed += 1
           }
-          nextCompletedBytes = descriptor.localOffset + descriptor.localSize
-        }
 
-        manifest = {
-          entries: manifest.entries.map((item, itemIndex) =>
-            itemIndex === index ? nextEntry : item,
-          ),
-          excluded,
-          ...(manifest.assembly
-            ? { assembly: { ...manifest.assembly } }
-            : {}),
+          cursor += wave.length
+        } finally {
+          waveBudget.dispose()
         }
-        completedBytes = nextCompletedBytes
-        completedEntries += 1
-        processed += 1
-
-        await this.repository.update(job.id, {
-          manifest,
-          completedEntries,
-          completedBytes,
-          totalBytes: completedBytes,
-          error: null,
-          errorCategory: null,
-          nextAttemptAt: null,
-          workerOwner: owner,
-          workerLeaseUntil: new Date(
-            this.now().getTime() + this.leaseTtlMs,
-          ),
-        })
       }
 
       const allComplete = manifest.entries.every((entry) => entry.segmentKey)
 
       if (!allComplete) {
-        // Persist the latest manifest/exclusions and let a later invocation
-        // resume; never mark a partial archive READY. Clear the lease so the
-        // next scheduler pass can continue immediately.
-        await this.repository.update(job.id, {
+        const now = this.now()
+        progress = {
+          ...progress,
+          phase: 'COLLECTING',
+          currentStage: stageLabelsFor(job.jobType).COLLECTING,
+          collectedEntries: completedEntries,
+          lastProgressAt: now.toISOString(),
+        }
+        manifest = {
+          entries: manifest.entries,
+          excluded,
+          ...(manifest.assembly
+            ? { assembly: { ...manifest.assembly } }
+            : {}),
+          progress,
+        }
+        heartbeat.stop()
+        await this.updateOwnedRecord(job.id, owner, heartbeat, {
           status: 'COLLECTING',
           manifest,
           completedEntries,
@@ -1376,56 +1776,509 @@ export class PrinterArchiveService {
         }
       }
 
-      await this.repository.update(job.id, {
+      activeStatus = 'COMPRESSING'
+      const now = this.now()
+      progress = {
+        ...progress,
+        phase: job.jobType === 'BULK_PRINT' ? 'ASSEMBLING' : 'PACKAGING',
+        currentStage:
+          job.jobType === 'BULK_PRINT'
+            ? PRINT_STAGE_LABELS.COMPRESSING
+            : 'Packaging archive',
+        collectedEntries: manifest.entries.length,
+        lastProgressAt: now.toISOString(),
+      }
+      manifest = {
+        entries: manifest.entries,
+        excluded,
+        ...(manifest.assembly
+          ? { assembly: { ...manifest.assembly } }
+          : {}),
+        progress,
+      }
+      await this.updateOwnedRecord(job.id, owner, heartbeat, {
         status: 'COMPRESSING',
         manifest,
-        completedEntries,
+        completedEntries: manifest.entries.length,
         completedBytes,
+        totalBytes: completedBytes,
         includedCount: manifest.entries.length,
         excludedCount: excluded.length,
-        workerOwner: owner,
-        workerLeaseUntil: new Date(this.now().getTime() + this.leaseTtlMs),
       })
-      activeStatus = 'COMPRESSING'
 
       if (job.jobType === 'BULK_PRINT') {
-        return await this.assemblePrintJob(
+        return await this.assemblePrintJob({
           job,
           manifest,
-          excluded,
+          owner,
+          heartbeat,
           deadline,
           processed,
+        })
+      }
+
+      return await this.finalizeZipArchive({
+        job,
+        manifest,
+        owner,
+        heartbeat,
+        deadline,
+        processed,
+      })
+    } catch (error) {
+      if (error instanceof ArchiveLeaseLostError) {
+        heartbeat.stop()
+        return await this.leaseLostResult(job.id, processed)
+      }
+
+      if (isArchiveInterruption(error)) {
+        // A wall-clock deadline or storage abort is not a report failure: keep
+        // the last persisted checkpoint and release our lease so a later
+        // invocation resumes from it instead of incrementing failure counts.
+        heartbeat.stop()
+        let latest = await this.repository.find(job.id).catch(() => null)
+
+        if (latest && latest.workerOwner === owner) {
+          await this.repository
+            .updateOwned(
+              job.id,
+              { owner, now: this.now() },
+              { workerOwner: null, workerLeaseUntil: null },
+            )
+            .catch(() => null)
+          latest = await this.repository.find(job.id).catch(() => latest)
+        }
+
+        return {
+          jobId: job.id,
+          processed,
+          status: latest?.status ?? null,
+          error: null,
+        }
+      }
+
+      const message = errorMessage(error)
+      const { category, transient } = this.classifyError(error)
+      const latest = await this.repository.find(job.id).catch(() => null)
+      const currentFailureCount = latest?.failureCount ?? job.failureCount
+      const baseManifest = latest?.manifest ?? job.manifest
+      const stageLabels = stageLabelsFor(job.jobType)
+      const now = this.now()
+      heartbeat.stop()
+
+      const persistFailure = async (
+        patch: PrinterArchiveJobPatch,
+        status: PrinterArchiveStatus,
+      ): Promise<ArchiveWorkerResult> => {
+        try {
+          await this.updateOwnedRecord(job.id, owner, heartbeat, patch)
+        } catch (updateError) {
+          if (updateError instanceof ArchiveLeaseLostError) {
+            return await this.leaseLostResult(job.id, processed)
+          }
+          // The database is unreachable; return the failure without throwing
+          // so one job cannot abort the rest of the worker pass.
+        }
+
+        return {
+          jobId: job.id,
+          processed,
+          status,
+          error: message,
+        }
+      }
+
+      if (transient) {
+        const failureCount = currentFailureCount + 1
+        const terminal = failureCount >= this.maxTransientFailures
+        const retryStatus: PrinterArchiveStatus = terminal
+          ? 'FAILED'
+          : activeStatus === 'PREPARING'
+            ? 'COLLECTING'
+            : activeStatus
+        const nextAttemptAt = terminal
+          ? null
+          : new Date(now.getTime() + this.retryDelayMs(failureCount))
+        const failureManifest: PrinterArchiveManifest = {
+          entries: baseManifest.entries.map((entry) => ({ ...entry })),
+          excluded: baseManifest.excluded.map((entry) => ({ ...entry })),
+          ...(baseManifest.assembly
+            ? { assembly: { ...baseManifest.assembly } }
+            : {}),
+          progress: {
+            ...(baseManifest.progress ?? {}),
+            phase: terminal ? 'FAILED' : 'RETRYING',
+            currentStage: terminal ? stageLabels.FAILED : 'Retry scheduled',
+            lastProgressAt: now.toISOString(),
+          },
+        }
+
+        return await persistFailure(
+          {
+            status: retryStatus,
+            manifest: failureManifest,
+            error: message,
+            errorCategory: category,
+            failureCount,
+            nextAttemptAt,
+            completedAt: terminal ? now : null,
+            workerOwner: null,
+            workerLeaseUntil: null,
+          },
+          retryStatus,
         )
       }
 
-      const descriptors: ZipSegmentDescriptor[] = manifest.entries.map(
-        (entry) => ({
-          name: entry.fileName,
-          crc32: entry.crc32,
-          byteSize: entry.byteSize,
-          localOffset: entry.localOffset,
-          localSize: entry.localSize,
-        }),
+      const failureManifest: PrinterArchiveManifest = {
+        entries: baseManifest.entries.map((entry) => ({ ...entry })),
+        excluded: baseManifest.excluded.map((entry) => ({ ...entry })),
+        ...(baseManifest.assembly
+          ? { assembly: { ...baseManifest.assembly } }
+          : {}),
+        progress: {
+          ...(baseManifest.progress ?? {}),
+          phase: 'FAILED',
+          currentStage: stageLabels.FAILED,
+          lastProgressAt: now.toISOString(),
+        },
+      }
+
+      return await persistFailure(
+        {
+          status: 'FAILED',
+          manifest: failureManifest,
+          error: message,
+          errorCategory: category,
+          nextAttemptAt: null,
+          workerOwner: null,
+          workerLeaseUntil: null,
+          completedAt: now,
+        },
+        'FAILED',
       )
+    }
+  }
+
+  private startLeaseHeartbeat(jobId: string, owner: string): LeaseHeartbeat {
+    const state = { lost: false }
+    const intervalMs = Math.max(10, Math.floor(this.leaseTtlMs / 3))
+    let stopping = false
+    let inFlight = false
+    const timer = setInterval(() => {
+      if (stopping || state.lost || inFlight) {
+        return
+      }
+
+      inFlight = true
+      const now = this.now()
+      void this.repository
+        .renewLease(jobId, {
+          owner,
+          now,
+          leaseUntil: new Date(now.getTime() + this.leaseTtlMs),
+        })
+        .then((renewed) => {
+          if (!stopping && !renewed) {
+            state.lost = true
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight = false
+        })
+    }, intervalMs)
+    ;(timer as unknown as { unref?: () => void }).unref?.()
+
+    return {
+      state,
+      stop: () => {
+        stopping = true
+        clearInterval(timer)
+      },
+    }
+  }
+
+  private async updateOwnedRecord(
+    jobId: string,
+    owner: string,
+    heartbeat: LeaseHeartbeat,
+    patch: PrinterArchiveJobPatch,
+  ): Promise<PrinterArchiveJobRecord> {
+    if (heartbeat.state.lost) {
+      throw new ArchiveLeaseLostError()
+    }
+
+    const now = this.now()
+    const payload: PrinterArchiveJobPatch = { ...patch }
+
+    if (payload.workerOwner === undefined) {
+      payload.workerOwner = owner
+    }
+    if (payload.workerLeaseUntil === undefined) {
+      payload.workerLeaseUntil = new Date(now.getTime() + this.leaseTtlMs)
+    }
+
+    const updated = await this.repository.updateOwned(
+      jobId,
+      { owner, now },
+      payload,
+    )
+
+    if (!updated) {
+      throw new ArchiveLeaseLostError()
+    }
+
+    return updated
+  }
+
+  private async leaseLostResult(
+    jobId: string,
+    processed: number,
+  ): Promise<ArchiveWorkerResult> {
+    const latest = await this.repository.find(jobId).catch(() => null)
+
+    return {
+      jobId,
+      processed,
+      status: latest?.status ?? null,
+      error: null,
+    }
+  }
+
+  private async finalizeZipArchive(input: {
+    job: PrinterArchiveJobRecord
+    manifest: PrinterArchiveManifest
+    owner: string
+    heartbeat: LeaseHeartbeat
+    deadline: number
+    processed: number
+  }): Promise<ArchiveWorkerResult> {
+    const { job, owner, heartbeat, deadline, processed } = input
+    const totalEntries = input.manifest.entries.length
+    const excluded = input.manifest.excluded
+    const prefix = archivePrefix(job.schoolId, job.id)
+    const centralKey =
+      job.centralKey && job.centralKey.startsWith(prefix)
+        ? job.centralKey
+        : `${prefix}central.zip`
+    const descriptors: ZipSegmentDescriptor[] = input.manifest.entries.map(
+      (entry) => ({
+        name: entry.fileName,
+        crc32: entry.crc32,
+        byteSize: entry.byteSize,
+        localOffset: entry.localOffset,
+        localSize: entry.localSize,
+      }),
+    )
+    const segmentTotalBytes = input.manifest.entries.reduce(
+      (total, entry) => total + entry.localSize,
+      0,
+    )
+    let manifest: PrinterArchiveManifest = {
+      ...input.manifest,
+      entries: input.manifest.entries.map((entry) => ({ ...entry })),
+      excluded: excluded.map((entry) => ({ ...entry })),
+      progress: { ...(input.manifest.progress ?? {}) },
+    }
+    let progress: PrinterArchiveProgressState = manifest.progress ?? {}
+    let centralChecksum: string | null = progress.centralChecksum ?? null
+    let centralByteSize = progress.centralByteSize ?? 0
+
+    if (this.now().getTime() >= deadline) {
+      const now = this.now()
+      progress = {
+        ...progress,
+        phase: 'PACKAGING',
+        currentStage: 'Packaging archive',
+        collectedEntries: totalEntries,
+        lastProgressAt: now.toISOString(),
+      }
+      manifest = { ...manifest, progress }
+      heartbeat.stop()
+      await this.updateOwnedRecord(job.id, owner, heartbeat, {
+        status: 'COMPRESSING',
+        manifest,
+        totalEntries,
+        completedEntries: totalEntries,
+        completedBytes: segmentTotalBytes,
+        totalBytes: segmentTotalBytes + centralByteSize,
+        includedCount: totalEntries,
+        excludedCount: excluded.length,
+        workerOwner: null,
+        workerLeaseUntil: null,
+      })
+      return {
+        jobId: job.id,
+        processed,
+        status: 'COMPRESSING',
+        error: null,
+      }
+    }
+
+    if (!job.centralKey || !centralChecksum || !centralByteSize) {
       const central = buildZipCentralSegment(descriptors)
-      const centralKey = `${archivePrefix(job.schoolId, job.id)}central.zip`
-      const centralStored = await withTiming('r2.put_central_directory', () =>
-        this.storage.putObject(
-          centralKey,
-          central,
-          'application/octet-stream',
-        ),
+      const centralBudget = createDeadlineSignal(
+        undefined,
+        Math.max(1, deadline - this.now().getTime()),
       )
+      let stored: Awaited<ReturnType<StorageAdapter['putObject']>>
 
-      // Verify every stored object and compute the archive checksum by
-      // streaming one segment at a time (never the whole archive in memory).
-      const hash = createHash('sha256')
-      let byteSize = 0
-
-      for (const entry of manifest.entries) {
-        const data = await withTiming('r2.read_segment_verify', () =>
-          this.storage.getObject(entry.segmentKey!),
+      try {
+        stored = await raceWithAbort(
+          withTiming('r2.put_central_directory', () =>
+            this.storage.putObject(
+              centralKey,
+              central,
+              'application/octet-stream',
+              { signal: centralBudget.signal },
+            ),
+          ),
+          centralBudget.signal,
         )
+      } finally {
+        centralBudget.dispose()
+      }
+      centralChecksum = sha256(central)
+      centralByteSize = central.length
+
+      if (
+        stored.checksum &&
+        stored.checksum.toLowerCase() !== centralChecksum.toLowerCase()
+      ) {
+        throw new HttpError(
+          500,
+          'The archive central directory failed storage verification.',
+        )
+      }
+
+      const now = this.now()
+      progress = {
+        ...progress,
+        phase: 'PACKAGING',
+        currentStage: 'Packaging archive',
+        collectedEntries: totalEntries,
+        centralChecksum,
+        centralByteSize,
+        centralVerified: false,
+        lastProgressAt: now.toISOString(),
+      }
+      manifest = { ...manifest, progress }
+      await this.updateOwnedRecord(job.id, owner, heartbeat, {
+        status: 'COMPRESSING',
+        manifest,
+        centralKey,
+        totalEntries,
+        completedEntries: totalEntries,
+        completedBytes: segmentTotalBytes,
+        totalBytes: segmentTotalBytes + centralByteSize,
+        includedCount: totalEntries,
+        excludedCount: excluded.length,
+        error: null,
+        errorCategory: null,
+        nextAttemptAt: null,
+      })
+    }
+
+    const expectedCentralChecksum = centralChecksum!
+    const expectedCentralSize = centralByteSize
+    const seed = sha256(Buffer.from(ZIP_VERIFICATION_SEED))
+    let verifiedEntries = progress.verifiedEntries ?? 0
+    let verifiedBytes = progress.verifiedBytes ?? 0
+    let chain = progress.verificationChain
+
+    if (
+      !chain ||
+      !Number.isInteger(verifiedEntries) ||
+      verifiedEntries < 0 ||
+      verifiedEntries > totalEntries ||
+      verifiedBytes < 0 ||
+      (verifiedEntries === 0 && verifiedBytes !== 0)
+    ) {
+      verifiedEntries = 0
+      verifiedBytes = 0
+      chain = seed
+    }
+
+    const verificationChain = chain!
+    let currentChain = verificationChain
+
+    while (verifiedEntries < totalEntries) {
+      if (this.now().getTime() >= deadline) {
+        const now = this.now()
+        progress = {
+          ...progress,
+          phase: 'VERIFYING',
+          currentStage: 'Verifying archive',
+          collectedEntries: totalEntries,
+          verifiedEntries,
+          verifiedBytes,
+          verificationChain: currentChain,
+          centralChecksum: expectedCentralChecksum,
+          centralByteSize: expectedCentralSize,
+          centralVerified: false,
+          lastProgressAt: now.toISOString(),
+        }
+        manifest = { ...manifest, progress }
+        heartbeat.stop()
+        await this.updateOwnedRecord(job.id, owner, heartbeat, {
+          status: 'COMPRESSING',
+          manifest,
+          totalEntries,
+          completedEntries: totalEntries,
+          completedBytes: verifiedBytes,
+          totalBytes: segmentTotalBytes + expectedCentralSize,
+          includedCount: totalEntries,
+          excludedCount: excluded.length,
+          workerOwner: null,
+          workerLeaseUntil: null,
+        })
+        return {
+          jobId: job.id,
+          processed,
+          status: 'COMPRESSING',
+          error: null,
+        }
+      }
+
+      if (heartbeat.state.lost) {
+        throw new ArchiveLeaseLostError()
+      }
+
+      const waveStart = verifiedEntries
+      const waveEnd = Math.min(totalEntries, waveStart + this.concurrency)
+      const waveEntries = manifest.entries.slice(waveStart, waveEnd)
+      const waveBudget = createDeadlineSignal(
+        undefined,
+        Math.max(1, deadline - this.now().getTime()),
+      )
+      const signal = waveBudget.signal
+      let waveData: Array<Buffer | null>
+
+      try {
+        waveData = await raceWithAbort(
+          Promise.all(
+            waveEntries.map((entry) =>
+              withTiming('r2.read_segment_verify', () => {
+                if (!entry.segmentKey) {
+                  throw new HttpError(
+                    409,
+                    `Collected report PDF for ${entry.pupilName} is missing. Request a new archive.`,
+                  )
+                }
+
+                return this.storage.getObject(entry.segmentKey, { signal })
+              }),
+            ),
+          ),
+          signal,
+        )
+      } finally {
+        waveBudget.dispose()
+      }
+
+      for (let waveIndex = 0; waveIndex < waveEntries.length; waveIndex += 1) {
+        const entry = waveEntries[waveIndex]!
+        const data = waveData[waveIndex]
 
         if (!data || data.length !== entry.localSize) {
           throw new HttpError(
@@ -1434,174 +2287,262 @@ export class PrinterArchiveService {
           )
         }
 
-        hash.update(data)
-        byteSize += data.length
-      }
+        const digest = sha256(data)
 
-      hash.update(central)
-      byteSize += central.length
-      const checksum = hash.digest('hex')
+        if (
+          entry.segmentChecksum &&
+          digest.toLowerCase() !== entry.segmentChecksum.toLowerCase()
+        ) {
+          throw new HttpError(
+            500,
+            `Archive segment for ${entry.pupilName} failed integrity verification.`,
+          )
+        }
 
-      const verifiedCentral = await withTiming('r2.stat_output', () =>
-        this.storage.statObject(centralKey),
-      )
-
-      if (
-        !verifiedCentral ||
-        verifiedCentral.byteSize !== central.length ||
-        (verifiedCentral.checksum !== null &&
-          verifiedCentral.checksum !== centralStored.checksum)
-      ) {
-        throw new HttpError(
-          500,
-          'The archive central directory failed storage verification.',
+        manifest.entries[waveStart + waveIndex] = {
+          ...entry,
+          segmentChecksum: digest,
+        }
+        currentChain = sha256(
+          Buffer.from(`${currentChain}:${digest}`),
         )
+        verifiedBytes += data.length
+        verifiedEntries += 1
       }
 
-      const ready = await this.repository.update(job.id, {
-        status: 'READY',
+      const now = this.now()
+      progress = {
+        ...progress,
+        phase: 'VERIFYING',
+        currentStage: 'Verifying archive',
+        collectedEntries: totalEntries,
+        verifiedEntries,
+        verifiedBytes,
+        verificationChain: currentChain,
+        centralChecksum: expectedCentralChecksum,
+        centralByteSize: expectedCentralSize,
+        centralVerified: false,
+        lastProgressAt: now.toISOString(),
+      }
+      manifest = { ...manifest, progress }
+      await this.updateOwnedRecord(job.id, owner, heartbeat, {
+        status: 'COMPRESSING',
         manifest,
-        totalEntries: manifest.entries.length,
-        completedEntries: manifest.entries.length,
-        totalBytes: byteSize,
-        completedBytes: byteSize,
-        includedCount: manifest.entries.length,
+        totalEntries,
+        completedEntries: totalEntries,
+        completedBytes: verifiedBytes,
+        totalBytes: segmentTotalBytes + expectedCentralSize,
+        includedCount: totalEntries,
         excludedCount: excluded.length,
-        checksum,
-        byteSize,
-        objectKey: archivePrefix(job.schoolId, job.id),
-        centralKey,
         error: null,
         errorCategory: null,
-        failureCount: 0,
         nextAttemptAt: null,
-        completedAt: this.now(),
+      })
+    }
+
+    if (this.now().getTime() >= deadline) {
+      const now = this.now()
+      progress = {
+        ...progress,
+        phase: 'VERIFYING',
+        currentStage: 'Verifying archive',
+        collectedEntries: totalEntries,
+        verifiedEntries: totalEntries,
+        verifiedBytes,
+        verificationChain: currentChain,
+        centralChecksum: expectedCentralChecksum,
+        centralByteSize: expectedCentralSize,
+        centralVerified: false,
+        lastProgressAt: now.toISOString(),
+      }
+      manifest = { ...manifest, progress }
+      heartbeat.stop()
+      await this.updateOwnedRecord(job.id, owner, heartbeat, {
+        status: 'COMPRESSING',
+        manifest,
+        totalEntries,
+        completedEntries: totalEntries,
+        completedBytes: verifiedBytes,
+        totalBytes: segmentTotalBytes + expectedCentralSize,
+        includedCount: totalEntries,
+        excludedCount: excluded.length,
         workerOwner: null,
         workerLeaseUntil: null,
       })
-
-      await this.record({
-        schoolId: job.schoolId,
-        ...(job.requesterKind === 'SCHOOL_ADMIN' && job.requesterUserId
-          ? { actorUserId: job.requesterUserId }
-          : {}),
-        action: 'PRINTER_ARCHIVE_READY',
-        entityType: 'PrinterArchiveJob',
-        entityId: job.id,
-        metadata: {
-          jobType: job.jobType,
-          included: manifest.entries.length,
-          excluded: excluded.length,
-          byteSize,
-          attempts: ready?.attempts ?? job.attempts,
-        },
-      })
-
       return {
         jobId: job.id,
         processed,
-        status: 'READY',
+        status: 'COMPRESSING',
         error: null,
       }
-    } catch (error) {
-      const message = errorMessage(error)
-      const { category, transient } = this.classifyError(error)
+    }
 
-      if (transient) {
-        const failureCount = job.failureCount + 1
+    const finalBudget = createDeadlineSignal(
+      undefined,
+      Math.max(1, deadline - this.now().getTime()),
+    )
+    let centralData: Buffer | null
+    let verifiedCentral: Awaited<ReturnType<StorageAdapter['statObject']>>
 
-        if (failureCount >= this.maxTransientFailures) {
-          await this.repository.update(job.id, {
-            status: 'FAILED',
-            error: message,
-            errorCategory: category,
-            failureCount,
-            nextAttemptAt: null,
-            workerOwner: null,
-            workerLeaseUntil: null,
-            completedAt: this.now(),
-          })
-          return {
-            jobId: job.id,
-            processed,
-            status: 'FAILED',
-            error: message,
-          }
-        }
+    try {
+      const signal = finalBudget.signal
+      centralData = await raceWithAbort(
+        withTiming('r2.read_central_verify', () =>
+          this.storage.getObject(centralKey, { signal }),
+        ),
+        signal,
+      )
+      verifiedCentral = await raceWithAbort(
+        withTiming('r2.stat_output', () =>
+          this.storage.statObject(centralKey, { signal }),
+        ),
+        signal,
+      )
+    } finally {
+      finalBudget.dispose()
+    }
 
-        const nextAttemptAt = new Date(
-          this.now().getTime() + this.retryDelayMs(failureCount),
-        )
-        const retryStatus: PrinterArchiveStatus =
-          activeStatus === 'PREPARING' ? 'COLLECTING' : activeStatus
+    if (
+      !centralData ||
+      centralData.length !== expectedCentralSize ||
+      sha256(centralData).toLowerCase() !==
+        expectedCentralChecksum.toLowerCase()
+    ) {
+      throw new HttpError(
+        500,
+        'The archive central directory failed integrity verification.',
+      )
+    }
 
-        await this.repository.update(job.id, {
-          status: retryStatus,
-          error: message,
-          errorCategory: category,
-          failureCount,
-          nextAttemptAt,
-          workerOwner: null,
-          workerLeaseUntil: null,
-          completedAt: null,
-        })
+    if (
+      !verifiedCentral ||
+      verifiedCentral.byteSize !== centralData.length ||
+      (verifiedCentral.checksum !== null &&
+        verifiedCentral.checksum.toLowerCase() !==
+          expectedCentralChecksum.toLowerCase())
+    ) {
+      throw new HttpError(
+        500,
+        'The archive central directory failed storage verification.',
+      )
+    }
 
-        return {
-          jobId: job.id,
-          processed,
-          status: retryStatus,
-          error: message,
-        }
-      }
+    const byteSize = verifiedBytes + centralData.length
+    const checksum = sha256(
+      Buffer.from(`${currentChain}:${expectedCentralChecksum}`),
+    )
+    const now = this.now()
+    progress = {
+      ...progress,
+      phase: 'READY',
+      currentStage: 'Ready',
+      collectedEntries: totalEntries,
+      verifiedEntries: totalEntries,
+      verifiedBytes,
+      verificationChain: checksum,
+      centralChecksum: expectedCentralChecksum,
+      centralByteSize: centralData.length,
+      centralVerified: true,
+      lastProgressAt: now.toISOString(),
+    }
+    manifest = { ...manifest, progress }
+    heartbeat.stop()
+    const ready = await this.updateOwnedRecord(job.id, owner, heartbeat, {
+      status: 'READY',
+      manifest,
+      totalEntries,
+      completedEntries: totalEntries,
+      totalBytes: byteSize,
+      completedBytes: byteSize,
+      includedCount: totalEntries,
+      excludedCount: excluded.length,
+      checksum,
+      byteSize,
+      objectKey: prefix,
+      centralKey,
+      error: null,
+      errorCategory: null,
+      failureCount: 0,
+      nextAttemptAt: null,
+      completedAt: now,
+      workerOwner: null,
+      workerLeaseUntil: null,
+    })
 
-      await this.repository.update(job.id, {
-        status: 'FAILED',
-        error: message,
-        errorCategory: category,
-        nextAttemptAt: null,
-        workerOwner: null,
-        workerLeaseUntil: null,
-        completedAt: this.now(),
-      })
-      return {
-        jobId: job.id,
-        processed,
-        status: 'FAILED',
-        error: message,
-      }
+    await this.record({
+      schoolId: job.schoolId,
+      ...(job.requesterKind === 'SCHOOL_ADMIN' && job.requesterUserId
+        ? { actorUserId: job.requesterUserId }
+        : {}),
+      action: 'PRINTER_ARCHIVE_READY',
+      entityType: 'PrinterArchiveJob',
+      entityId: job.id,
+      metadata: {
+        jobType: job.jobType,
+        included: totalEntries,
+        excluded: excluded.length,
+        byteSize,
+        attempts: ready.attempts,
+      },
+    })
+
+    return {
+      jobId: job.id,
+      processed,
+      status: 'READY',
+      error: null,
     }
   }
 
-  private async assemblePrintJob(
-    job: PrinterArchiveJobRecord,
-    manifest: PrinterArchiveManifest,
-    excluded: PrinterArchiveManifest['excluded'],
-    deadline: number,
-    processed: number,
-  ): Promise<{
-    jobId: string
+  private async assemblePrintJob(input: {
+    job: PrinterArchiveJobRecord
+    manifest: PrinterArchiveManifest
+    owner: string
+    heartbeat: LeaseHeartbeat
+    deadline: number
     processed: number
-    status: PrinterArchiveStatus | null
-    error: string | null
-  }> {
+  }): Promise<ArchiveWorkerResult> {
+    const { job, owner, heartbeat, deadline } = input
+    let processed = input.processed
     const prefix = archivePrefix(job.schoolId, job.id)
-    let assembly = manifest.assembly ?? {
-      assembledEntries: 0,
-      workingKey: null,
+    const excluded = input.manifest.excluded.map((entry) => ({ ...entry }))
+    let assembly = input.manifest.assembly
+      ? { ...input.manifest.assembly }
+      : { assembledEntries: 0, workingKey: null }
+    let progress: PrinterArchiveProgressState = {
+      ...(input.manifest.progress ?? {}),
+      phase: 'ASSEMBLING',
+      currentStage: PRINT_STAGE_LABELS.COMPRESSING,
+      collectedEntries: input.manifest.entries.length,
     }
     let currentManifest: PrinterArchiveManifest = {
-      entries: manifest.entries,
+      entries: input.manifest.entries.map((entry) => ({ ...entry })),
       excluded,
       assembly: { ...assembly },
+      progress,
     }
     const totalEntries = currentManifest.entries.length
 
     const persistPartial = async (
       workingBytes?: number,
-      status: PrinterArchiveStatus = 'COMPRESSING',
-    ): Promise<void> => {
-      await this.repository.update(job.id, {
-        status,
+    ): Promise<ArchiveWorkerResult> => {
+      const now = this.now()
+      progress = {
+        ...progress,
+        phase: 'ASSEMBLING',
+        currentStage: PRINT_STAGE_LABELS.COMPRESSING,
+        collectedEntries: totalEntries,
+        lastProgressAt: now.toISOString(),
+      }
+      currentManifest = {
+        ...currentManifest,
+        excluded,
+        assembly: { ...assembly },
+        progress,
+      }
+      heartbeat.stop()
+      await this.updateOwnedRecord(job.id, owner, heartbeat, {
+        status: 'COMPRESSING',
         manifest: currentManifest,
         totalEntries,
         completedEntries: assembly.assembledEntries,
@@ -1616,6 +2557,13 @@ export class PrinterArchiveService {
         workerOwner: null,
         workerLeaseUntil: null,
       })
+
+      return {
+        jobId: job.id,
+        processed,
+        status: 'COMPRESSING',
+        error: null,
+      }
     }
 
     const canStart =
@@ -1624,22 +2572,7 @@ export class PrinterArchiveService {
 
     if (!canStart && assembly.assembledEntries < totalEntries) {
       // No work budget remains in this invocation; keep the persisted cursor.
-      await this.repository.update(job.id, {
-        status: 'COMPRESSING',
-        manifest: currentManifest,
-        totalEntries,
-        completedEntries: assembly.assembledEntries,
-        includedCount: totalEntries,
-        excludedCount: excluded.length,
-        workerOwner: null,
-        workerLeaseUntil: null,
-      })
-      return {
-        jobId: job.id,
-        processed,
-        status: 'COMPRESSING',
-        error: null,
-      }
+      return await persistPartial()
     }
 
     let document: Awaited<ReturnType<typeof PDFDocument.create>> | null = null
@@ -1683,6 +2616,9 @@ export class PrinterArchiveService {
         this.now().getTime() >= deadline
       ) {
         break
+      }
+      if (heartbeat.state.lost) {
+        throw new ArchiveLeaseLostError()
       }
 
       const entry = currentManifest.entries[index]!
@@ -1773,14 +2709,7 @@ export class PrinterArchiveService {
         }
       }
 
-      await persistPartial(workingBytes || undefined)
-
-      return {
-        jobId: job.id,
-        processed,
-        status: 'COMPRESSING',
-        error: null,
-      }
+      return await persistPartial(workingBytes || undefined)
     }
 
     // All pages assembled: persist and verify the combined print-ready PDF
@@ -1821,7 +2750,7 @@ export class PrinterArchiveService {
       this.storage.putObject(finalKey, finalBytes, 'application/pdf'),
     )
 
-    if (stored.checksum !== checksum) {
+    if (stored.checksum && stored.checksum.toLowerCase() !== checksum.toLowerCase()) {
       throw new HttpError(
         500,
         'The combined print PDF failed checksum verification before storage.',
@@ -1867,6 +2796,20 @@ export class PrinterArchiveService {
       await this.storage.deleteObject(workingKey).catch(() => undefined)
     }
 
+    const now = this.now()
+    progress = {
+      ...progress,
+      phase: 'READY',
+      currentStage: 'Ready',
+      collectedEntries: totalEntries,
+      verifiedEntries: totalEntries,
+      verifiedBytes: finalBytes.length,
+      verificationChain: checksum,
+      centralChecksum: null,
+      centralByteSize: 0,
+      centralVerified: false,
+      lastProgressAt: now.toISOString(),
+    }
     currentManifest = {
       entries: currentManifest.entries,
       excluded,
@@ -1874,9 +2817,10 @@ export class PrinterArchiveService {
         assembledEntries: totalEntries,
         workingKey: null,
       },
+      progress,
     }
-
-    const ready = await this.repository.update(job.id, {
+    heartbeat.stop()
+    const ready = await this.updateOwnedRecord(job.id, owner, heartbeat, {
       status: 'READY',
       manifest: currentManifest,
       totalEntries,
@@ -1893,7 +2837,7 @@ export class PrinterArchiveService {
       errorCategory: null,
       failureCount: 0,
       nextAttemptAt: null,
-      completedAt: this.now(),
+      completedAt: now,
       workerOwner: null,
       workerLeaseUntil: null,
     })
@@ -1912,7 +2856,7 @@ export class PrinterArchiveService {
         excluded: excluded.length,
         byteSize: finalBytes.length,
         checksum,
-        attempts: ready?.attempts ?? job.attempts,
+        attempts: ready.attempts,
       },
     })
 
@@ -1939,21 +2883,7 @@ export class PrinterArchiveService {
         workerLeaseUntil: null,
         centralKey: null,
         objectKey: null,
-        manifest: {
-          entries: job.manifest.entries.map((entry) => ({
-            ...entry,
-            segmentKey: null,
-          })),
-          excluded: job.manifest.excluded,
-          ...(job.manifest.assembly
-            ? {
-                assembly: {
-                  assembledEntries: job.manifest.assembly.assembledEntries,
-                  workingKey: null,
-                },
-              }
-            : {}),
-        },
+        manifest: this.expiredManifest(job, this.now()),
       })
     }
 

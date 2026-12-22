@@ -23,6 +23,8 @@ import type {
 import type { ReportService } from '../reports/service.js'
 import type { ReportWorkflowService } from '../reports/workflow-service.js'
 import {
+  canonicalReconcileSchema,
+  generateReportsSchema,
   platformReportBatchesQuerySchema,
   reportClassesQuerySchema,
   reportEligibilityQuerySchema,
@@ -103,6 +105,23 @@ function parseQuery<T>(schema: z.ZodType<T>, query: unknown): T {
       'Validation failed',
       result.error.issues.map((issue) => ({
         field: issue.path.map(String).join('.') || 'query',
+        message: issue.message,
+      })),
+    )
+  }
+
+  return result.data
+}
+
+function parseBody<T>(schema: z.ZodType<T>, body: unknown): T {
+  const result = schema.safeParse(body)
+
+  if (!result.success) {
+    throw new HttpError(
+      400,
+      'Validation failed',
+      result.error.issues.map((issue) => ({
+        field: issue.path.map(String).join('.') || 'body',
         message: issue.message,
       })),
     )
@@ -239,6 +258,56 @@ export function createPlatformReportsRouter(
     }
   })
 
+  // Direct platform generation for a class, selected pupils or a whole term.
+  // Uses the same canonical batch identity as school requests, so repeated
+  // clicks or duplicate tabs reconcile onto one durable process.
+  router.post(
+    '/schools/:schoolId/reports/generate',
+    writeLimiter,
+    reauth,
+    async (req, res, next) => {
+      try {
+        const schoolId = routeParam(req, 'schoolId')
+        const input = parseBody(generateReportsSchema, req.body)
+        const outcome = await reportService.generate(
+          platformReportActor(req, schoolId),
+          input,
+          auditFromRequest(req),
+        )
+        res.status(200).json({ data: outcome })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
+  // Explicit, non-destructive canonical consolidation of historical batches.
+  // dryRun defaults to true so a misconfigured invocation cannot mutate data;
+  // callers must opt into applying the consolidation explicitly.
+  router.post(
+    '/reconcile',
+    writeLimiter,
+    reauth,
+    async (req, res, next) => {
+      try {
+        const input = parseBody(canonicalReconcileSchema, req.body ?? {})
+        const dryRun = input.dryRun !== false
+        const reconciliation = await reportService.reconcileCanonicalBatches(
+          {
+            schoolId: input.schoolId,
+            academicYearId: input.academicYearId,
+            academicTermId: input.academicTermId,
+          },
+          auditFromRequest(req),
+          { dryRun },
+        )
+        res.status(200).json({ data: { reconciliation } })
+      } catch (error) {
+        next(error)
+      }
+    },
+  )
+
   router.get('/batches', async (req, res, next) => {
     try {
       const query = parseQuery(platformReportBatchesQuerySchema, req.query)
@@ -253,6 +322,7 @@ export function createPlatformReportsRouter(
         submittedTo: query.submittedTo
           ? new Date(`${query.submittedTo}T23:59:59.999Z`)
           : undefined,
+        history: query.history === 'true',
       })
 
       res.status(200).json({ data: { batches } })

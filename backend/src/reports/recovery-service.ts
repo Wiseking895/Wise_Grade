@@ -304,6 +304,14 @@ export class ReportRecoveryService {
   ): Promise<ReportRecoveryRetryResult> {
     const detail = await this.releases.getPlatformBatch(batchId)
 
+    if (
+      detail.generationStatus === 'SUPERSEDED' &&
+      detail.canonicalBatchId &&
+      detail.canonicalBatchId !== detail.id
+    ) {
+      return this.retryEligible(actor, detail.canonicalBatchId, audit)
+    }
+
     if (detail.releaseStatus !== 'APPROVED') {
       throw new HttpError(
         409,

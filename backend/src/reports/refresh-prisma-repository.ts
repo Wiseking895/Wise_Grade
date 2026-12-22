@@ -181,7 +181,13 @@ export function createPrismaReportRefreshTaskRepository(): ReportRefreshTaskRepo
       const prisma = getPrismaClient()
       const where: Prisma.ReportRefreshTaskWhereInput = {
         reportCardId: input.reportCardId,
-        status: { in: ['PENDING', 'QUEUED', 'RUNNING'] },
+        OR: [
+          { status: { in: ['PENDING', 'QUEUED', 'RUNNING'] } },
+          {
+            status: 'FAILED',
+            lastError: { startsWith: 'AWAITING_ACCEPTANCE' },
+          },
+        ],
         ...(input.keepDedupeKey
           ? { dedupeKey: { not: input.keepDedupeKey } }
           : {}),

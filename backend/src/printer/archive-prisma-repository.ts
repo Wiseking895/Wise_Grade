@@ -33,6 +33,7 @@ function manifestFromJson(value: unknown): PrinterArchiveManifest {
 
   const record = value as Record<string, unknown>
   const assembly = record.assembly
+  const progress = record.progress
 
   return {
     entries: Array.isArray(record.entries)
@@ -43,6 +44,9 @@ function manifestFromJson(value: unknown): PrinterArchiveManifest {
       : [],
     ...(assembly && typeof assembly === 'object'
       ? { assembly: assembly as PrinterArchiveManifest['assembly'] }
+      : {}),
+    ...(progress && typeof progress === 'object'
+      ? { progress: progress as PrinterArchiveManifest['progress'] }
       : {}),
   }
 }
@@ -395,6 +399,54 @@ export function createPrismaPrinterArchiveRepository(): PrinterArchiveRepository
           where: { id: jobId },
           data,
         })
+      }
+
+      const row = await prisma.printerArchiveJob.findUnique({
+        where: { id: jobId },
+      })
+      return row ? mapJob(row) : null
+    },
+
+    async renewLease(jobId, input) {
+      const prisma = getPrismaClient()
+
+      return prisma.$transaction(async (tx) => {
+        const renewed = await tx.printerArchiveJob.updateMany({
+          where: {
+            id: jobId,
+            status: { in: RUNNABLE_STATUSES },
+            workerOwner: input.owner,
+            workerLeaseUntil: { gte: input.now },
+          },
+          data: { workerLeaseUntil: input.leaseUntil },
+        })
+
+        if (renewed.count === 0) {
+          return null
+        }
+
+        const row = await tx.printerArchiveJob.findUnique({
+          where: { id: jobId },
+        })
+        return row ? mapJob(row) : null
+      })
+    },
+
+    async updateOwned(jobId, input, patch) {
+      const prisma = getPrismaClient()
+      const data = patchData(patch)
+      const updated = await prisma.printerArchiveJob.updateMany({
+        where: {
+          id: jobId,
+          status: { in: RUNNABLE_STATUSES },
+          workerOwner: input.owner,
+          workerLeaseUntil: { gte: input.now },
+        },
+        data,
+      })
+
+      if (updated.count === 0) {
+        return null
       }
 
       const row = await prisma.printerArchiveJob.findUnique({

@@ -17,7 +17,14 @@ import {
   batchTone,
   progressTone,
   releaseTone,
+  versionAttributionLabel,
 } from '../src/reports/labels.ts'
+import {
+  eligibleClassesLabel,
+  progressProcessingPercentage,
+  progressSuccessPercentage,
+  progressSuccessfulCount,
+} from '../src/reports/release-logic.ts'
 import type {
   ReportBatchStatus,
   ReportProgressStatus,
@@ -48,8 +55,11 @@ function releaseBatch(
     academicTermName: 'Term 1',
     classId: 'class-a',
     className: 'Basic 5',
+    eligibleClasses: [{ classId: 'class-a', className: 'Basic 5' }],
     scope: 'CLASS',
     generationStatus: 'COMPLETED',
+    overallStatus: 'CURRENT',
+    academicReviewStatus: 'ACCEPTED',
     progress: {
       status: 'COMPLETED',
       totalEligible: 1,
@@ -59,6 +69,11 @@ function releaseBatch(
       failed: 0,
       skipped: 0,
       percentage: 100,
+      processingPercentage: 100,
+      successful: 1,
+      successPercentage: 100,
+      awaitingAcceptance: 0,
+      outdated: 0,
       lastProgressUpdate: '2026-11-01T10:01:00.000Z',
     },
     requestedPupilCount: 1,
@@ -212,7 +227,10 @@ describe('release labels and tones', () => {
       'FAILED',
       'PENDING',
       'RUNNING',
+      'SUPERSEDED',
     ])
+    assert.equal(BATCH_STATUS_LABELS.SUPERSEDED, 'Superseded')
+    assert.equal(batchTone('SUPERSEDED'), 'neutral')
     assert.equal(batchTone('COMPLETED'), 'success')
     assert.equal(batchTone('COMPLETED_WITH_FAILURES'), 'warning')
     assert.equal(batchTone('FAILED'), 'warning')
@@ -228,12 +246,107 @@ describe('release labels and tones', () => {
       'PARTIALLY_FAILED',
       'PENDING',
       'RUNNING',
+      'SUPERSEDED',
     ])
+    assert.equal(PROGRESS_STATUS_LABELS.SUPERSEDED, 'Superseded')
+    assert.equal(progressTone('SUPERSEDED'), 'neutral')
     assert.equal(progressTone('COMPLETED'), 'success')
     assert.equal(progressTone('PARTIALLY_FAILED'), 'warning')
     assert.equal(progressTone('FAILED'), 'warning')
     assert.equal(progressTone('RUNNING'), 'info')
     assert.equal(progressTone('PENDING'), 'neutral')
     assert.equal(PROGRESS_STATUS_LABELS.PARTIALLY_FAILED, 'Partially failed')
+  })
+
+  it('reports processing completion separately from successful generation', () => {
+    const progress = {
+      status: 'PARTIALLY_FAILED' as const,
+      totalEligible: 2,
+      generated: 1,
+      skipped: 0,
+      failed: 1,
+      processing: 0,
+      remaining: 0,
+      percentage: 100,
+      processingPercentage: 100,
+      successful: 1,
+      successPercentage: 50,
+    }
+
+    assert.equal(progressProcessingPercentage(progress), 100)
+    assert.equal(progressSuccessfulCount(progress), 1)
+    assert.equal(progressSuccessPercentage(progress), 50)
+    assert.notEqual(
+      progressProcessingPercentage(progress),
+      progressSuccessPercentage(progress),
+    )
+
+    // Fallback derivation never counts failures as success.
+    const legacy = {
+      status: 'PARTIALLY_FAILED' as const,
+      totalEligible: 4,
+      generated: 2,
+      skipped: 1,
+      failed: 1,
+      processing: 0,
+      remaining: 0,
+      percentage: 100,
+    }
+    assert.equal(progressSuccessfulCount(legacy), 3)
+    assert.equal(progressSuccessPercentage(legacy), 75)
+    assert.equal(progressProcessingPercentage(legacy), 100)
+  })
+
+  it('labels eligible classes from canonical scope metadata', () => {
+    assert.equal(
+      eligibleClassesLabel(
+        [
+          { classId: 'c1', className: 'Basic 5' },
+          { classId: 'c2', className: 'Basic 6' },
+        ],
+        null,
+      ),
+      'Basic 5, Basic 6',
+    )
+    assert.equal(eligibleClassesLabel(undefined, 'Basic 5'), 'Basic 5')
+    assert.equal(
+      eligibleClassesLabel(undefined, null),
+      'All eligible classes',
+    )
+  })
+
+  it('attributes versions accurately with a legacy fallback', () => {
+    assert.equal(
+      versionAttributionLabel({
+        generatedByName: 'Ama Teacher',
+        generationActorType: 'SCHOOL_STAFF',
+        generationActorName: 'Ama Teacher',
+      }),
+      'Ama Teacher',
+    )
+    assert.equal(
+      versionAttributionLabel({
+        generatedByName: null,
+        generationActorType: 'AUTOMATIC_WORKER',
+        generationActorName: 'Automatic report worker',
+      }),
+      'Automatic report worker',
+    )
+    assert.equal(
+      versionAttributionLabel({
+        generatedByName: null,
+        generationActorType: 'PLATFORM_SUPER_ADMIN',
+        generationActorName: 'Platform Super Admin',
+      }),
+      'Platform Super Admin',
+    )
+    assert.equal(
+      versionAttributionLabel({
+        generatedByName: null,
+        generationActorType: null,
+        generationActorName: null,
+      }),
+      'Legacy generation record',
+    )
   })
 })

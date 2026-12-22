@@ -264,6 +264,7 @@ export const platformReportBatchesQuerySchema = z
       .string()
       .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a date in YYYY-MM-DD format')
       .optional(),
+    history: z.enum(['true', 'false']).optional(),
   })
   .strict()
 
@@ -287,6 +288,15 @@ export const reportRecoveryDashboardQuerySchema = z
     academicTermId: recoveryFilterValue,
     classId: recoveryFilterValue,
     pupilId: recoveryFilterValue,
+  })
+  .strict()
+
+export const canonicalReconcileSchema = z
+  .object({
+    schoolId: uuid.optional(),
+    academicYearId: uuid.optional(),
+    academicTermId: uuid.optional(),
+    dryRun: z.boolean().optional(),
   })
   .strict()
 

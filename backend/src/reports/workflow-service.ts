@@ -132,17 +132,37 @@ export class ReportWorkflowService {
   ): Promise<ReportRequestActionResult> {
     let detail = await this.releases.getPlatformBatch(batchId)
 
+    if (
+      detail.generationStatus === 'SUPERSEDED' &&
+      detail.canonicalBatchId &&
+      detail.canonicalBatchId !== detail.id
+    ) {
+      return this.generate(actor, detail.canonicalBatchId, audit)
+    }
+
     // A duplicate Generate while the durable job is active returns the existing
     // job status instead of starting another run or failing the request.
     if (detail.generationStatus === 'RUNNING') {
       return { batch: await this.withClasses(detail), results: [] }
     }
 
-    if (detail.releaseStatus === 'RELEASED') {
+    const canonical = Boolean(detail.canonicalKey)
+
+    if (detail.releaseStatus === 'RELEASED' && !canonical) {
       throw new HttpError(
         409,
         'Reports have already been generated and made available.',
       )
+    }
+
+    if (
+      canonical &&
+      detail.generationStatus === 'COMPLETED' &&
+      detail.releaseStatus === 'RELEASED'
+    ) {
+      // Repeated Generate on the canonical process returns the coherent
+      // current state instead of creating a competing batch.
+      return { batch: await this.withClasses(detail), results: [] }
     }
 
     if (detail.releaseStatus === 'ON_HOLD') {
@@ -160,7 +180,10 @@ export class ReportWorkflowService {
       detail = await this.releases.approveRequest(actor, batchId, audit)
     }
 
-    if (detail.releaseStatus !== 'APPROVED') {
+    if (
+      detail.releaseStatus !== 'APPROVED' &&
+      !(canonical && detail.releaseStatus === 'RELEASED')
+    ) {
       throw new HttpError(
         409,
         'This request is not eligible for report generation. Academic results must be accepted by the school administrator first.',
@@ -204,7 +227,7 @@ export class ReportWorkflowService {
   ): Promise<ReportRequestAdvanceResult> {
     let detail = await this.releases.getPlatformBatch(batchId)
     const blocked =
-      detail.releaseStatus === 'RELEASED' ||
+      (detail.releaseStatus === 'RELEASED' && !detail.canonicalKey) ||
       detail.releaseStatus === 'ON_HOLD' ||
       detail.releaseStatus === 'RETURNED'
 
@@ -271,8 +294,20 @@ export class ReportWorkflowService {
     audit: ReportReleaseAuditContext,
   ): Promise<ReportRequestActionResult> {
     const detail = await this.releases.getPlatformBatch(batchId)
+    const canonical = Boolean(detail.canonicalKey)
 
-    if (detail.releaseStatus !== 'APPROVED') {
+    if (
+      detail.generationStatus === 'SUPERSEDED' &&
+      detail.canonicalBatchId &&
+      detail.canonicalBatchId !== detail.id
+    ) {
+      return this.retry(actor, detail.canonicalBatchId, audit)
+    }
+
+    if (
+      detail.releaseStatus !== 'APPROVED' &&
+      !(canonical && detail.releaseStatus === 'RELEASED')
+    ) {
       throw new HttpError(
         409,
         'Only an accepted request with pending generation can be retried.',
@@ -305,8 +340,20 @@ export class ReportWorkflowService {
     audit: ReportReleaseAuditContext,
   ): Promise<ReportRequestActionResult> {
     const detail = await this.releases.getPlatformBatch(batchId)
+    const canonical = Boolean(detail.canonicalKey)
 
-    if (detail.releaseStatus !== 'APPROVED') {
+    if (
+      detail.generationStatus === 'SUPERSEDED' &&
+      detail.canonicalBatchId &&
+      detail.canonicalBatchId !== detail.id
+    ) {
+      return this.retryPupil(actor, detail.canonicalBatchId, pupilId, audit)
+    }
+
+    if (
+      detail.releaseStatus !== 'APPROVED' &&
+      !(canonical && detail.releaseStatus === 'RELEASED')
+    ) {
       throw new HttpError(
         409,
         'Only an accepted request with pending generation can be retried.',

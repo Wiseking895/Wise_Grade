@@ -23,10 +23,92 @@ export interface ReportWorkerRouterOptions {
   /**
    * Optional bounded failure-recovery reconciliation invoked after the worker
    * pass. Lets the protected cron/poller endpoint automatically resume
-   * corrections that happened outside an in-request trigger without a browser
-   * or Platform Admin session. Never receives the request secret.
+   * corrections and interrupted archive jobs without a browser or Platform
+   * Admin session. Receives the remaining invocation budget in milliseconds
+   * and never receives the request secret.
    */
-  reconcile?: () => Promise<unknown>
+  reconcile?: (budgetMs: number) => Promise<unknown>
+  /**
+   * Total wall-clock budget for one protected invocation. Capped at 55s so
+   * cleanup and response serialization stay inside the 60s function limit.
+   */
+  endpointBudgetMs?: number
+  /**
+   * Slice reserved for the durable report-generation worker. Reconciliation
+   * receives whatever remains inside `endpointBudgetMs`.
+   */
+  reportWorkerBudgetMs?: number
+}
+
+const DEFAULT_ENDPOINT_BUDGET_MS = 55_000
+const MAX_ENDPOINT_BUDGET_MS = 55_000
+const DEFAULT_REPORT_WORKER_BUDGET_MS = 20_000
+
+function redactText(value: string, secret: string | undefined): string {
+  let next = value
+
+  if (secret) {
+    next = next.split(secret).join('[redacted]')
+  }
+
+  return next
+    .replace(/Bearer\s+[^\s"']+/gi, 'Bearer [redacted]')
+    .replace(/schools\/[A-Za-z0-9_-]+\/[A-Za-z0-9_./-]+/g, '[private-key]')
+}
+
+function sanitizeDiagnostic(
+  value: unknown,
+  secret: string | undefined,
+  depth = 0,
+): unknown {
+  if (depth > 4) {
+    return '[truncated]'
+  }
+
+  if (typeof value === 'string') {
+    return redactText(value, secret).slice(0, 1000)
+  }
+
+  if (
+    value === null ||
+    typeof value === 'number' ||
+    typeof value === 'boolean'
+  ) {
+    return value
+  }
+
+  if (Array.isArray(value)) {
+    return value
+      .slice(0, 50)
+      .map((item) => sanitizeDiagnostic(item, secret, depth + 1))
+  }
+
+  if (value && typeof value === 'object') {
+    const result: Record<string, unknown> = {}
+
+    for (const [key, entry] of Object.entries(value).slice(0, 50)) {
+      result[redactText(key, secret)] = sanitizeDiagnostic(
+        entry,
+        secret,
+        depth + 1,
+      )
+    }
+
+    return result
+  }
+
+  return null
+}
+
+function sanitizedErrorMessage(
+  error: unknown,
+  secret: string | undefined,
+): string {
+  if (error instanceof Error) {
+    return redactText(error.message || error.name, secret).slice(0, 500)
+  }
+
+  return 'Reconciliation failed'
 }
 
 function optionalBatchId(value: unknown): string | undefined {
@@ -96,18 +178,83 @@ export function createReportWorkerRouter(
           : ((req.body ?? {}) as Record<string, unknown>)
       const batchId = optionalBatchId(source.batchId)
       const maxBatches = optionalNumber(source.maxBatches, 'maxBatches')
-      const outcome = await worker.run({ batchId, maxBatches })
+      const startedAt = Date.now()
+      const requestedBudget =
+        options.endpointBudgetMs ?? DEFAULT_ENDPOINT_BUDGET_MS
+      const totalBudgetMs = Math.max(
+        1,
+        Math.min(
+          MAX_ENDPOINT_BUDGET_MS,
+          Math.floor(requestedBudget),
+        ),
+      )
+      const deadlineAt = startedAt + totalBudgetMs
+      const remainingBudgetMs = () => Math.max(0, deadlineAt - Date.now())
+      const reportWorkerBudgetMs = Math.max(
+        1,
+        Math.min(
+          options.reportWorkerBudgetMs ?? DEFAULT_REPORT_WORKER_BUDGET_MS,
+          remainingBudgetMs(),
+        ),
+      )
+      let outcome: Awaited<ReturnType<ReportWorkerService['run']>> | null =
+        null
+      let workerError: unknown
+
+      try {
+        outcome = await worker.run({
+          batchId,
+          maxBatches,
+          timeBudgetMs: reportWorkerBudgetMs,
+        })
+      } catch (error) {
+        workerError = error
+      }
+
+      let reconciliation:
+        | {
+            status: 'COMPLETED' | 'FAILED' | 'SKIPPED'
+            budgetMs: number
+            result?: unknown
+            error?: string
+          }
+        | undefined
 
       if (options.reconcile) {
-        try {
-          await options.reconcile()
-        } catch {
-          // Reconciliation is bounded and best-effort; the durable worker
-          // result remains authoritative for the cron/poller response.
+        const budgetMs = remainingBudgetMs()
+
+        if (budgetMs <= 0) {
+          reconciliation = { status: 'SKIPPED', budgetMs: 0 }
+        } else {
+          try {
+            const result = await options.reconcile(budgetMs)
+            reconciliation = {
+              status: 'COMPLETED',
+              budgetMs,
+              result: sanitizeDiagnostic(result, options.secret),
+            }
+          } catch (error) {
+            // Reconciliation is bounded and best-effort; the durable worker
+            // result remains authoritative for the cron/poller response.
+            reconciliation = {
+              status: 'FAILED',
+              budgetMs,
+              error: sanitizedErrorMessage(error, options.secret),
+            }
+          }
         }
       }
 
-      res.status(200).json({ data: outcome })
+      if (workerError) {
+        throw workerError
+      }
+
+      res.status(200).json({
+        data: {
+          ...outcome,
+          ...(reconciliation ? { reconciliation } : {}),
+        },
+      })
     } catch (error) {
       next(error)
     }

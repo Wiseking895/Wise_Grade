@@ -73,6 +73,47 @@ export function safeZipName(value: string, fallback = 'report'): string {
   return cleaned.length > 0 ? cleaned.slice(0, 150) : fallback
 }
 
+/**
+ * Sanitises a nested archive path while preserving the folder separators that
+ * give bulk exports the canonical `Wise Grade - School - Year - Term/Class/`
+ * structure. Every segment is sanitised independently so a crafted pupil or
+ * school name can never escape the archive directory.
+ */
+export function safeZipPath(value: string, fallback = 'report'): string {
+  const segments = value
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0 && segment !== '.' && segment !== '..')
+    .map((segment) => safeZipName(segment, fallback))
+    .filter((segment) => segment.length > 0)
+
+  if (segments.length === 0) {
+    return safeZipName(fallback)
+  }
+
+  return segments.join('/').slice(0, 480)
+}
+
+export interface ReportArchivePathInput {
+  schoolName?: string | null
+  academicYearName?: string | null
+  academicTermName?: string | null
+  className?: string | null
+}
+
+/**
+ * Canonical bulk-export folder:
+ * `Wise Grade - School - Academic Year - Term/Class/`.
+ */
+export function reportArchiveFolder(input: ReportArchivePathInput): string {
+  const school = safeZipName(input.schoolName ?? '', 'School')
+  const year = safeZipName(input.academicYearName ?? '', 'Academic Year')
+  const term = safeZipName(input.academicTermName ?? '', 'Term')
+  const klass = safeZipName(input.className ?? '', 'Class')
+  return safeZipPath(`Wise Grade - ${school} - ${year} - ${term}/${klass}`)
+}
+
 export interface ZipSegmentDescriptor {
   /** Sanitised file name stored inside the archive. */
   name: string
@@ -93,7 +134,7 @@ export function buildZipSegment(
   entry: ZipEntry,
   localOffset: number,
 ): { segment: Buffer; descriptor: ZipSegmentDescriptor } {
-  const name = Buffer.from(safeZipName(entry.name), 'utf8')
+  const name = Buffer.from(safeZipPath(entry.name), 'utf8')
   const data = entry.data
   const crc = crc32(data)
   const { time, date } = dosDateTime(new Date())
@@ -114,7 +155,7 @@ export function buildZipSegment(
   return {
     segment: Buffer.concat([local, name, data]),
     descriptor: {
-      name: safeZipName(entry.name),
+      name: safeZipPath(entry.name),
       crc32: crc,
       byteSize: data.length,
       localOffset,
@@ -140,7 +181,7 @@ export function buildZipCentralSegment(
   let centralSize = 0
 
   for (const descriptor of descriptors) {
-    const name = Buffer.from(safeZipName(descriptor.name), 'utf8')
+    const name = Buffer.from(safeZipPath(descriptor.name), 'utf8')
     const central = Buffer.alloc(46)
     central.writeUInt32LE(0x02014b50, 0)
     central.writeUInt16LE(20, 4)
@@ -193,7 +234,7 @@ export function buildZipArchive(entries: ZipEntry[]): Buffer {
   let offset = 0
 
   for (const entry of entries) {
-    const name = Buffer.from(safeZipName(entry.name), 'utf8')
+    const name = Buffer.from(safeZipPath(entry.name), 'utf8')
     const data = entry.data
     const crc = crc32(data)
 

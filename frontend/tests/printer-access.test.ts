@@ -131,3 +131,77 @@ describe('printer access client API and code handling', () => {
     assert.ok(guardIndex >= 0 && guardIndex < signOutIndex)
   })
 })
+
+describe('persisted printer archive progress', () => {
+  it('types and renders persisted stage, collection, verification and retry state', async () => {
+    const types = await source('../src/printer/types.ts')
+    const page = await source('../src/pages/PrinterAccessPage.tsx')
+
+    assert.match(types, /currentStage\?: string/)
+    assert.match(types, /phase\?: string/)
+    assert.match(
+      types,
+      /archiveConstructionStatus\?: PrinterArchiveConstructionStatus/,
+    )
+    assert.match(types, /'NOT_STARTED'[\s\S]*'VERIFYING'/)
+    assert.match(types, /collectedEntries\?: number/)
+    assert.match(types, /verifiedEntries\?: number/)
+    assert.match(types, /lastProgressAt\?: string \| null/)
+    assert.match(types, /failureCount\?: number/)
+    assert.match(types, /errorCategory\?: string \| null/)
+    assert.match(types, /nextAttemptAt\?: string \| null/)
+
+    assert.match(page, /archiveJob\.currentStage \?\? archiveJob\.stage/)
+    assert.match(page, /archiveConstructionLabel\(archiveJob\)/)
+    assert.match(
+      page,
+      /archiveJob\.collectedEntries \?\? archiveJob\.completedEntries/,
+    )
+    assert.match(page, /archiveJob\.verifiedEntries \?\? 0/)
+    assert.match(page, /archiveJob\.lastProgressAt \?\? archiveJob\.updatedAt/)
+    assert.match(page, /archiveJob\.failureCount && archiveJob\.failureCount > 0/)
+    assert.match(page, /archiveJob\.attempts/)
+    assert.match(page, /archiveJob\.errorCategory/)
+    assert.match(page, /archiveJob\.nextAttemptAt/)
+    assert.match(page, /Retry scheduled for/)
+    assert.match(page, /case 'VERIFYING':/)
+    assert.match(page, /case 'NOT_STARTED':/)
+  })
+
+  it('polls persisted status only and never triggers worker processing', async () => {
+    const page = await source('../src/pages/PrinterAccessPage.tsx')
+    const api = await source('../src/printer/api.ts')
+
+    assert.match(page, /const POLL_INTERVAL_MS = 1800/)
+    assert.match(
+      page,
+      /const PENDING_STATUSES = \['PREPARING', 'COLLECTING', 'COMPRESSING'\]/,
+    )
+    assert.match(
+      page,
+      /\/\/ Poll only persisted server progress while each durable job is active\./,
+    )
+
+    const pollStart = page.indexOf('!archiveJobPending')
+    assert.ok(pollStart >= 0, 'archive poll effect must guard on pending state')
+    const pollSection = page.slice(pollStart, pollStart + 2000)
+    assert.match(pollSection, /const response = await getPrinterArchiveJob\(jobId\)/)
+    assert.match(pollSection, /setArchiveJob\(\(current\) =>/)
+    assert.match(pollSection, /window\.setTimeout/)
+    assert.match(pollSection, /window\.clearTimeout\(timer\)/)
+    // Polling only reads status; it cannot create, retry, download or process.
+    assert.doesNotMatch(
+      pollSection,
+      /createPrinterArchiveJob|retryPrinterArchiveJob|fetchPrinterArchive|downloadPrinterArchiveJob|fetch\(/,
+    )
+
+    assert.match(
+      api,
+      /export function getPrinterArchiveJob\(jobId: string\) \{\s*return apiRequest<\{ job: PrinterArchiveJob \}>\(\s*`\/api\/printer\/reports\/archive\/jobs\/\$\{encodeURIComponent\(/,
+    )
+    assert.match(
+      api,
+      /export function retryPrinterArchiveJob\(jobId: string\) \{[\s\S]*?method: 'POST'/,
+    )
+  })
+})

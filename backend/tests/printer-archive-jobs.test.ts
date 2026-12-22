@@ -1,20 +1,24 @@
 import { randomUUID } from 'node:crypto'
 import request from 'supertest'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp } from '../src/app.js'
 import { HttpError } from '../src/errors/http-error.js'
 import { silentNotifier } from '../src/platform/notifications.js'
 import { PrinterAccessService } from '../src/printer/service.js'
 import { PrinterArchiveService, type PublicPrinterArchiveJob } from '../src/printer/archive-service.js'
 import { createMemoryPrinterArchiveRepository } from '../src/printer/archive-memory-repository.js'
+import type { PrinterArchiveRepository } from '../src/printer/archive-repository.js'
 import type { PrinterSessionContext } from '../src/printer/repository.js'
 import type { ReportGenerationData } from '../src/reports/repository.js'
+import type { ReportRecoveryService } from '../src/reports/recovery-service.js'
 import { ReportService } from '../src/reports/service.js'
 import type { ReportSnapshot } from '../src/reports/snapshot.js'
 import type { ReportWorkerService } from '../src/reports/worker-service.js'
 import {
   MemoryStorageAdapter,
   sha256,
+  StorageAbortError,
+  StorageTimeoutError,
   type StorageAdapter,
 } from '../src/storage/storage.js'
 import { zipCrc32 } from '../src/reports/zip.js'
@@ -171,6 +175,9 @@ function syntheticSourceService(entries: SyntheticEntry[]): ReportService {
         academicTermId: 'term-synth',
         classId: 'class-synth',
         className: 'Basic 6',
+        schoolName: 'Synthetic School',
+        academicYearName: '2025/2026',
+        academicTermName: 'Term 3',
         pupilId: `pupil-${entry.index}`,
         pupilName: entry.pupilName,
         admissionNumber: `ADM-${String(entry.index).padStart(4, '0')}`,
@@ -228,12 +235,17 @@ function syntheticSourceService(entries: SyntheticEntry[]): ReportService {
   return fake as unknown as ReportService
 }
 
-function syntheticEntries(count: number): SyntheticEntry[] {
+function syntheticEntries(
+  count: number,
+  paddingBytes = 0,
+): SyntheticEntry[] {
   return Array.from({ length: count }, (_, index) => ({
     index,
     pupilName: `Pupil ${String(index + 1).padStart(3, '0')}`,
     data: Buffer.from(
-      `%PDF-1.4\n% synthetic report ${index + 1}\n${'x'.repeat(200 + (index % 17))}\n%%EOF\n`,
+      `%PDF-1.4\n% synthetic report ${index + 1}\n${'x'.repeat(
+        200 + paddingBytes + (index % 17),
+      )}\n%%EOF\n`,
       'utf8',
     ),
   }))
@@ -536,8 +548,11 @@ describe('durable printer archive jobs', () => {
       expect(new Set(entries.map((entry) => entry.name)).size).toBe(3)
       for (const entry of entries) {
         expect(entry.name).toMatch(/\.pdf$/)
-        expect(entry.name).not.toContain('/')
+        expect(entry.name).toContain(
+          'Wise Grade - Green Valley Academy - 2025-2026 - Term 3/Basic 6/',
+        )
         expect(entry.name).not.toContain('\\')
+        expect(entry.name).not.toContain('..')
         expect(entry.data.subarray(0, 5).toString()).toBe('%PDF-')
       }
       const names = entries.map((entry) => entry.name)
@@ -1214,7 +1229,7 @@ describe('durable printer archive jobs', () => {
   )
 
   it(
-    'uses bounded sequential storage access and resumes after a persisted time budget',
+    'uses bounded concurrency and resumes after a persisted time budget',
     async () => {
       const entries = syntheticEntries(5)
       const delayedStorage: StorageAdapter = {
@@ -1258,6 +1273,7 @@ describe('durable printer archive jobs', () => {
         repository,
         reports: syntheticSourceService(entries),
         storage: delayedStorage,
+        concurrency: 2,
         maxEntriesPerRun: 2,
       })
       const session = syntheticSession()
@@ -1278,7 +1294,8 @@ describe('durable printer archive jobs', () => {
       expect(second[0]).toMatchObject({ processed: 2, status: 'COLLECTING' })
       const third = await service.runWorker({ jobId: job.id, timeBudgetMs: 30_000 })
       expect(third[0]).toMatchObject({ processed: 1, status: 'READY' })
-      expect(peak).toBe(1)
+      expect(peak).toBeLessThanOrEqual(2)
+      expect(peak).toBeGreaterThan(1)
 
       const ready = await service.status(session, job.id)
       const download = await service.prepareDownload(
@@ -1323,6 +1340,7 @@ describe('durable printer archive jobs', () => {
         reports: syntheticSourceService(entries),
         storage: advancingStorage,
         now: clock,
+        concurrency: 1,
       })
       const session = syntheticSession({
         sessionExpiresAt: new Date('2026-12-22T00:00:00.000Z'),
@@ -1330,7 +1348,7 @@ describe('durable printer archive jobs', () => {
       })
       const job = await service.create(session)
 
-      const first = await service.runWorker({ jobId: job.id, timeBudgetMs: 1 })
+      const first = await service.runWorker({ jobId: job.id, timeBudgetMs: 30_000 })
       expect(first[0]).toMatchObject({ processed: 1, status: 'COLLECTING' })
       const partial = await repository.find(job.id)
       expect(partial?.status).toBe('COLLECTING')
@@ -1339,17 +1357,20 @@ describe('durable printer archive jobs', () => {
 
       let runs = 1
       let status = first[0]!.status
-      while (status !== 'READY' && runs < 8) {
+      while (status !== 'READY' && runs < 10) {
         const next = await service.runWorker({
           jobId: job.id,
-          timeBudgetMs: 1,
+          timeBudgetMs: 30_000,
         })
         runs += 1
         status = next[0]!.status
-        expect(next[0]!.processed).toBeGreaterThanOrEqual(1)
+        // Collection passes process one entry; a packaging pass persists the
+        // central directory, and verification can be check-pointed without
+        // collecting additional entries (processed=0).
+        expect(next[0]!.processed).toBeGreaterThanOrEqual(0)
       }
       expect(status).toBe('READY')
-      expect(runs).toBe(5)
+      expect(runs).toBe(7)
       const ready = await repository.find(job.id)
       expect(ready?.completedEntries).toBe(5)
       expect(ready?.totalEntries).toBe(5)
@@ -1438,6 +1459,1011 @@ describe('durable printer archive jobs', () => {
       await expect(service.retry(session, job.id)).rejects.toMatchObject({
         statusCode: 410,
       })
+    },
+    30_000,
+  )
+
+  it(
+    'packages a realistic 473-report archive with bounded concurrency and persisted checkpoints',
+    async () => {
+      const entries = syntheticEntries(473, 32_000)
+      const repository = createMemoryPrinterArchiveRepository()
+      const sourceBase = syntheticSourceService(entries)
+      let renderActive = 0
+      let renderPeak = 0
+      const trackedReports = {
+        resolveArchiveSources: async (
+          ...args: Parameters<ReportService['resolveArchiveSources']>
+        ) => sourceBase.resolveArchiveSources(...args),
+        renderArchiveEntry: async (
+          ...args: Parameters<ReportService['renderArchiveEntry']>
+        ) => {
+          renderActive += 1
+          renderPeak = Math.max(renderPeak, renderActive)
+          try {
+            await delay(1)
+            return await sourceBase.renderArchiveEntry(...args)
+          } finally {
+            renderActive -= 1
+          }
+        },
+      } as unknown as ReportService
+
+      let storageActive = 0
+      let storagePeak = 0
+      const trackedStorage: StorageAdapter = {
+        putObject: async (key, data, contentType, options) => {
+          storageActive += 1
+          storagePeak = Math.max(storagePeak, storageActive)
+          try {
+            return await storage.putObject(key, data, contentType, options)
+          } finally {
+            storageActive -= 1
+          }
+        },
+        getObject: async (key, options) => {
+          storageActive += 1
+          storagePeak = Math.max(storagePeak, storageActive)
+          try {
+            return await storage.getObject(key, options)
+          } finally {
+            storageActive -= 1
+          }
+        },
+        statObject: async (key, options) => storage.statObject(key, options),
+        deleteObject: async (key) => storage.deleteObject(key),
+        healthCheck: async () => storage.healthCheck(),
+      }
+
+      // Default concurrency is 4; default maxEntriesPerRun is 200.
+      const service = new PrinterArchiveService({
+        repository,
+        reports: trackedReports,
+        storage: trackedStorage,
+      })
+      const session = syntheticSession()
+      const job = await service.create(session)
+      expect(job.totalEntries).toBe(473)
+
+      const first = await service.runWorker({
+        jobId: job.id,
+        timeBudgetMs: 60_000,
+      })
+      expect(first[0]).toMatchObject({
+        jobId: job.id,
+        processed: 200,
+        status: 'COLLECTING',
+      })
+      const afterFirst = await service.status(session, job.id)
+      expect(afterFirst).toMatchObject({
+        status: 'COLLECTING',
+        completedEntries: 200,
+        totalEntries: 473,
+        collectedEntries: 200,
+        verifiedEntries: 0,
+        phase: 'COLLECTING',
+        currentStage: 'Collecting reports',
+        archiveConstructionStatus: 'IN_PROGRESS',
+      })
+      expect(afterFirst.lastProgressAt).toBeTruthy()
+      const firstRecord = await repository.find(job.id)
+      expect(firstRecord?.workerOwner).toBeNull()
+      expect(firstRecord?.workerLeaseUntil).toBeNull()
+      expect(firstRecord?.manifest.progress?.collectedEntries).toBe(200)
+
+      const second = await service.runWorker({
+        jobId: job.id,
+        timeBudgetMs: 60_000,
+      })
+      expect(second[0]).toMatchObject({
+        jobId: job.id,
+        processed: 200,
+        status: 'COLLECTING',
+      })
+      expect((await repository.find(job.id))?.completedEntries).toBe(400)
+
+      const third = await service.runWorker({
+        jobId: job.id,
+        timeBudgetMs: 60_000,
+      })
+      expect(third[0]).toMatchObject({
+        jobId: job.id,
+        processed: 73,
+        status: 'READY',
+      })
+
+      const ready = await service.status(session, job.id)
+      expect(ready).toMatchObject({
+        status: 'READY',
+        completedEntries: 473,
+        totalEntries: 473,
+        collectedEntries: 473,
+        verifiedEntries: 473,
+        phase: 'READY',
+        currentStage: 'Ready',
+        archiveConstructionStatus: 'READY',
+        progress: 100,
+      })
+      const record = await repository.find(job.id)
+      expect(record?.manifest.progress).toMatchObject({
+        phase: 'READY',
+        collectedEntries: 473,
+        verifiedEntries: 473,
+        centralVerified: true,
+      })
+      expect(record?.checksum).toMatch(/^[a-f0-9]{64}$/)
+      expect(record?.byteSize).toBeGreaterThan(473 * 32_000)
+      expect(renderPeak).toBeLessThanOrEqual(4)
+      expect(renderPeak).toBeGreaterThan(1)
+      expect(storagePeak).toBeLessThanOrEqual(4)
+      expect(storagePeak).toBeGreaterThan(1)
+
+      const download = await service.prepareDownload(
+        session,
+        job.id,
+        ready.downloadToken!,
+      )
+      expect(download.keys).toHaveLength(474)
+      const chunks: Buffer[] = []
+      for (const key of download.keys) {
+        const chunk = await storage.getObject(key)
+        expect(chunk).toBeTruthy()
+        chunks.push(chunk!)
+      }
+      const archive = Buffer.concat(chunks)
+      expect(archive.length).toBe(download.byteSize)
+      const parsed = readZip(archive)
+      expect(parsed).toHaveLength(473)
+      expect(new Set(parsed.map((entry) => entry.name)).size).toBe(473)
+      for (const [index, parsedEntry] of parsed.entries()) {
+        expect(parsedEntry.name).toContain(
+          `Pupil ${String(index + 1).padStart(3, '0')}`,
+        )
+        expect(parsedEntry.data.equals(entries[index]!.data)).toBe(true)
+      }
+    },
+    60_000,
+  )
+
+  it(
+    'resumes verification from its checkpoint without reloading snapshots or re-reading verified segments',
+    async () => {
+      const entries = syntheticEntries(7)
+      const repository = createMemoryPrinterArchiveRepository()
+      const sourceBase = syntheticSourceService(entries)
+      let resolveCalls = 0
+      let resolveOptions: unknown
+      const hydrateSizes: number[] = []
+      const trackedReports = {
+        async resolveArchiveSources(
+          actor: Parameters<ReportService['resolveArchiveSources']>[0],
+          filter: Parameters<ReportService['resolveArchiveSources']>[1],
+          options?: { includeSnapshots?: boolean },
+        ) {
+          resolveCalls += 1
+          resolveOptions = options
+          const result = await sourceBase.resolveArchiveSources(
+            actor,
+            filter,
+            options,
+          )
+          return {
+            ...result,
+            items: result.items.map((item) => ({
+              ...item,
+              version: { ...item.version, snapshot: null },
+            })),
+          }
+        },
+        async hydrateArchiveSources(
+          _actor: unknown,
+          sources: Array<{
+            version: { snapshot: unknown }
+          }>,
+        ) {
+          hydrateSizes.push(sources.length)
+          for (const source of sources) {
+            expect(source.version.snapshot).toBeNull()
+          }
+          return sources.map((source) => ({
+            ...source,
+            version: { ...source.version, snapshot: { hydrated: true } },
+          }))
+        },
+        renderArchiveEntry: sourceBase.renderArchiveEntry.bind(sourceBase),
+      } as unknown as ReportService
+
+      const verificationReads: string[] = []
+      let abortOnce = true
+      const flakyStorage: StorageAdapter = {
+        putObject: async (key, data, contentType, options) =>
+          storage.putObject(key, data, contentType, options),
+        getObject: async (key, options) => {
+          if (key.includes('/entries/')) {
+            verificationReads.push(key)
+            if (abortOnce && key.endsWith('/entries/4.zip')) {
+              abortOnce = false
+              throw new StorageAbortError()
+            }
+          }
+          return storage.getObject(key, options)
+        },
+        statObject: async (key, options) => storage.statObject(key, options),
+        deleteObject: async (key) => storage.deleteObject(key),
+        healthCheck: async () => storage.healthCheck(),
+      }
+
+      const service = new PrinterArchiveService({
+        repository,
+        reports: trackedReports,
+        storage: flakyStorage,
+        concurrency: 3,
+      })
+      const session = syntheticSession()
+      const job = await service.create(session)
+      // Job creation pins the metadata-only version-set hash once.
+      expect(resolveCalls).toBe(1)
+      expect(resolveOptions).toEqual({ includeSnapshots: false })
+
+      const interrupted = await service.runWorker({
+        jobId: job.id,
+        timeBudgetMs: 30_000,
+      })
+      expect(interrupted[0]).toMatchObject({
+        jobId: job.id,
+        status: 'COMPRESSING',
+        error: null,
+      })
+      // Metadata-only resolution once per collection pass, then snapshots
+      // hydrated wave-by-wave.
+      expect(resolveCalls).toBe(2)
+      expect(resolveOptions).toEqual({ includeSnapshots: false })
+      expect(hydrateSizes).toEqual([3, 3, 1])
+
+      const partial = await repository.find(job.id)
+      expect(partial?.status).toBe('COMPRESSING')
+      expect(partial?.error).toBeNull()
+      expect(partial?.failureCount).toBe(0)
+      expect(partial?.workerOwner).toBeNull()
+      expect(partial?.workerLeaseUntil).toBeNull()
+      expect(partial?.manifest.progress).toMatchObject({
+        phase: 'VERIFYING',
+        collectedEntries: 7,
+        verifiedEntries: 3,
+      })
+      const partialStatus = await service.status(session, job.id)
+      expect(partialStatus).toMatchObject({
+        status: 'COMPRESSING',
+        phase: 'VERIFYING',
+        currentStage: 'Verifying archive',
+        archiveConstructionStatus: 'VERIFYING',
+        collectedEntries: 7,
+        verifiedEntries: 3,
+      })
+      const readsAfterInterrupt = [...verificationReads]
+      expect(
+        readsAfterInterrupt.filter((key) => key.endsWith('/entries/0.zip')),
+      ).toHaveLength(1)
+      expect(
+        readsAfterInterrupt.filter((key) => key.endsWith('/entries/1.zip')),
+      ).toHaveLength(1)
+      expect(
+        readsAfterInterrupt.filter((key) => key.endsWith('/entries/2.zip')),
+      ).toHaveLength(1)
+
+      const resumed = await service.runWorker({
+        jobId: job.id,
+        timeBudgetMs: 30_000,
+      })
+      expect(resumed[0]).toMatchObject({
+        jobId: job.id,
+        status: 'READY',
+        error: null,
+      })
+      // Already-collected sources are never re-resolved/reloaded, and their
+      // already-verified segments are never re-downloaded.
+      expect(resolveCalls).toBe(2)
+      expect(hydrateSizes).toEqual([3, 3, 1])
+      for (const index of [0, 1, 2]) {
+        expect(
+          verificationReads.filter((key) =>
+            key.endsWith(`/entries/${index}.zip`),
+          ),
+        ).toHaveLength(1)
+      }
+      for (const index of [3, 4, 5, 6]) {
+        expect(
+          verificationReads.some((key) =>
+            key.endsWith(`/entries/${index}.zip`),
+          ),
+        ).toBe(true)
+      }
+      const record = await repository.find(job.id)
+      expect(record?.status).toBe('READY')
+      expect(record?.error).toBeNull()
+      expect(record?.failureCount).toBe(0)
+      expect(record?.manifest.progress).toMatchObject({
+        verifiedEntries: 7,
+        centralVerified: true,
+      })
+
+      const ready = await service.status(session, job.id)
+      const download = await service.prepareDownload(
+        session,
+        job.id,
+        ready.downloadToken!,
+      )
+      const parts = await Promise.all(
+        download.keys.map((key) => storage.getObject(key)),
+      )
+      const parsed = readZip(
+        Buffer.concat(parts.filter((part): part is Buffer => part !== null)),
+      )
+      expect(parsed).toHaveLength(7)
+      expect(new Set(parsed.map((entry) => entry.name)).size).toBe(7)
+    },
+    30_000,
+  )
+
+  it(
+    'fails explicitly when a collected segment object is missing during verification',
+    async () => {
+      const entries = syntheticEntries(6)
+      const repository = createMemoryPrinterArchiveRepository()
+      let abortOnce = true
+      const flakyStorage: StorageAdapter = {
+        putObject: async (key, data, contentType, options) =>
+          storage.putObject(key, data, contentType, options),
+        getObject: async (key, options) => {
+          if (abortOnce && key.endsWith('/entries/3.zip')) {
+            abortOnce = false
+            throw new StorageAbortError()
+          }
+          return storage.getObject(key, options)
+        },
+        statObject: async (key, options) => storage.statObject(key, options),
+        deleteObject: async (key) => storage.deleteObject(key),
+        healthCheck: async () => storage.healthCheck(),
+      }
+      const service = new PrinterArchiveService({
+        repository,
+        reports: syntheticSourceService(entries),
+        storage: flakyStorage,
+        concurrency: 3,
+      })
+      const session = syntheticSession()
+      const job = await service.create(session)
+
+      const partial = await service.runWorker({
+        jobId: job.id,
+        timeBudgetMs: 30_000,
+      })
+      expect(partial[0]).toMatchObject({
+        status: 'COMPRESSING',
+        error: null,
+      })
+      const beforeDelete = await repository.find(job.id)
+      expect(beforeDelete?.manifest.progress?.verifiedEntries).toBe(3)
+      const missingKey = beforeDelete?.manifest.entries[4]?.segmentKey
+      expect(missingKey).toBeTruthy()
+      await storage.deleteObject(missingKey!)
+
+      const failedRun = await service.runWorker({
+        jobId: job.id,
+        timeBudgetMs: 30_000,
+      })
+      expect(failedRun[0]?.status).toBe('FAILED')
+      expect(failedRun[0]?.error).toContain('failed verification')
+      const failed = await repository.find(job.id)
+      expect(failed?.status).toBe('FAILED')
+      expect(failed?.errorCategory).toBe('INTEGRITY_FAILED')
+      expect(failed?.error).toContain('Pupil 005')
+      expect(failed?.completedAt).toBeTruthy()
+      expect(failed?.workerOwner).toBeNull()
+      expect(failed?.workerLeaseUntil).toBeNull()
+      expect(failed?.manifest.progress).toMatchObject({
+        phase: 'FAILED',
+        verifiedEntries: 3,
+      })
+      const status = await service.status(session, job.id)
+      expect(status).toMatchObject({
+        status: 'FAILED',
+        phase: 'FAILED',
+        currentStage: 'Failed',
+        archiveConstructionStatus: 'FAILED',
+      })
+      await expect(
+        service.prepareDownload(session, job.id, 'anything'),
+      ).rejects.toMatchObject({ statusCode: 409 })
+    },
+    30_000,
+  )
+
+  it(
+    'recovers from transient R2 PUT and GET failures with idempotent retries and no duplicate ZIP entries',
+    async () => {
+      const entries = syntheticEntries(4)
+      const repository = createMemoryPrinterArchiveRepository()
+      const segmentReads = new Map<string, number>()
+      let failPutOnce = true
+      let failGetOnce = true
+      const flakyStorage: StorageAdapter = {
+        putObject: async (key, data, contentType, options) => {
+          if (failPutOnce && key.endsWith('/entries/1.zip')) {
+            failPutOnce = false
+            throw new StorageTimeoutError()
+          }
+          return storage.putObject(key, data, contentType, options)
+        },
+        getObject: async (key, options) => {
+          if (key.includes('/entries/')) {
+            segmentReads.set(key, (segmentReads.get(key) ?? 0) + 1)
+          }
+          if (failGetOnce && key.endsWith('/entries/1.zip')) {
+            failGetOnce = false
+            throw new StorageTimeoutError()
+          }
+          return storage.getObject(key, options)
+        },
+        statObject: async (key, options) => storage.statObject(key, options),
+        deleteObject: async (key) => storage.deleteObject(key),
+        healthCheck: async () => storage.healthCheck(),
+      }
+      const service = new PrinterArchiveService({
+        repository,
+        reports: syntheticSourceService(entries),
+        storage: flakyStorage,
+        concurrency: 1,
+        retryBackoffMs: 0,
+        maxTransientFailures: 3,
+      })
+      const session = syntheticSession()
+      const job = await service.create(session)
+
+      const putFailed = await service.runWorker({
+        jobId: job.id,
+        timeBudgetMs: 30_000,
+      })
+      expect(putFailed[0]?.status).toBe('COLLECTING')
+      expect(putFailed[0]?.error).toBeTruthy()
+      const afterPutFailure = await repository.find(job.id)
+      expect(afterPutFailure).toMatchObject({
+        status: 'COLLECTING',
+        errorCategory: 'TRANSIENT_STORAGE',
+        failureCount: 1,
+        completedEntries: 1,
+      })
+      expect(afterPutFailure?.error).toBeTruthy()
+      expect(afterPutFailure?.nextAttemptAt).toBeTruthy()
+      expect(afterPutFailure?.workerOwner).toBeNull()
+      expect(afterPutFailure?.workerLeaseUntil).toBeNull()
+      expect(afterPutFailure?.manifest.progress).toMatchObject({
+        phase: 'RETRYING',
+        collectedEntries: 1,
+      })
+
+      const putRecovered = await service.runWorker({
+        jobId: job.id,
+        timeBudgetMs: 30_000,
+      })
+      expect(putRecovered[0]?.status).toBe('COMPRESSING')
+      expect(putRecovered[0]?.error).toBeTruthy()
+      const afterGetFailure = await repository.find(job.id)
+      expect(afterGetFailure).toMatchObject({
+        status: 'COMPRESSING',
+        errorCategory: 'TRANSIENT_STORAGE',
+        failureCount: 2,
+        completedEntries: 4,
+      })
+      expect(afterGetFailure?.manifest.progress).toMatchObject({
+        phase: 'RETRYING',
+        verifiedEntries: 1,
+      })
+      expect(afterGetFailure?.workerOwner).toBeNull()
+      expect(afterGetFailure?.workerLeaseUntil).toBeNull()
+
+      const recovered = await service.runWorker({
+        jobId: job.id,
+        timeBudgetMs: 30_000,
+      })
+      expect(recovered[0]).toMatchObject({
+        jobId: job.id,
+        status: 'READY',
+        error: null,
+      })
+      const record = await repository.find(job.id)
+      expect(record?.status).toBe('READY')
+      expect(record?.error).toBeNull()
+      expect(record?.errorCategory).toBeNull()
+      expect(record?.failureCount).toBe(0)
+      expect(record?.nextAttemptAt).toBeNull()
+      expect(record?.attempts).toBe(3)
+      expect(record?.manifest.progress).toMatchObject({
+        phase: 'READY',
+        verifiedEntries: 4,
+        centralVerified: true,
+      })
+      // Verified entries from before the interruption are not re-read.
+      expect(
+        segmentReads.get(
+          `schools/school-synth/printer-archives/${job.id}/entries/0.zip`,
+        ),
+      ).toBe(1)
+      expect(
+        segmentReads.get(
+          `schools/school-synth/printer-archives/${job.id}/entries/1.zip`,
+        ),
+      ).toBe(2)
+
+      const ready = await service.status(session, job.id)
+      const download = await service.prepareDownload(
+        session,
+        job.id,
+        ready.downloadToken!,
+      )
+      const parts = await Promise.all(
+        download.keys.map((key) => storage.getObject(key)),
+      )
+      const parsed = readZip(
+        Buffer.concat(parts.filter((part): part is Buffer => part !== null)),
+      )
+      expect(parsed).toHaveLength(4)
+      expect(new Set(parsed.map((entry) => entry.name)).size).toBe(4)
+    },
+    30_000,
+  )
+
+  it(
+    'preserves the last checkpoint when a database progress write fails and resumes on retry',
+    async () => {
+      const entries = syntheticEntries(3)
+      const baseRepository = createMemoryPrinterArchiveRepository()
+      let updateCalls = 0
+      const flakyRepository: PrinterArchiveRepository = {
+        ...baseRepository,
+        async updateOwned(jobId, input, patch) {
+          updateCalls += 1
+          if (updateCalls === 3) {
+            throw new Error('database connection lost')
+          }
+          return baseRepository.updateOwned(jobId, input, patch)
+        },
+      }
+      const service = new PrinterArchiveService({
+        repository: flakyRepository,
+        reports: syntheticSourceService(entries),
+        storage,
+        concurrency: 1,
+        retryBackoffMs: 0,
+      })
+      const session = syntheticSession()
+      const job = await service.create(session)
+
+      const failedWrite = await service.runWorker({
+        jobId: job.id,
+        timeBudgetMs: 30_000,
+      })
+      expect(failedWrite[0]?.status).toBe('COLLECTING')
+      expect(failedWrite[0]?.error).toContain('database connection lost')
+      const checkpoint = await baseRepository.find(job.id)
+      expect(checkpoint).toMatchObject({
+        status: 'COLLECTING',
+        errorCategory: 'TRANSIENT',
+        failureCount: 1,
+        completedEntries: 1,
+      })
+      expect(checkpoint?.manifest.entries[0]?.segmentKey).toBeTruthy()
+      expect(checkpoint?.manifest.entries[1]?.segmentKey).toBeNull()
+      expect(checkpoint?.manifest.progress?.collectedEntries).toBe(1)
+      expect(checkpoint?.workerOwner).toBeNull()
+      expect(checkpoint?.workerLeaseUntil).toBeNull()
+
+      const recovered = await service.runWorker({
+        jobId: job.id,
+        timeBudgetMs: 30_000,
+      })
+      expect(recovered[0]?.status).toBe('READY')
+      const record = await baseRepository.find(job.id)
+      expect(record?.status).toBe('READY')
+      expect(record?.error).toBeNull()
+      expect(record?.failureCount).toBe(0)
+      expect(record?.manifest.progress).toMatchObject({
+        verifiedEntries: 3,
+        centralVerified: true,
+      })
+      const ready = await service.status(session, job.id)
+      const download = await service.prepareDownload(
+        session,
+        job.id,
+        ready.downloadToken!,
+      )
+      const parts = await Promise.all(
+        download.keys.map((key) => storage.getObject(key)),
+      )
+      const parsed = readZip(
+        Buffer.concat(parts.filter((part): part is Buffer => part !== null)),
+      )
+      expect(parsed).toHaveLength(3)
+      expect(new Set(parsed.map((entry) => entry.name)).size).toBe(3)
+    },
+    30_000,
+  )
+
+  it(
+    'renews its lease while working so duplicate invocations cannot claim or duplicate the job',
+    async () => {
+      const entries = syntheticEntries(2)
+      const baseRepository = createMemoryPrinterArchiveRepository()
+      let renewals = 0
+      const observableRepository: PrinterArchiveRepository = {
+        ...baseRepository,
+        async renewLease(jobId, input) {
+          const renewed = await baseRepository.renewLease(jobId, input)
+          if (renewed) {
+            renewals += 1
+          }
+          return renewed
+        },
+      }
+
+      let releaseFirstPut!: () => void
+      const firstPutGate = new Promise<void>((resolve) => {
+        releaseFirstPut = resolve
+      })
+      let markBlocked!: () => void
+      const blocked = new Promise<void>((resolve) => {
+        markBlocked = resolve
+      })
+      let gated = false
+      const gatedStorage: StorageAdapter = {
+        putObject: async (key, data, contentType, options) => {
+          if (!gated) {
+            gated = true
+            markBlocked()
+            await firstPutGate
+          }
+          return storage.putObject(key, data, contentType, options)
+        },
+        getObject: async (key, options) => storage.getObject(key, options),
+        statObject: async (key, options) => storage.statObject(key, options),
+        deleteObject: async (key) => storage.deleteObject(key),
+        healthCheck: async () => storage.healthCheck(),
+      }
+
+      const service = new PrinterArchiveService({
+        repository: observableRepository,
+        reports: syntheticSourceService(entries),
+        storage: gatedStorage,
+        concurrency: 1,
+        leaseTtlMs: 300,
+      })
+      const session = syntheticSession()
+      const job = await service.create(session)
+
+      const firstPromise = service.runWorker({
+        jobId: job.id,
+        timeBudgetMs: 30_000,
+      })
+      await blocked
+      const started = Date.now()
+      while (renewals < 2) {
+        if (Date.now() - started > 5_000) {
+          throw new Error('Lease heartbeat did not renew in time')
+        }
+        await delay(10)
+      }
+
+      const duplicate = await service.runWorker({
+        jobId: job.id,
+        timeBudgetMs: 30_000,
+      })
+      expect(duplicate[0]).toMatchObject({
+        jobId: job.id,
+        processed: 0,
+        status: 'COLLECTING',
+        error: null,
+      })
+      const whileActive = await baseRepository.find(job.id)
+      expect(whileActive?.attempts).toBe(1)
+
+      releaseFirstPut()
+      const first = await firstPromise
+      expect(first[0]).toMatchObject({
+        jobId: job.id,
+        processed: 2,
+        status: 'READY',
+        error: null,
+      })
+      const readyRecord = await baseRepository.find(job.id)
+      expect(readyRecord).toMatchObject({
+        status: 'READY',
+        attempts: 1,
+        failureCount: 0,
+        error: null,
+      })
+      expect(readyRecord?.workerOwner).toBeNull()
+      expect(readyRecord?.workerLeaseUntil).toBeNull()
+
+      const renewalsAfterReady = renewals
+      await delay(350)
+      expect(renewals).toBe(renewalsAfterReady)
+
+      const afterReady = await service.runWorker({
+        jobId: job.id,
+        timeBudgetMs: 30_000,
+      })
+      expect(afterReady[0]).toMatchObject({
+        jobId: job.id,
+        processed: 0,
+        status: 'READY',
+        error: null,
+      })
+      expect((await baseRepository.find(job.id))?.attempts).toBe(1)
+
+      const ready = await service.status(session, job.id)
+      const download = await service.prepareDownload(
+        session,
+        job.id,
+        ready.downloadToken!,
+      )
+      const parts = await Promise.all(
+        download.keys.map((key) => storage.getObject(key)),
+      )
+      const parsed = readZip(
+        Buffer.concat(parts.filter((part): part is Buffer => part !== null)),
+      )
+      expect(parsed).toHaveLength(2)
+      expect(new Set(parsed.map((entry) => entry.name)).size).toBe(2)
+    },
+    30_000,
+  )
+
+  it(
+    'allows takeover after lease expiry and fences the stale worker from overwriting the archive',
+    async () => {
+      const entries = syntheticEntries(2)
+      let nowMs = Date.parse('2026-12-21T00:00:00.000Z')
+      const clock = () => new Date(nowMs)
+      const repository = createMemoryPrinterArchiveRepository(clock)
+
+      let releaseFirstPut!: () => void
+      const firstPutGate = new Promise<void>((resolve) => {
+        releaseFirstPut = resolve
+      })
+      let markBlocked!: () => void
+      const blocked = new Promise<void>((resolve) => {
+        markBlocked = resolve
+      })
+      let firstPut = true
+      const gatedStorage: StorageAdapter = {
+        putObject: async (key, data, contentType, options) => {
+          if (firstPut) {
+            firstPut = false
+            markBlocked()
+            await firstPutGate
+          }
+          return storage.putObject(key, data, contentType, options)
+        },
+        getObject: async (key, options) => storage.getObject(key, options),
+        statObject: async (key, options) => storage.statObject(key, options),
+        deleteObject: async (key) => storage.deleteObject(key),
+        healthCheck: async () => storage.healthCheck(),
+      }
+
+      const service = new PrinterArchiveService({
+        repository,
+        reports: syntheticSourceService(entries),
+        storage: gatedStorage,
+        now: clock,
+        concurrency: 1,
+        leaseTtlMs: 1_000,
+      })
+      const session = syntheticSession({
+        sessionExpiresAt: new Date('2026-12-22T00:00:00.000Z'),
+        grantExpiresAt: new Date('2026-12-22T00:00:00.000Z'),
+      })
+      const job = await service.create(session)
+
+      const stalePromise = service.runWorker({
+        jobId: job.id,
+        timeBudgetMs: 30_000,
+      })
+      await blocked
+      // The lease has expired while the stale worker is blocked in storage.
+      nowMs += 2_000
+
+      const takeover = await service.runWorker({
+        jobId: job.id,
+        timeBudgetMs: 30_000,
+      })
+      expect(takeover[0]).toMatchObject({
+        jobId: job.id,
+        processed: 2,
+        status: 'READY',
+        error: null,
+      })
+
+      releaseFirstPut()
+      const stale = await stalePromise
+      expect(stale[0]).toMatchObject({
+        jobId: job.id,
+        processed: 0,
+        status: 'READY',
+        error: null,
+      })
+
+      const record = await repository.find(job.id)
+      expect(record).toMatchObject({
+        status: 'READY',
+        attempts: 2,
+        failureCount: 0,
+        error: null,
+      })
+      expect(record?.workerOwner).toBeNull()
+      expect(record?.workerLeaseUntil).toBeNull()
+      expect(record?.manifest.progress).toMatchObject({
+        verifiedEntries: 2,
+        centralVerified: true,
+      })
+      const ready = await service.status(session, job.id)
+      const download = await service.prepareDownload(
+        session,
+        job.id,
+        ready.downloadToken!,
+      )
+      const parts = await Promise.all(
+        download.keys.map((key) => storage.getObject(key)),
+      )
+      const parsed = readZip(
+        Buffer.concat(parts.filter((part): part is Buffer => part !== null)),
+      )
+      expect(parsed).toHaveLength(2)
+      expect(parsed[0]!.data.equals(entries[0]!.data)).toBe(true)
+      expect(parsed[1]!.data.equals(entries[1]!.data)).toBe(true)
+    },
+    30_000,
+  )
+
+  it('resolves archive sources metadata-only and batch-hydrates snapshots', async () => {
+    const actor = {
+      schoolId: schoolA,
+      userId: 'admin-a-user',
+      membershipId: 'admin-a-membership',
+      role: 'SCHOOL_ADMIN' as const,
+    }
+    const listSpy = vi.spyOn(reports, 'listCollectionSources')
+    const perVersionSpy = vi.spyOn(reports, 'getVersion')
+    const metadata = await reportService.resolveArchiveSources(
+      actor,
+      { academicTermId: ids.termId, classId: ids.classId },
+      { includeSnapshots: false },
+    )
+    expect(metadata.items.length).toBeGreaterThan(0)
+    expect(listSpy).toHaveBeenCalledTimes(1)
+    expect(listSpy.mock.calls[0]?.[2]).toEqual({ includeSnapshot: false })
+    expect(
+      metadata.items.every(
+        (item) => (item.version as unknown as { snapshot: unknown }).snapshot === null,
+      ),
+    ).toBe(true)
+    expect(perVersionSpy).not.toHaveBeenCalled()
+
+    const batchSpy = vi.spyOn(reports, 'getVersionsForCards')
+    const hydrated = await reportService.hydrateArchiveSources(
+      actor,
+      metadata.items,
+    )
+    expect(batchSpy).toHaveBeenCalledTimes(1)
+    expect(perVersionSpy).not.toHaveBeenCalled()
+    expect(hydrated).toHaveLength(metadata.items.length)
+    expect(
+      hydrated.every(
+        (item) =>
+          item.version.snapshot !== null &&
+          typeof item.version.snapshot === 'object' &&
+          'school' in item.version.snapshot,
+      ),
+    ).toBe(true)
+  })
+
+  it(
+    'exposes the protected /api/report-worker alias with budgets and redacted diagnostics',
+    async () => {
+      const aliasSecret = 'alias-cron-secret-123'
+      const seenWorkerArgs: Array<{
+        batchId?: string
+        maxBatches?: number
+        timeBudgetMs?: number
+      }> = []
+      const seenArchiveArgs: Array<{ maxJobs?: number; timeBudgetMs?: number }> =
+        []
+      const seenRecoveryArgs: Array<{ maxBatches?: number; budgetMs?: number }> =
+        []
+      const workerSpy = {
+        async run(args: {
+          batchId?: string
+          maxBatches?: number
+          timeBudgetMs?: number
+        }) {
+          seenWorkerArgs.push(args)
+          return { results: [{ ok: true }] }
+        },
+      } as unknown as ReportWorkerService
+      const archiveStub = {
+        async runWorker(args: { maxJobs?: number; timeBudgetMs?: number }) {
+          seenArchiveArgs.push(args)
+          throw new Error(
+            `archive failure Bearer ${aliasSecret} at schools/school-a/keys/private.pem`,
+          )
+        },
+        async cleanupExpired() {
+          return 0
+        },
+      } as unknown as PrinterArchiveService
+      const recoveryStub = {
+        async handleReconciliation(args: { maxBatches?: number; budgetMs?: number }) {
+          seenRecoveryArgs.push(args)
+          throw new Error(
+            `recovery failure ${aliasSecret} at schools/school-b/keys/private.pem`,
+          )
+        },
+      } as unknown as ReportRecoveryService
+
+      const aliasApp = createApp({
+        authRepository: auth,
+        reportRepository: reports,
+        reportStorage: storage,
+        reportService,
+        printerAccessRepository: printerRepo,
+        printerAccessService: printerService,
+        reportWorkerService: workerSpy,
+        printerArchiveService: archiveStub,
+        reportRecoveryService: recoveryStub,
+        cronSecret: aliasSecret,
+        platformNotifier: silentNotifier,
+      })
+
+      const missing = await request(aliasApp).get('/api/report-worker')
+      expect(missing.status).toBe(401)
+      const wrong = await request(aliasApp)
+        .post('/api/report-worker')
+        .set('Authorization', 'Bearer wrong-secret')
+        .send({})
+      expect(wrong.status).toBe(401)
+
+      const response = await request(aliasApp)
+        .post('/api/report-worker')
+        .set('Authorization', `Bearer ${aliasSecret}`)
+        .send({ maxBatches: 2 })
+      expect(response.status).toBe(200)
+      expect(response.body.data.results).toEqual([{ ok: true }])
+      expect(seenWorkerArgs[0]).toMatchObject({ maxBatches: 2 })
+      expect(seenWorkerArgs[0]?.timeBudgetMs).toBeGreaterThanOrEqual(1)
+      expect(seenWorkerArgs[0]?.timeBudgetMs).toBeLessThanOrEqual(20_000)
+      expect(seenArchiveArgs[0]?.maxJobs).toBe(4)
+      expect(seenArchiveArgs[0]?.timeBudgetMs).toBeGreaterThan(0)
+      expect(seenArchiveArgs[0]?.timeBudgetMs).toBeLessThanOrEqual(30_000)
+      expect(seenRecoveryArgs[0]?.maxBatches).toBe(3)
+      expect(seenRecoveryArgs[0]?.budgetMs).toBeGreaterThanOrEqual(1)
+      expect(seenRecoveryArgs[0]?.budgetMs).toBeLessThanOrEqual(8_000)
+
+      const reconciliation = response.body.data.reconciliation
+      expect(reconciliation).toMatchObject({
+        status: 'COMPLETED',
+      })
+      expect(reconciliation.result.archive.status).toBe('FAILED')
+      expect(reconciliation.result.archive.error).toContain('Bearer [redacted]')
+      expect(reconciliation.result.archive.error).toContain('[private-key]')
+      expect(reconciliation.result.recovery.status).toBe('FAILED')
+      expect(reconciliation.result.recovery.error).toContain('[redacted]')
+      expect(reconciliation.result.recovery.error).toContain('[private-key]')
+
+      const serialized = JSON.stringify(response.body)
+      expect(serialized).not.toContain(aliasSecret)
+      expect(serialized).not.toContain('schools/')
+      expect(serialized).not.toContain('private.pem')
+      expect(serialized).toContain('[redacted]')
+      expect(serialized).toContain('[private-key]')
     },
     30_000,
   )

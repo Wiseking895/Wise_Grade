@@ -12,6 +12,7 @@ import type {
   ReportReleaseBatchFilter,
   ReportReleaseBatchRecord,
   ReportReleaseEligibility,
+  ReportReleaseEligibleClass,
   ReportReleaseEligibilityIssue,
   ReportReleaseFailureRecord,
   ReportReleaseOverview,
@@ -29,6 +30,7 @@ export type ReportProgressStatus =
   | 'COMPLETED'
   | 'PARTIALLY_FAILED'
   | 'FAILED'
+  | 'SUPERSEDED'
 
 export interface ReportReleaseProgress {
   status: ReportProgressStatus
@@ -38,7 +40,14 @@ export interface ReportReleaseProgress {
   remaining: number
   failed: number
   skipped: number
+  /** Completion of processing attempts (generated + skipped + failed). */
   percentage: number
+  processingPercentage: number
+  /** Current valid outputs only (generated + reused skipped); never counts failures. */
+  successful: number
+  successPercentage: number
+  awaitingAcceptance: number
+  outdated: number
   lastProgressUpdate: Date | null
 }
 
@@ -52,8 +61,13 @@ export interface ReportReleaseBatchSummary {
   academicTermName: string
   classId: string | null
   className: string | null
+  /** Classes covered by the canonical process (all eligible classes for term scope). */
+  eligibleClasses: ReportReleaseEligibleClass[]
   scope: string
   generationStatus: string
+  /** Coherent dashboard status across generation, refresh and acceptance. */
+  overallStatus?: string
+  academicReviewStatus?: string
   progress: ReportReleaseProgress
   requestedPupilCount: number
   generatedCount: number
@@ -92,6 +106,10 @@ export interface ReportReleaseBatchSummary {
   eligibility: ReportReleaseEligibility
   createdAt: Date
   completedAt: Date | null
+  canonicalKey?: string | null
+  canonicalBatchId?: string | null
+  supersededAt?: Date | null
+  supersededReason?: string | null
 }
 
 export interface ReportReleaseVersionSummary {
@@ -103,6 +121,9 @@ export interface ReportReleaseVersionSummary {
   version: number
   generatedAt: Date
   releaseStatus: ReportReleaseStatus
+  generatedByName?: string | null
+  generationActorType?: string | null
+  generationActorName?: string | null
 }
 
 export interface ReportReleaseFailureSummary {
@@ -207,6 +228,27 @@ function snapshotSubjectCount(snapshot: unknown): number {
   return snapshot.academic.subjects.length
 }
 
+function eligibleClassesFor(
+  record: ReportReleaseBatchRecord,
+): ReportReleaseEligibleClass[] {
+  const classes = new Map<string, string>()
+
+  for (const item of record.eligibleClasses ?? []) {
+    if (item.classId) {
+      classes.set(item.classId, item.className || 'Class')
+    }
+  }
+
+  const fallbackId = record.batch.classId
+  if (fallbackId && !classes.has(fallbackId)) {
+    classes.set(fallbackId, record.className ?? 'Class')
+  }
+
+  return [...classes.entries()]
+    .map(([classId, className]) => ({ classId, className }))
+    .sort((left, right) => left.className.localeCompare(right.className))
+}
+
 function progressStatusFor(
   status: ReportBatchRecordStatus,
 ): ReportProgressStatus {
@@ -217,6 +259,7 @@ function progressStatusFor(
     case 'RUNNING':
     case 'COMPLETED':
     case 'FAILED':
+    case 'SUPERSEDED':
       return status
   }
 }
@@ -227,6 +270,7 @@ type ReportBatchRecordStatus =
   | 'COMPLETED'
   | 'COMPLETED_WITH_FAILURES'
   | 'FAILED'
+  | 'SUPERSEDED'
 
 function reasonForIssues(issues: ReportReleaseEligibilityIssue[]): string {
   return issues.map((issue) => issue.message).join(' ')
@@ -1248,8 +1292,50 @@ export class ReportReleaseService {
           ? 100
           : 0
         : Math.round(Math.min(100, Math.max(0, (completedUnits / totalEligible) * 100)))
+    const successful = Math.min(totalEligible, generated + skipped)
+    const successPercentage =
+      totalEligible === 0
+        ? status === 'COMPLETED'
+          ? 100
+          : 0
+        : Math.min(
+            100,
+            Math.max(0, Math.floor((successful / totalEligible) * 100)),
+          )
+    const awaitingAcceptance = Math.max(
+      0,
+      record.refreshAwaitingAcceptance ?? 0,
+    )
+    const refreshPending =
+      Math.max(0, record.refreshPending ?? 0) +
+      Math.max(0, record.refreshProcessing ?? 0)
+    const outdated = refreshPending + awaitingAcceptance
     const lastProgressUpdate =
       record.lastProgressUpdate ?? batch.updatedAt ?? batch.createdAt
+    const overallStatus =
+      batch.status === 'SUPERSEDED'
+        ? 'SUPERSEDED'
+        : batch.status === 'RUNNING' || batch.status === 'PENDING'
+          ? batch.status
+          : batch.status === 'FAILED'
+            ? 'FAILED'
+            : awaitingAcceptance > 0
+              ? 'AWAITING_ACCEPTANCE'
+              : refreshPending > 0
+                ? 'REFRESHING'
+                : batch.status === 'COMPLETED_WITH_FAILURES'
+                  ? 'PARTIALLY_FAILED'
+                  : batch.status === 'COMPLETED'
+                    ? outdated > 0
+                      ? 'OUTDATED'
+                      : 'CURRENT'
+                    : batch.status
+    const academicReviewStatus = awaitingAcceptance > 0
+      ? 'AWAITING_ACCEPTANCE'
+      : batch.releaseStatus === 'RELEASED' ||
+          batch.releaseStatus === 'APPROVED'
+        ? 'ACCEPTED'
+        : 'PENDING_REVIEW'
     const failures = activeFailures(record.failures).map((failure) =>
       normalizeFailure(failure, batch.id),
     )
@@ -1271,8 +1357,11 @@ export class ReportReleaseService {
       academicTermName: record.academicTermName,
       classId: batch.classId,
       className: record.className,
+      eligibleClasses: eligibleClassesFor(record),
       scope: batch.scope,
       generationStatus: batch.status,
+      overallStatus,
+      academicReviewStatus,
       progress: {
         status,
         totalEligible,
@@ -1282,6 +1371,11 @@ export class ReportReleaseService {
         failed,
         skipped,
         percentage,
+        processingPercentage: percentage,
+        successful,
+        successPercentage,
+        awaitingAcceptance,
+        outdated,
         lastProgressUpdate,
       },
       requestedPupilCount: batch.requestedPupilCount,
@@ -1318,6 +1412,10 @@ export class ReportReleaseService {
       eligibility,
       createdAt: batch.createdAt,
       completedAt: batch.completedAt,
+      canonicalKey: batch.canonicalKey ?? null,
+      canonicalBatchId: batch.canonicalBatchId ?? null,
+      supersededAt: batch.supersededAt ?? null,
+      supersededReason: batch.supersededReason ?? null,
     }
   }
 
@@ -1336,6 +1434,9 @@ export class ReportReleaseService {
         version: version.version,
         generatedAt: version.generatedAt,
         releaseStatus: record.batch.releaseStatus,
+        generatedByName: version.generatedByName ?? null,
+        generationActorType: version.generationActorType ?? null,
+        generationActorName: version.generationActorName ?? null,
       })),
       failures: activeFailures(record.failures).map((failure) =>
         normalizeFailure(failure, record.batch.id),

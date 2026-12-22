@@ -1,6 +1,8 @@
 import type {
   EligibilityFailure,
   ReportReleaseBatchSummary,
+  ReportReleaseEligibleClass,
+  ReportReleaseProgress,
   ReportReleaseStatus,
 } from './types'
 
@@ -57,6 +59,74 @@ export interface ReleaseCounts {
   approvedUnreleased: number
   released: number
   onHold: number
+}
+
+/**
+ * Processing completion and successful generation are distinct facts. A batch
+ * where every pupil was attempted but one failed is 100% processed and 50%
+ * successful for two eligible pupils; the UI must never show 100% success
+ * while failures remain.
+ */
+export function progressProcessingPercentage(
+  progress: Pick<ReportReleaseProgress, 'percentage' | 'processingPercentage'>,
+): number {
+  const value = progress.processingPercentage ?? progress.percentage
+  return Number.isFinite(value) ? Math.min(100, Math.max(0, Math.round(value))) : 0
+}
+
+export function progressSuccessfulCount(
+  progress: Pick<
+    ReportReleaseProgress,
+    'totalEligible' | 'generated' | 'skipped' | 'successful'
+  >,
+): number {
+  if (typeof progress.successful === 'number' && Number.isFinite(progress.successful)) {
+    return Math.max(0, Math.min(progress.totalEligible, progress.successful))
+  }
+  return Math.max(
+    0,
+    Math.min(progress.totalEligible, progress.generated + progress.skipped),
+  )
+}
+
+export function progressSuccessPercentage(
+  progress: Pick<
+    ReportReleaseProgress,
+    | 'totalEligible'
+    | 'generated'
+    | 'skipped'
+    | 'successful'
+    | 'successPercentage'
+    | 'status'
+  >,
+): number {
+  if (
+    typeof progress.successPercentage === 'number' &&
+    Number.isFinite(progress.successPercentage)
+  ) {
+    return Math.min(100, Math.max(0, Math.floor(progress.successPercentage)))
+  }
+  if (progress.totalEligible === 0) {
+    return progress.status === 'COMPLETED' ? 100 : 0
+  }
+  return Math.min(
+    100,
+    Math.max(
+      0,
+      Math.floor((progressSuccessfulCount(progress) / progress.totalEligible) * 100),
+    ),
+  )
+}
+
+export function eligibleClassesLabel(
+  classes: ReportReleaseEligibleClass[] | undefined,
+  fallbackClassName: string | null,
+): string {
+  const names = (classes ?? [])
+    .map((item) => item.className?.trim())
+    .filter((name): name is string => Boolean(name))
+  if (names.length > 0) return names.join(', ')
+  return fallbackClassName ?? 'All eligible classes'
 }
 
 export function countReleaseBatches(

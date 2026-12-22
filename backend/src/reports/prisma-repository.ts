@@ -86,6 +86,9 @@ function mapCollectionCard(
     createdAt: Date
     updatedAt: Date
     class: { name: string }
+    school: { name: string }
+    academicYear: { name: string }
+    academicTerm: { name: string }
     pupil: {
       firstName: string
       lastName: string
@@ -102,6 +105,9 @@ function mapCollectionCard(
     academicTermId: row.academicTermId,
     classId: row.classId,
     className: row.class.name,
+    schoolName: row.school.name,
+    academicYearName: row.academicYear.name,
+    academicTermName: row.academicTerm.name,
     pupilId: row.pupilId,
     pupilName: fullName(row.pupil),
     admissionNumber: row.pupil.admissionNumber,
@@ -310,8 +316,18 @@ export function mapReportBatch(row: {
   releasedByUserId: string | null
   createdAt: Date
   updatedAt: Date
+  canonicalKey?: string | null
+  canonicalBatchId?: string | null
+  supersededAt?: Date | null
+  supersededReason?: string | null
+  sourceFingerprint?: string | null
 }): ReportBatchRecord {
   return {
+    canonicalKey: row.canonicalKey ?? null,
+    canonicalBatchId: row.canonicalBatchId ?? null,
+    supersededAt: row.supersededAt ?? null,
+    supersededReason: row.supersededReason ?? null,
+    sourceFingerprint: row.sourceFingerprint ?? null,
     id: row.id,
     schoolId: row.schoolId,
     academicYearId: row.academicYearId,
@@ -342,6 +358,12 @@ export function mapReportBatch(row: {
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   }
+}
+
+function snapshotFingerprint(snapshot: unknown): string | null {
+  if (typeof snapshot !== 'object' || snapshot === null) return null
+  const value = (snapshot as Record<string, unknown>).fingerprint
+  return typeof value === 'string' && value.length > 0 ? value : null
 }
 
 function acceptedSubmissionsFromSnapshot(snapshot: unknown): number {
@@ -376,6 +398,9 @@ function mapVersion(
     releasedStorageKey: string | null
     releasedChecksum: string | null
     releasedByteSize: number | null
+    generationActorType?: string | null
+    generationActorName?: string | null
+    sourceFingerprint?: string | null
   },
   generatedByName: string | null,
 ): ReportVersionRecord {
@@ -391,7 +416,10 @@ function mapVersion(
     byteSize: row.byteSize,
     pageCount: row.pageCount,
     generatedAt: row.generatedAt,
-    generatedByName,
+    generatedByName:
+      generatedByName ?? row.generationActorName ?? null,
+    generationActorType: row.generationActorType ?? null,
+    generationActorName: row.generationActorName ?? null,
     snapshot: row.snapshot,
     storageKey: row.storageKey,
     releasedStorageKey: row.releasedStorageKey,
@@ -432,6 +460,9 @@ const collectionVersionSelect = {
   releasedStorageKey: true,
   releasedChecksum: true,
   releasedByteSize: true,
+  generationActorType: true,
+  generationActorName: true,
+  sourceFingerprint: true,
   generatedBy: {
     include: { user: { select: { firstName: true, lastName: true } } },
   },
@@ -1294,6 +1325,8 @@ export function createPrismaReportRepository(): ReportRepository {
           releaseStatus: input.releaseStatus ?? 'GENERATED',
           requestedByMembershipId: actor.membershipId,
           requestedPupilCount: input.requestedPupilCount,
+          canonicalKey: input.canonicalKey ?? null,
+          sourceFingerprint: input.sourceFingerprint ?? null,
           submittedAt: input.submittedAt ?? null,
           submittedByMembershipId: input.submittedByMembershipId ?? null,
         },
@@ -1357,6 +1390,8 @@ export function createPrismaReportRepository(): ReportRepository {
             releaseStatus: input.releaseStatus ?? 'GENERATED',
             requestedByMembershipId: actor.membershipId,
             requestedPupilCount: input.requestedPupilCount,
+            canonicalKey: input.canonicalKey ?? null,
+            sourceFingerprint: input.sourceFingerprint ?? null,
             submittedAt: input.submittedAt ?? null,
             submittedByMembershipId: input.submittedByMembershipId ?? null,
           },
@@ -1379,6 +1414,291 @@ export function createPrismaReportRepository(): ReportRepository {
 
         return mapReportBatch(row)
       })
+    },
+
+    async ensureCanonicalBatch(actor, input, auditContext) {
+      const prisma = getPrismaClient()
+      const canonicalKey = input.canonicalKey
+
+      return prisma.$transaction(async (tx) => {
+        const lockKey = `report-canonical:${canonicalKey}`
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`
+
+        const legacyScope =
+          input.scope === 'INDIVIDUAL'
+            ? []
+            : [
+                {
+                  canonicalKey: null,
+                  scope: input.scope,
+                  classId: input.classId ?? null,
+                },
+              ]
+        const rows = await tx.reportGenerationBatch.findMany({
+          where: {
+            schoolId: actor.schoolId,
+            academicYearId: input.academicYearId,
+            academicTermId: input.academicTermId,
+            OR: [
+              { canonicalKey },
+              ...legacyScope,
+              ...(input.preferredBatchId
+                ? [{ id: input.preferredBatchId, canonicalKey: null }]
+                : []),
+            ],
+          },
+          orderBy: { createdAt: 'asc' },
+        })
+
+        const score = (row: (typeof rows)[number]): number => {
+          if (row.canonicalKey === canonicalKey) return 1000
+          if (input.preferredBatchId && row.id === input.preferredBatchId) {
+            return 900
+          }
+          if (row.releaseStatus === 'RELEASED') return 500
+          if (row.status === 'COMPLETED') return 400
+          if (row.status === 'RUNNING') return 300
+          if (row.status === 'COMPLETED_WITH_FAILURES') return 200
+          if (row.status === 'PENDING') return 150
+          if (row.status === 'FAILED') return 100
+          return 0
+        }
+
+        const selectable = rows.filter((row) => row.status !== 'SUPERSEDED' || row.canonicalKey === canonicalKey)
+        selectable.sort((left, right) => {
+          const delta = score(right) - score(left)
+          if (delta !== 0) return delta
+          return left.createdAt.getTime() - right.createdAt.getTime()
+        })
+        const selected = selectable[0]
+
+        if (!selected) {
+          const row = await tx.reportGenerationBatch.create({
+            data: {
+              schoolId: actor.schoolId,
+              academicYearId: input.academicYearId,
+              academicTermId: input.academicTermId,
+              classId: input.classId,
+              scope: input.scope,
+              status: input.status ?? 'PENDING',
+              releaseStatus: input.releaseStatus ?? 'GENERATED',
+              requestedByMembershipId: actor.membershipId,
+              requestedPupilCount: input.requestedPupilCount,
+              canonicalKey,
+              sourceFingerprint: input.sourceFingerprint ?? null,
+              submittedAt: input.submittedAt ?? null,
+              submittedByMembershipId: input.submittedByMembershipId ?? null,
+            },
+          })
+
+          await audit(
+            tx,
+            actor.schoolId,
+            auditContext,
+            input.auditAction ?? 'REPORT_BATCH_REQUESTED',
+            'ReportGenerationBatch',
+            row.id,
+            {
+              scope: row.scope,
+              classId: row.classId,
+              requestedPupilCount: row.requestedPupilCount,
+              releaseStatus: row.releaseStatus,
+              canonicalKey,
+            },
+          )
+
+          return {
+            batch: mapReportBatch(row),
+            created: true,
+            supersededBatchIds: [],
+          }
+        }
+
+        const canonical = await tx.reportGenerationBatch.update({
+          where: { id: selected.id },
+          data: {
+            canonicalKey,
+            ...(input.sourceFingerprint === undefined
+              ? {}
+              : { sourceFingerprint: input.sourceFingerprint }),
+          },
+        })
+
+        const duplicates = rows.filter(
+          (row) => row.id !== selected.id && row.status !== 'SUPERSEDED',
+        )
+        const now = new Date()
+
+        for (const duplicate of duplicates) {
+          await tx.reportGenerationBatch.update({
+            where: { id: duplicate.id },
+            data: {
+              status: 'SUPERSEDED',
+              canonicalBatchId: selected.id,
+              supersededAt: now,
+              supersededReason: 'CONSOLIDATED_CANONICAL',
+            },
+          })
+        }
+
+        if (duplicates.length > 0) {
+          await audit(
+            tx,
+            actor.schoolId,
+            auditContext,
+            'REPORT_BATCH_CONSOLIDATED',
+            'ReportGenerationBatch',
+            selected.id,
+            {
+              canonicalKey,
+              supersededBatchIds: duplicates.map((row) => row.id),
+            },
+          )
+        }
+
+        return {
+          batch: mapReportBatch(canonical),
+          created: false,
+          supersededBatchIds: duplicates.map((row) => row.id),
+        }
+      })
+    },
+
+    async prepareCanonicalBatchRun(actor, batchId, input) {
+      const prisma = getPrismaClient()
+      return prisma.$transaction(async (tx) => {
+        // Serialise preparation with concurrent Generate/retry clicks. A
+        // process already RUNNING must never be reset to PENDING by a second
+        // caller that read the row before the first claim succeeded.
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`report-batch-prepare:${batchId}`}))`
+        const existing = await tx.reportGenerationBatch.findFirst({
+          where: { id: batchId, schoolId: actor.schoolId },
+        })
+        if (!existing) {
+          throw new HttpError(404, 'Report generation batch not found')
+        }
+        if (existing.status === 'SUPERSEDED') {
+          throw new HttpError(
+            409,
+            'This historical report batch was consolidated into the canonical batch.',
+            { canonicalBatchId: existing.canonicalBatchId },
+          )
+        }
+        if (existing.status === 'RUNNING') {
+          return mapReportBatch(existing)
+        }
+
+        await tx.reportGenerationFailure.updateMany({
+          where: {
+            schoolId: actor.schoolId,
+            batchId,
+            clearedAt: null,
+          },
+          data: { clearedAt: new Date() },
+        })
+
+        const row = await tx.reportGenerationBatch.update({
+          where: { id: batchId },
+          data: {
+            status: 'PENDING',
+            requestedPupilCount: input.requestedPupilCount,
+            generatedCount: 0,
+            skippedCount: 0,
+            failedCount: 0,
+            fatalError: null,
+            startedAt: null,
+            completedAt: null,
+          },
+        })
+        return mapReportBatch(row)
+      })
+    },
+
+    async listLatestVersionsForTerm(actor, academicTermId, pupilIds) {
+      const rows = await getPrismaClient().reportCard.findMany({
+        where: {
+          schoolId: actor.schoolId,
+          academicTermId,
+          ...(pupilIds ? { pupilId: { in: pupilIds } } : {}),
+        },
+        select: {
+          id: true,
+          pupilId: true,
+          versions: {
+            orderBy: { version: 'desc' },
+            take: 1,
+            select: {
+              version: true,
+              snapshot: true,
+              batchId: true,
+              storageKey: true,
+              checksum: true,
+              batch: { select: { releaseStatus: true } },
+            },
+          },
+        },
+      })
+
+      return rows
+        .filter((row) => row.versions.length > 0)
+        .map((row) => {
+          const version = row.versions[0]!
+          return {
+            reportCardId: row.id,
+            pupilId: row.pupilId,
+            version: version.version,
+            fingerprint: snapshotFingerprint(version.snapshot),
+            batchId: version.batchId,
+            releaseStatus:
+              (version.batch?.releaseStatus as ReportReleaseStatus | null) ??
+              null,
+            storageKey: version.storageKey,
+            checksum: version.checksum,
+          }
+        })
+    },
+
+    async listCanonicalCandidates(filter) {
+      const rows = await getPrismaClient().reportGenerationBatch.findMany({
+        where: {
+          ...(filter.schoolId ? { schoolId: filter.schoolId } : {}),
+          ...(filter.academicYearId
+            ? { academicYearId: filter.academicYearId }
+            : {}),
+          ...(filter.academicTermId
+            ? { academicTermId: filter.academicTermId }
+            : {}),
+        },
+        orderBy: [{ createdAt: 'asc' }],
+      })
+      return rows.map(mapReportBatch)
+    },
+
+    async countActiveRefreshTasks(batchId) {
+      const rows = await getPrismaClient().reportRefreshTask.findMany({
+        where: {
+          batchId,
+          OR: [
+            { status: { in: ['PENDING', 'QUEUED', 'RUNNING'] } },
+            {
+              status: 'FAILED',
+              lastError: { startsWith: 'AWAITING_ACCEPTANCE' },
+            },
+          ],
+        },
+        select: { status: true, lastError: true },
+      })
+      return {
+        pending: rows.filter(
+          (row) => row.status === 'PENDING' || row.status === 'QUEUED',
+        ).length,
+        processing: rows.filter((row) => row.status === 'RUNNING').length,
+        awaitingAcceptance: rows.filter(
+          (row) =>
+            row.status === 'FAILED' &&
+            (row.lastError ?? '').startsWith('AWAITING_ACCEPTANCE'),
+        ).length,
+      }
     },
 
     async markBatchRunning(actor, batchId, requestedPupilCount) {
@@ -1681,7 +2001,10 @@ export function createPrismaReportRepository(): ReportRepository {
       const rows = await getPrismaClient().reportGenerationBatch.findMany({
         where: {
           status: 'RUNNING',
-          releaseStatus: { notIn: ['RELEASED', 'ON_HOLD', 'RETURNED'] },
+          OR: [
+            { releaseStatus: { notIn: ['RELEASED', 'ON_HOLD', 'RETURNED'] } },
+            { releaseStatus: 'RELEASED', canonicalKey: { not: null } },
+          ],
         },
         orderBy: { updatedAt: 'asc' },
         take: Math.max(1, limit),
@@ -1752,6 +2075,7 @@ export function createPrismaReportRepository(): ReportRepository {
           classId: version.reportCard.classId,
           version: version.version,
           generatedAt: version.generatedAt,
+          fingerprint: snapshotFingerprint(version.snapshot),
           acceptedResultCount: acceptedSubmissionsFromSnapshot(
             version.snapshot,
           ),
@@ -1892,18 +2216,69 @@ export function createPrismaReportRepository(): ReportRepository {
         const lockKey = `report-version:${actor.schoolId}:${input.batchId}:${input.pupilId}`
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`
 
-        if (!input.allowNewVersion) {
-          const existing = await tx.reportCardVersion.findFirst({
-            where: {
-              schoolId: actor.schoolId,
-              batchId: input.batchId,
-              reportCard: { pupilId: input.pupilId },
-            },
-            include: versionGeneratorInclude,
-          })
+        // Historical duplicate rows consolidated into a canonical process are
+        // immutable: never write a new version into a SUPERSEDED batch.
+        const batch = await tx.reportGenerationBatch.findFirst({
+          where: { id: input.batchId, schoolId: actor.schoolId },
+          select: { status: true, canonicalBatchId: true },
+        })
+        if (batch?.status === 'SUPERSEDED') {
+          throw new HttpError(
+            409,
+            'This historical report batch was consolidated into the canonical batch.',
+            { canonicalBatchId: batch.canonicalBatchId },
+          )
+        }
 
-          if (existing) {
+        const incomingFingerprint = snapshotFingerprint(input.snapshot)
+        const existing = await tx.reportCardVersion.findFirst({
+          where: {
+            schoolId: actor.schoolId,
+            batchId: input.batchId,
+            reportCard: { pupilId: input.pupilId },
+          },
+          orderBy: { version: 'desc' },
+          include: versionGeneratorInclude,
+        })
+
+        if (existing) {
+          const existingFingerprint = snapshotFingerprint(existing.snapshot)
+          // Deterministic version rule: identical rendered content (even on a
+          // retry or a repeated canonical run) reuses the valid existing PDF.
+          // A genuinely changed snapshot or an authorised released refresh
+          // creates exactly one new immutable version.
+          if (
+            existingFingerprint === null ||
+            incomingFingerprint === null ||
+            existingFingerprint === incomingFingerprint
+          ) {
             return mapVersion(existing, generatorName(existing))
+          }
+        }
+
+        const generationActorType =
+          actor.role === 'PLATFORM_SUPER_ADMIN'
+            ? auditContext.actorUserId
+              ? 'PLATFORM_SUPER_ADMIN'
+              : 'AUTOMATIC_WORKER'
+            : 'SCHOOL_STAFF'
+        let generationActorName: string | null =
+          generationActorType === 'AUTOMATIC_WORKER'
+            ? 'Automatic report worker'
+            : generationActorType === 'PLATFORM_SUPER_ADMIN'
+              ? 'Platform Super Admin'
+              : null
+        if (
+          generationActorType === 'PLATFORM_SUPER_ADMIN' &&
+          auditContext.actorUserId
+        ) {
+          const user = await tx.user.findUnique({
+            where: { id: auditContext.actorUserId },
+            select: { firstName: true, lastName: true },
+          })
+          if (user) {
+            const name = `${user.firstName} ${user.lastName}`.trim()
+            if (name.length > 0) generationActorName = name
           }
         }
 
@@ -1946,6 +2321,9 @@ export function createPrismaReportRepository(): ReportRepository {
             byteSize: input.byteSize,
             pageCount: input.pageCount,
             generatedByMembershipId: actor.membershipId,
+            generationActorType,
+            generationActorName,
+            sourceFingerprint: incomingFingerprint,
             releasedStorageKey: input.releasedArtifact?.storageKey ?? null,
             releasedChecksum: input.releasedArtifact?.checksum ?? null,
             releasedByteSize: input.releasedArtifact?.byteSize ?? null,
@@ -2008,6 +2386,9 @@ export function createPrismaReportRepository(): ReportRepository {
         where,
         include: {
           class: { select: { name: true } },
+          school: { select: { name: true } },
+          academicYear: { select: { name: true } },
+          academicTerm: { select: { name: true } },
           pupil: {
             select: {
               firstName: true,
@@ -2033,6 +2414,9 @@ export function createPrismaReportRepository(): ReportRepository {
           academicTermId: row.academicTermId,
           classId: row.classId,
           className: row.class.name,
+          schoolName: row.school.name,
+          academicYearName: row.academicYear.name,
+          academicTermName: row.academicTerm.name,
           pupilId: row.pupilId,
           pupilName: fullName(row.pupil),
           admissionNumber: row.pupil.admissionNumber,
@@ -2068,6 +2452,9 @@ export function createPrismaReportRepository(): ReportRepository {
         createdAt: true,
         updatedAt: true,
         class: { select: { name: true } },
+        school: { select: { name: true } },
+        academicYear: { select: { name: true } },
+        academicTerm: { select: { name: true } },
         pupil: {
           select: {
             firstName: true,
@@ -2125,6 +2512,9 @@ export function createPrismaReportRepository(): ReportRepository {
         where: { id: reportCardId, schoolId: actor.schoolId },
         include: {
           class: { select: { name: true } },
+          school: { select: { name: true } },
+          academicYear: { select: { name: true } },
+          academicTerm: { select: { name: true } },
           pupil: {
             select: {
               firstName: true,
@@ -2163,6 +2553,9 @@ export function createPrismaReportRepository(): ReportRepository {
           academicTermId: row.academicTermId,
           classId: row.classId,
           className: row.class.name,
+          schoolName: row.school.name,
+          academicYearName: row.academicYear.name,
+          academicTermName: row.academicTerm.name,
           pupilId: row.pupilId,
           pupilName: fullName(row.pupil),
           admissionNumber: row.pupil.admissionNumber,
@@ -2184,6 +2577,9 @@ export function createPrismaReportRepository(): ReportRepository {
         where: { id: reportCardId, schoolId: actor.schoolId },
         include: {
           class: { select: { name: true } },
+          school: { select: { name: true } },
+          academicYear: { select: { name: true } },
+          academicTerm: { select: { name: true } },
           pupil: {
             select: {
               firstName: true,
@@ -2218,6 +2614,9 @@ export function createPrismaReportRepository(): ReportRepository {
           academicTermId: card.academicTermId,
           classId: card.classId,
           className: card.class.name,
+          schoolName: card.school.name,
+          academicYearName: card.academicYear.name,
+          academicTermName: card.academicTerm.name,
           pupilId: card.pupilId,
           pupilName: fullName(card.pupil),
           admissionNumber: card.pupil.admissionNumber,
@@ -2229,6 +2628,75 @@ export function createPrismaReportRepository(): ReportRepository {
         version: mapVersion(row, generatorName(row)),
         storageKey: row.storageKey,
       }
+    },
+
+    async getVersionsForCards(actor, refs) {
+      if (refs.length === 0) {
+        return []
+      }
+
+      const requested = new Map(
+        refs.map((ref) => [`${ref.reportCardId}:${ref.version}`, ref]),
+      )
+      const rows = await getPrismaClient().reportCardVersion.findMany({
+        where: {
+          schoolId: actor.schoolId,
+          OR: refs.map((ref) => ({
+            reportCardId: ref.reportCardId,
+            version: ref.version,
+          })),
+        },
+        include: {
+          ...versionGeneratorInclude,
+          reportCard: {
+            include: {
+              class: { select: { name: true } },
+              school: { select: { name: true } },
+              academicYear: { select: { name: true } },
+              academicTerm: { select: { name: true } },
+              pupil: {
+                select: {
+                  firstName: true,
+                  lastName: true,
+                  otherNames: true,
+                  admissionNumber: true,
+                },
+              },
+            },
+          },
+        },
+      })
+      const found = new Map(
+        rows.map((row) => [
+          `${row.reportCardId}:${row.version}`,
+          {
+            card: {
+              id: row.reportCard.id,
+              schoolId: row.reportCard.schoolId,
+              academicYearId: row.reportCard.academicYearId,
+              academicTermId: row.reportCard.academicTermId,
+              classId: row.reportCard.classId,
+              className: row.reportCard.class.name,
+              schoolName: row.reportCard.school.name,
+              academicYearName: row.reportCard.academicYear.name,
+              academicTermName: row.reportCard.academicTerm.name,
+              pupilId: row.reportCard.pupilId,
+              pupilName: fullName(row.reportCard.pupil),
+              admissionNumber: row.reportCard.pupil.admissionNumber,
+              currentVersion: row.reportCard.currentVersion,
+              versionCount: row.reportCard.currentVersion,
+              createdAt: row.reportCard.createdAt,
+              updatedAt: row.reportCard.updatedAt,
+            },
+            version: mapVersion(row, generatorName(row)),
+            storageKey: row.storageKey,
+          },
+        ]),
+      )
+
+      return [...requested.keys()]
+        .map((key) => found.get(key))
+        .filter((item): item is NonNullable<typeof item> => item !== undefined)
     },
 
     async listBatches(actor, filter) {
@@ -2312,6 +2780,7 @@ export function createPrismaReportRepository(): ReportRepository {
           classId: version.reportCard.classId,
           version: version.version,
           generatedAt: version.generatedAt,
+          fingerprint: snapshotFingerprint(version.snapshot),
           acceptedResultCount: acceptedSubmissionsFromSnapshot(
             version.snapshot,
           ),
@@ -2340,7 +2809,7 @@ export function createPrismaReportRepository(): ReportRepository {
           : {}),
         ...(filter.batchStatuses && filter.batchStatuses.length > 0
           ? { status: { in: filter.batchStatuses } }
-          : {}),
+          : { status: { not: 'SUPERSEDED' } }),
       }
       const where: Prisma.ReportGenerationFailureWhereInput = {
         clearedAt: null,

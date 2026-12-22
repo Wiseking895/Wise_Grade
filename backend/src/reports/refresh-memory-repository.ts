@@ -125,7 +125,9 @@ export function createMemoryReportRefreshTaskRepository(
         if (
           task.reportCardId === input.reportCardId &&
           task.dedupeKey !== input.keepDedupeKey &&
-          ['PENDING', 'QUEUED', 'RUNNING'].includes(task.status)
+          (['PENDING', 'QUEUED', 'RUNNING'].includes(task.status) ||
+            (task.status === 'FAILED' &&
+              (task.lastError ?? '').startsWith('AWAITING_ACCEPTANCE')))
         ) {
           task.status = 'SUPERSEDED'
           task.completedAt = input.now

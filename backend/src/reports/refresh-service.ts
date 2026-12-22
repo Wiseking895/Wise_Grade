@@ -4,6 +4,7 @@ import { sha256 } from '../storage/storage.js'
 import type { ReportRefreshTaskRepository } from './refresh-repository.js'
 import type { ReportCardRecord, ReportVersionRecord } from './repository.js'
 import type { ReportService } from './service.js'
+import { ReportSourceChangedError } from './service.js'
 import type { ReportSnapshot } from './snapshot.js'
 
 export interface ReportRefreshTrigger {
@@ -332,6 +333,27 @@ export class ReportRefreshService {
           const storedAccepted =
             latest.snapshot.source?.acceptedSubmissions ?? 0
           const liveAccepted = live.snapshot.source?.acceptedSubmissions ?? 0
+          let taskBatchId = latest.version.batchId
+          if (
+            taskBatchId &&
+            typeof this.reports.resolveRefreshBatchId === 'function'
+          ) {
+            try {
+              taskBatchId = await this.reports.resolveRefreshBatchId(
+                trigger.schoolId,
+                {
+                  batchId: taskBatchId,
+                  academicYearId: group.academicYearId,
+                  academicTermId: group.academicTermId,
+                  classId: group.classId,
+                  pupilId: card.pupilId,
+                },
+              )
+            } catch {
+              // Keep the original batch link if canonical adoption is
+              // temporarily unavailable; processing retries resolution.
+            }
+          }
 
           if (liveAccepted < storedAccepted) {
             // A newer result is awaiting School Admin acceptance or an
@@ -349,7 +371,7 @@ export class ReportRefreshService {
               classId: group.classId,
               pupilId: card.pupilId,
               reportCardId: card.id,
-              batchId: latest.version.batchId,
+              batchId: taskBatchId,
               reason: reason.slice(0, 200),
               dedupeKey,
               sourceFingerprint: sha256(Buffer.from(live.fingerprint)),
@@ -376,7 +398,7 @@ export class ReportRefreshService {
             classId: group.classId,
             pupilId: card.pupilId,
             reportCardId: card.id,
-            batchId: latest.version.batchId,
+            batchId: taskBatchId,
             reason: reason.slice(0, 200),
             dedupeKey,
             sourceFingerprint: sha256(Buffer.from(live.fingerprint)),
@@ -598,7 +620,7 @@ export class ReportRefreshService {
         }
       }
 
-      const batchId =
+      let batchId =
         (refreshedLatest ?? latest).version.batchId ?? task.batchId
 
       if (!batchId) {
@@ -608,6 +630,16 @@ export class ReportRefreshService {
           completedAt: now,
         })
         return 'tasksFailed'
+      }
+
+      if (typeof this.reports.resolveRefreshBatchId === 'function') {
+        batchId = await this.reports.resolveRefreshBatchId(task.schoolId, {
+          batchId,
+          academicYearId: latest.card.academicYearId,
+          academicTermId: latest.card.academicTermId,
+          classId: latest.card.classId,
+          pupilId: latest.card.pupilId,
+        })
       }
 
       const saved: ReportVersionRecord =
@@ -629,6 +661,19 @@ export class ReportRefreshService {
       })
       return 'tasksCompleted'
     } catch (error) {
+      if (error instanceof ReportSourceChangedError) {
+        // Source data changed while rendering. Never mark the stale PDF
+        // current: requeue the task against fresh source data and reset the
+        // attempt budget so a burst of edits cannot exhaust it.
+        await this.tasks.update(task.id, {
+          status: 'PENDING',
+          attempts: 0,
+          lastError: null,
+          startedAt: null,
+          completedAt: null,
+        })
+        return 'tasksSuperseded'
+      }
       const message = errorMessage(error)
       const awaiting = message.startsWith('AWAITING_ACCEPTANCE')
       await this.tasks.update(task.id, {

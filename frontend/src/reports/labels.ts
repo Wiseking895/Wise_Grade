@@ -15,6 +15,7 @@ export const BATCH_STATUS_LABELS: Record<ReportBatchStatus, string> = {
   COMPLETED: 'Completed',
   COMPLETED_WITH_FAILURES: 'Completed with failures',
   FAILED: 'Failed',
+  SUPERSEDED: 'Superseded',
 }
 
 export const PROGRESS_STATUS_LABELS: Record<ReportProgressStatus, string> = {
@@ -23,6 +24,98 @@ export const PROGRESS_STATUS_LABELS: Record<ReportProgressStatus, string> = {
   COMPLETED: 'Completed',
   PARTIALLY_FAILED: 'Partially failed',
   FAILED: 'Failed',
+  SUPERSEDED: 'Superseded',
+}
+
+export const OVERALL_STATUS_LABELS: Record<string, string> = {
+  CURRENT: 'Current',
+  OUTDATED: 'Outdated',
+  REFRESHING: 'Refreshing',
+  AWAITING_ACCEPTANCE: 'Awaiting acceptance',
+  PENDING: 'Pending',
+  RUNNING: 'Processing',
+  FAILED: 'Failed',
+  PARTIALLY_FAILED: 'Partially failed',
+  SUPERSEDED: 'Superseded',
+}
+
+export const ACADEMIC_REVIEW_STATUS_LABELS: Record<string, string> = {
+  AWAITING_ACCEPTANCE: 'Awaiting acceptance',
+  ACCEPTED: 'Accepted',
+  PENDING_REVIEW: 'Pending review',
+}
+
+export function overallStatusLabel(status: string | null | undefined): string {
+  if (!status) return 'Unknown'
+  return OVERALL_STATUS_LABELS[status] ?? status
+}
+
+export function overallStatusTone(
+  status: string | null | undefined,
+): 'neutral' | 'success' | 'warning' | 'info' {
+  switch (status) {
+    case 'CURRENT':
+      return 'success'
+    case 'OUTDATED':
+    case 'AWAITING_ACCEPTANCE':
+    case 'FAILED':
+    case 'PARTIALLY_FAILED':
+      return 'warning'
+    case 'REFRESHING':
+    case 'PENDING':
+    case 'RUNNING':
+      return 'info'
+    default:
+      return 'neutral'
+  }
+}
+
+export function academicReviewStatusLabel(
+  status: string | null | undefined,
+): string {
+  if (!status) return 'Pending review'
+  return ACADEMIC_REVIEW_STATUS_LABELS[status] ?? status
+}
+
+export function academicReviewStatusTone(
+  status: string | null | undefined,
+): 'neutral' | 'success' | 'warning' | 'info' {
+  switch (status) {
+    case 'ACCEPTED':
+      return 'success'
+    case 'AWAITING_ACCEPTANCE':
+    case 'PENDING_REVIEW':
+      return 'warning'
+    default:
+      return 'neutral'
+  }
+}
+
+/**
+ * Accurate version attribution: named school staff, the automatic worker, the
+ * platform super administrator, or a legacy record that predates attribution.
+ */
+export function versionAttributionLabel(version: {
+  generatedByName?: string | null
+  generationActorType?: string | null
+  generationActorName?: string | null
+}): string {
+  const named = version.generatedByName?.trim()
+  if (named) return named
+
+  const actorName = version.generationActorName?.trim()
+  if (actorName) return actorName
+
+  switch (version.generationActorType) {
+    case 'AUTOMATIC_WORKER':
+      return 'Automatic report worker'
+    case 'PLATFORM_SUPER_ADMIN':
+      return 'Platform Super Admin'
+    case 'SCHOOL_STAFF':
+      return 'School staff'
+    default:
+      return 'Legacy generation record'
+  }
 }
 
 export function progressTone(

@@ -226,6 +226,29 @@ const envSchema = z
       .min(1)
       .max(50)
       .default(3),
+    /**
+     * Durable printer archive worker tuning. Concurrency is bounded by the
+     * production database pool (DATABASE_POOL_MAX=5) and Vercel function
+     * limits; waves keep collection/verification parallel without stampeding.
+     */
+    ARCHIVE_WORKER_CONCURRENCY: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(8)
+      .default(4),
+    ARCHIVE_WORKER_LEASE_TTL_MS: z.coerce
+      .number()
+      .int()
+      .min(10000)
+      .max(900000)
+      .default(180000),
+    ARCHIVE_WORKER_MAX_ENTRIES_PER_RUN: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(1000)
+      .default(200),
     R2_ACCOUNT_ID: z.string().min(1).optional(),
     R2_ACCESS_KEY_ID: z.string().min(1).optional(),
     R2_SECRET_ACCESS_KEY: z.string().min(1).optional(),

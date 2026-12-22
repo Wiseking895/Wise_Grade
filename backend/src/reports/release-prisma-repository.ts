@@ -5,6 +5,7 @@ import { mapReportBatch } from './prisma-repository.js'
 import type {
   PlatformReportSchoolScope,
   ReportReleaseBatchRecord,
+  ReportReleaseEligibleClass,
   ReportReleaseInvoiceRecord,
   ReportReleaseOverview,
   ReportReleasePreviewRecord,
@@ -89,6 +90,9 @@ const batchInclude = {
   releasedBy: { select: { firstName: true, lastName: true } },
   versions: {
     include: {
+      generatedBy: {
+        include: { user: { select: { firstName: true, lastName: true } } },
+      },
       reportCard: {
         select: {
           schoolId: true,
@@ -96,6 +100,7 @@ const batchInclude = {
           academicYearId: true,
           academicTermId: true,
           classId: true,
+          class: { select: { name: true } },
           pupil: {
             select: {
               firstName: true,
@@ -161,6 +166,10 @@ function mapVersion(row: BatchRow['versions'][number]): ReportReleaseVersionReco
     academicTermId: row.reportCard.academicTermId,
     classId: row.reportCard.classId,
     snapshot: row.snapshot,
+    generatedByName:
+      membershipName(row.generatedBy) ?? row.generationActorName ?? null,
+    generationActorType: row.generationActorType ?? null,
+    generationActorName: row.generationActorName ?? null,
   }
 }
 
@@ -219,6 +228,9 @@ async function progressMetadata(
   processingCount: number
   totalEligible: number | null
   lastProgressUpdate: Date | null
+  refreshPending: number
+  refreshProcessing: number
+  refreshAwaitingAcceptance: number
 }> {
   const audit = await prisma.auditLog.findFirst({
     where: {
@@ -250,11 +262,96 @@ async function progressMetadata(
       ? Math.max(0, Math.floor(metadata.totalEligible))
       : null
 
+  const refreshTasks = await prisma.reportRefreshTask.findMany({
+    where: {
+      batchId: row.id,
+      OR: [
+        { status: { in: ['PENDING', 'QUEUED', 'RUNNING'] } },
+        {
+          status: 'FAILED',
+          lastError: { startsWith: 'AWAITING_ACCEPTANCE' },
+        },
+      ],
+    },
+    select: { status: true, lastError: true },
+  })
+
   return {
     processingCount: processing,
     totalEligible,
     lastProgressUpdate: audit?.createdAt ?? row.updatedAt,
+    refreshPending: refreshTasks.filter(
+      (task) => task.status === 'PENDING' || task.status === 'QUEUED',
+    ).length,
+    refreshProcessing: refreshTasks.filter(
+      (task) => task.status === 'RUNNING',
+    ).length,
+    refreshAwaitingAcceptance: refreshTasks.filter(
+      (task) =>
+        task.status === 'FAILED' &&
+        (task.lastError ?? '').startsWith('AWAITING_ACCEPTANCE'),
+    ).length,
   }
+}
+
+async function eligibleClassesFor(
+  prisma: Tx | ReturnType<typeof getPrismaClient>,
+  row: BatchRow,
+): Promise<ReportReleaseEligibleClass[]> {
+  const classes = new Map<string, string>()
+
+  // Explicit class scope always describes exactly that class.
+  if (row.classId) {
+    classes.set(
+      row.classId,
+      row.class?.name ??
+        row.versions.find(
+          (version) => version.reportCard.classId === row.classId,
+        )?.reportCard.class.name ??
+        'Class',
+    )
+    return [...classes.entries()].map(([classId, className]) => ({
+      classId,
+      className,
+    }))
+  }
+
+  // Term scope: every class with active enrollment in the academic year.
+  const enrolled = await prisma.schoolClass.findMany({
+    where: {
+      schoolId: row.schoolId,
+      isArchived: false,
+      enrollments: {
+        some: { academicYearId: row.academicYearId, status: 'ACTIVE' },
+      },
+    },
+    select: { id: true, name: true },
+    orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+  })
+
+  for (const item of enrolled) {
+    classes.set(item.id, item.name)
+  }
+
+  // Preserve classes referenced by stored versions/failures even if their
+  // enrollment changed after generation.
+  for (const version of row.versions) {
+    if (!classes.has(version.reportCard.classId)) {
+      classes.set(
+        version.reportCard.classId,
+        version.reportCard.class.name,
+      )
+    }
+  }
+  for (const failure of row.failures) {
+    if (failure.classId && !classes.has(failure.classId)) {
+      classes.set(failure.classId, failure.class?.name ?? 'Class')
+    }
+  }
+
+  return [...classes.entries()]
+    .map(([classId, className]) => ({ classId, className }))
+    .sort((left, right) => left.className.localeCompare(right.className))
 }
 
 async function mapBatchRow(
@@ -273,6 +370,7 @@ async function mapBatchRow(
     academicTermSchoolId: row.academicTerm.schoolId,
     academicTermYearId: row.academicTerm.academicYearId,
     className: row.class?.name ?? null,
+    eligibleClasses: await eligibleClassesFor(prisma, row),
     requestedByName: membershipName(row.requestedBy),
     submittedByName: membershipName(row.submittedBy),
     reviewedByName: personName(row.reviewedBy),
@@ -304,6 +402,9 @@ async function mapBatchRow(
       ? {}
       : { totalEligible: progress.totalEligible }),
     lastProgressUpdate: progress.lastProgressUpdate,
+    refreshPending: progress.refreshPending,
+    refreshProcessing: progress.refreshProcessing,
+    refreshAwaitingAcceptance: progress.refreshAwaitingAcceptance,
   }
 }
 
@@ -410,6 +511,7 @@ export function createPrismaReportReleaseRepository(): ReportReleaseRepository {
       const rows = await prisma.reportGenerationBatch.findMany({
         where: {
           schoolId: actor.schoolId,
+          status: { not: 'SUPERSEDED' },
           ...(filter.academicTermId
             ? { academicTermId: filter.academicTermId }
             : {}),
@@ -434,6 +536,9 @@ export function createPrismaReportReleaseRepository(): ReportReleaseRepository {
     async listPlatformBatches(filter) {
       const prisma = getPrismaClient()
       const where: Prisma.ReportGenerationBatchWhereInput = {
+        ...(filter.history
+          ? { status: 'SUPERSEDED' }
+          : { status: { not: 'SUPERSEDED' } }),
         ...(filter.schoolId ? { schoolId: filter.schoolId } : {}),
         ...(filter.academicYearId
           ? { academicYearId: filter.academicYearId }
@@ -485,25 +590,31 @@ export function createPrismaReportReleaseRepository(): ReportReleaseRepository {
         onHold,
       ] = await Promise.all([
         prisma.reportGenerationBatch.count({
-          where: { status: { in: ['COMPLETED', 'COMPLETED_WITH_FAILURES'] } },
+          where: {
+            status: { in: ['COMPLETED', 'COMPLETED_WITH_FAILURES'] },
+            NOT: { status: 'SUPERSEDED' },
+          },
         }),
         prisma.reportGenerationBatch.count({
-          where: { releaseStatus: 'GENERATED' },
+          where: { releaseStatus: 'GENERATED', status: { not: 'SUPERSEDED' } },
         }),
         prisma.reportGenerationBatch.count({
-          where: { releaseStatus: 'PENDING_PLATFORM_REVIEW' },
+          where: {
+            releaseStatus: 'PENDING_PLATFORM_REVIEW',
+            status: { not: 'SUPERSEDED' },
+          },
         }),
         prisma.reportGenerationBatch.count({
-          where: { releaseStatus: 'RETURNED' },
+          where: { releaseStatus: 'RETURNED', status: { not: 'SUPERSEDED' } },
         }),
         prisma.reportGenerationBatch.count({
-          where: { releaseStatus: 'APPROVED' },
+          where: { releaseStatus: 'APPROVED', status: { not: 'SUPERSEDED' } },
         }),
         prisma.reportGenerationBatch.count({
-          where: { releaseStatus: 'RELEASED' },
+          where: { releaseStatus: 'RELEASED', status: { not: 'SUPERSEDED' } },
         }),
         prisma.reportGenerationBatch.count({
-          where: { releaseStatus: 'ON_HOLD' },
+          where: { releaseStatus: 'ON_HOLD', status: { not: 'SUPERSEDED' } },
         }),
       ])
 

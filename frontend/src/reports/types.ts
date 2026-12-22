@@ -12,6 +12,7 @@ export type ReportBatchStatus =
   | 'COMPLETED'
   | 'COMPLETED_WITH_FAILURES'
   | 'FAILED'
+  | 'SUPERSEDED'
 export type GenerationOutcome = 'GENERATED' | 'SKIPPED' | 'FAILED'
 export type ReportProgressStatus =
   | 'PENDING'
@@ -19,6 +20,28 @@ export type ReportProgressStatus =
   | 'COMPLETED'
   | 'PARTIALLY_FAILED'
   | 'FAILED'
+  | 'SUPERSEDED'
+
+export type ReportOverallStatus =
+  | 'CURRENT'
+  | 'OUTDATED'
+  | 'REFRESHING'
+  | 'AWAITING_ACCEPTANCE'
+  | 'PENDING'
+  | 'RUNNING'
+  | 'FAILED'
+  | 'PARTIALLY_FAILED'
+  | 'SUPERSEDED'
+
+export type ReportAcademicReviewStatus =
+  | 'AWAITING_ACCEPTANCE'
+  | 'ACCEPTED'
+  | 'PENDING_REVIEW'
+
+export interface ReportReleaseEligibleClass {
+  classId: string
+  className: string
+}
 
 export interface ReportReleaseProgress {
   status: ReportProgressStatus
@@ -28,7 +51,15 @@ export interface ReportReleaseProgress {
   remaining: number
   failed: number
   skipped: number
+  /** Completion of processing attempts (generated + skipped + failed). */
   percentage: number
+  /** Same processing completion, named explicitly for the dashboard. */
+  processingPercentage?: number
+  /** Current valid outputs only (generated + reused skipped); never failures. */
+  successful?: number
+  successPercentage?: number
+  awaitingAcceptance?: number
+  outdated?: number
   lastProgressUpdate: string | null
 }
 export type ReportReleaseStatus =
@@ -271,6 +302,8 @@ export interface ReportVersion {
   pageCount: number
   generatedAt: string
   generatedByName: string | null
+  generationActorType?: string | null
+  generationActorName?: string | null
 }
 
 export interface ReportCardDetail {
@@ -412,8 +445,13 @@ export interface ReportReleaseBatchSummary {
   academicTermName: string
   classId: string | null
   className: string | null
+  /** Classes covered by the canonical process (all eligible classes for term scope). */
+  eligibleClasses?: ReportReleaseEligibleClass[]
   scope: ReportGenerationScope
   generationStatus: ReportBatchStatus
+  /** Coherent dashboard status across generation, refresh and acceptance. */
+  overallStatus?: ReportOverallStatus | string
+  academicReviewStatus?: ReportAcademicReviewStatus | string
   progress: ReportReleaseProgress
   requestedPupilCount: number
   generatedCount: number
@@ -439,6 +477,10 @@ export interface ReportReleaseBatchSummary {
   eligibility: ReportReleaseEligibility
   createdAt: string
   completedAt: string | null
+  canonicalKey?: string | null
+  canonicalBatchId?: string | null
+  supersededAt?: string | null
+  supersededReason?: string | null
 }
 
 export interface ReportReleaseVersionSummary {
@@ -450,6 +492,9 @@ export interface ReportReleaseVersionSummary {
   version: number
   generatedAt: string
   releaseStatus: ReportReleaseStatus
+  generatedByName?: string | null
+  generationActorType?: string | null
+  generationActorName?: string | null
 }
 
 export interface ReportReleaseFailureSummary {
@@ -526,6 +571,21 @@ export interface PlatformReportBatchFilter {
   status?: ReportReleaseStatus
   submittedFrom?: string
   submittedTo?: string
+  /** Load consolidated historical rows instead of active canonical work. */
+  history?: boolean
+}
+
+export interface CanonicalReconciliationResult {
+  reconciliation: {
+    dryRun: boolean
+    groups: Array<{
+      canonicalKey: string
+      batchIds: string[]
+      canonicalBatchId: string | null
+      supersededBatchIds: string[]
+    }>
+    skippedIndividualBatchIds: string[]
+  }
 }
 
 // ---------------------------------------------------------------------------

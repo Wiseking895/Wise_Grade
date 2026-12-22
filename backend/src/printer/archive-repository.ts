@@ -39,6 +39,39 @@ export interface PrinterArchiveManifestEntry {
   localSize: number
   /** Private R2 key of the stored ZIP segment or raw PDF, null until processed. */
   segmentKey: string | null
+  /**
+   * SHA-256 of the stored segment bytes, recorded once the segment is stored.
+   * Optional for jobs created before verification checkpoints were added.
+   */
+  segmentChecksum?: string | null
+}
+
+/**
+ * Durable progress/checkpoint metadata persisted inside the existing manifest
+ * JSON column so worker progress survives serverless restarts without a schema
+ * migration.
+ */
+export interface PrinterArchiveProgressState {
+  /** Machine-readable construction phase, e.g. COLLECTING | PACKAGING | VERIFYING | READY. */
+  phase?: string
+  /** Human-readable current stage persisted alongside the phase. */
+  currentStage?: string
+  /** Number of report entries whose segments have been collected. */
+  collectedEntries?: number
+  /** Number of output entries verified during final archive verification. */
+  verifiedEntries?: number
+  /** Total verified output-entry bytes (excluding the central directory). */
+  verifiedBytes?: number
+  /** Deterministic running SHA-256 verification chain digest. */
+  verificationChain?: string | null
+  /** SHA-256 of the stored ZIP central directory. */
+  centralChecksum?: string | null
+  /** Byte length of the stored ZIP central directory. */
+  centralByteSize?: number
+  /** True after the stored central directory bytes were re-read and verified. */
+  centralVerified?: boolean
+  /** ISO timestamp of the last persisted progress/checkpoint update. */
+  lastProgressAt?: string | null
 }
 
 export interface PrinterArchiveManifestExclusion {
@@ -59,6 +92,7 @@ export interface PrinterArchiveManifest {
   entries: PrinterArchiveManifestEntry[]
   excluded: PrinterArchiveManifestExclusion[]
   assembly?: PrinterArchiveAssemblyState
+  progress?: PrinterArchiveProgressState
 }
 
 export interface PrinterArchiveJobRecord {
@@ -205,6 +239,27 @@ export interface PrinterArchiveRepository {
 
   update(
     jobId: string,
+    patch: PrinterArchiveJobPatch,
+  ): Promise<PrinterArchiveJobRecord | null>
+
+  /**
+   * Extends the lease for the current worker owner. Returns null when the job
+   * is missing, owned by someone else, terminal, or the lease has already
+   * expired. Never revives an expired lease.
+   */
+  renewLease(
+    jobId: string,
+    input: { owner: string; leaseUntil: Date; now: Date },
+  ): Promise<PrinterArchiveJobRecord | null>
+
+  /**
+   * Lease-fenced patch: applies only while `owner` still holds a non-expired
+   * lease on a runnable job. Returns null when the lease was lost; callers
+   * must never overwrite a job after a lost lease.
+   */
+  updateOwned(
+    jobId: string,
+    input: { owner: string; now: Date },
     patch: PrinterArchiveJobPatch,
   ): Promise<PrinterArchiveJobRecord | null>
 

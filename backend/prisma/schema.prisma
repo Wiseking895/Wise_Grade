@@ -1337,6 +1337,7 @@ enum ReportBatchStatus {
   COMPLETED
   COMPLETED_WITH_FAILURES
   FAILED
+  SUPERSEDED
 }
 
 /// Phase 6B release authority. Generation and release are deliberately separate:
@@ -1463,6 +1464,17 @@ model ReportGenerationBatch {
   scope  ReportGenerationScope
   status ReportBatchStatus     @default(PENDING)
 
+  /// Stable per-school/year/term/scope identity. Unique in PostgreSQL so
+  /// concurrent Generate/request/refresh paths converge on one canonical row.
+  canonicalKey String? @unique @db.VarChar(320)
+  /// Set on historical duplicate rows consolidated into the canonical row.
+  /// Versions, failures and audit rows are never deleted.
+  canonicalBatchId   String?   @db.Uuid
+  supersededAt       DateTime?
+  supersededReason   String?   @db.VarChar(200)
+  /// Last durable source snapshot fingerprint acknowledged for this process.
+  sourceFingerprint  String?   @db.VarChar(64)
+
   requestedByMembershipId String? @db.Uuid
 
   requestedPupilCount Int @default(0)
@@ -1502,12 +1514,16 @@ model ReportGenerationBatch {
   reviewedBy   User?             @relation("ReportBatchReviewedBy", fields: [reviewedByUserId], references: [id], onDelete: SetNull)
   heldBy       User?             @relation("ReportBatchHeldBy", fields: [heldByUserId], references: [id], onDelete: SetNull)
   releasedBy   User?             @relation("ReportBatchReleasedBy", fields: [releasedByUserId], references: [id], onDelete: SetNull)
+  canonicalBatch ReportGenerationBatch? @relation("ReportBatchCanonical", fields: [canonicalBatchId], references: [id], onDelete: SetNull)
+  consolidatedBatches ReportGenerationBatch[] @relation("ReportBatchCanonical")
 
   versions ReportCardVersion[]
   failures ReportGenerationFailure[]
 
   @@index([schoolId, academicTermId, createdAt])
   @@index([schoolId, status])
+  @@index([canonicalBatchId])
+  @@index([schoolId, canonicalKey])
   @@index([requestedByMembershipId])
   @@index([schoolId, releaseStatus])
   @@index([releaseStatus, submittedAt])
@@ -1569,6 +1585,12 @@ model ReportCardVersion {
 
   generatedByMembershipId String?  @db.Uuid
   generatedAt             DateTime @default(now())
+  /// Deterministic provenance label so version history never reports an
+  /// unknown staff member for worker, platform or legacy generations.
+  generationActorType     String?  @db.VarChar(40)
+  generationActorName     String?  @db.VarChar(200)
+  /// Deterministic source snapshot fingerprint captured at generation time.
+  sourceFingerprint       String?  @db.VarChar(64)
   /// Set when the version artifact itself was rendered as a released copy (stale-refresh versions). Legacy versions keep null and use a cached released copy.
   releasedStorageKey      String?  @db.VarChar(512)
   releasedChecksum        String?  @db.VarChar(64)
@@ -1583,6 +1605,7 @@ model ReportCardVersion {
   @@index([schoolId, reportCardId, version])
   @@index([batchId])
   @@index([generatedByMembershipId])
+  @@index([schoolId, sourceFingerprint])
 }
 
 /// A recoverable per-pupil failure. The batch and its successful versions remain

@@ -7,6 +7,7 @@ import type {
   ReportReleaseBatchFilter,
   ReportReleaseBatchRecord,
   ReportReleaseEligibility,
+  ReportReleaseEligibleClass,
   ReportReleaseEligibilityIssue,
   ReportReleaseFailedAttemptInput,
   ReportReleaseOverview,
@@ -49,6 +50,7 @@ export interface FakeReleaseSeedOptions {
   processingCount?: number
   totalEligible?: number
   lastProgressUpdate?: Date | null
+  eligibleClasses?: ReportReleaseEligibleClass[]
 }
 
 export interface FakeReleaseSeed {
@@ -156,6 +158,9 @@ export async function buildReleaseSeed(
     academicTermSchoolId: schoolId,
     academicTermYearId: academicYearId,
     className: 'Basic 5',
+    eligibleClasses: options.eligibleClasses ?? [
+      { classId, className: 'Basic 5' },
+    ],
     requestedByName: 'School Administrator',
     submittedByName: null,
     reviewedByName: null,
@@ -228,6 +233,7 @@ export class FakeReportReleaseRepository implements ReportReleaseRepository {
     return [...this.records.values()]
       .filter(
         (record) =>
+          record.batch.status !== 'SUPERSEDED' &&
           record.batch.schoolId === actor.schoolId &&
           (!filter.academicTermId ||
             record.batch.academicTermId === filter.academicTermId),
@@ -246,6 +252,9 @@ export class FakeReportReleaseRepository implements ReportReleaseRepository {
     return [...this.records.values()]
       .filter(
         (record) =>
+          (filter.history
+            ? record.batch.status === 'SUPERSEDED'
+            : record.batch.status !== 'SUPERSEDED') &&
           (!filter.schoolId || record.batch.schoolId === filter.schoolId) &&
           (!filter.academicYearId ||
             record.batch.academicYearId === filter.academicYearId) &&

@@ -129,6 +129,25 @@ function jobStatusLabel(job: PrinterArchiveJob): string {
   }
 }
 
+function archiveConstructionLabel(job: PrinterArchiveJob): string {
+  switch (job.archiveConstructionStatus) {
+    case 'NOT_STARTED':
+      return 'Not started'
+    case 'IN_PROGRESS':
+      return 'In progress'
+    case 'VERIFYING':
+      return 'Verifying archive'
+    case 'READY':
+      return 'Ready'
+    case 'FAILED':
+      return 'Failed'
+    case 'EXPIRED':
+      return 'Expired'
+    default:
+      return 'In progress'
+  }
+}
+
 /**
  * Public External Printer portal.
  *
@@ -1127,6 +1146,36 @@ export default function PrinterAccessPage() {
                 . Archive {archiveJob.fileName} expires{' '}
                 {formatDateTime(archiveJob.expiresAt)}.
               </p>
+              <p className="mt-1 text-xs text-gradely-muted">
+                <span className="font-semibold text-gradely-text">
+                  {archiveJob.currentStage ?? archiveJob.stage}
+                </span>
+                {' · '}
+                {archiveConstructionLabel(archiveJob)}
+                {' · '}
+                {archiveJob.collectedEntries ?? archiveJob.completedEntries} of{' '}
+                {archiveJob.totalEntries} collected
+                {' · '}
+                {archiveJob.verifiedEntries ?? 0} of {archiveJob.totalEntries}{' '}
+                verified
+                {' · '}Last progress{' '}
+                {formatDateTime(
+                  archiveJob.lastProgressAt ?? archiveJob.updatedAt,
+                )}
+                .
+              </p>
+              {archiveJob.failureCount && archiveJob.failureCount > 0 ? (
+                <p className="mt-1 text-xs font-semibold text-amber-700">
+                  Attempt {archiveJob.attempts} failed
+                  {archiveJob.errorCategory
+                    ? ` (${archiveJob.errorCategory})`
+                    : ''}
+                  .
+                  {archiveJob.nextAttemptAt
+                    ? ` Retry scheduled for ${formatDateTime(archiveJob.nextAttemptAt)}.`
+                    : ' Retry is available.'}
+                </p>
+              ) : null}
               {archiveJob.error ? (
                 <p className="mt-2 text-xs font-semibold text-red-700">
                   {archiveJob.error}

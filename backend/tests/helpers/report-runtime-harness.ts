@@ -8,7 +8,11 @@ import type {
   ReportReleaseActor,
   ReportReleaseAuditContext,
   ReportReleaseBatchRecord,
+  ReportReleaseEligibleClass,
 } from '../../src/reports/release-repository.js'
+import { createMemoryReportRefreshTaskRepository } from '../../src/reports/refresh-memory-repository.js'
+import type { ReportRefreshTaskRepository } from '../../src/reports/refresh-repository.js'
+import { ReportRefreshService } from '../../src/reports/refresh-service.js'
 import { ReportReleaseService } from '../../src/reports/release-service.js'
 import type {
   ReportActor,
@@ -34,6 +38,7 @@ import {
   type FakeReleaseSeed,
 } from './fake-release-repository.js'
 import { FakeReportRepository } from './fake-report-repository.js'
+import { FakeCanonicalReportRepository } from './fake-canonical-report-repository.js'
 import { makeReportData } from './report-fixtures.js'
 
 export const PLATFORM_USER_ID = '11111111-1111-4111-8111-111111111111'
@@ -130,6 +135,9 @@ export class SyncedReleaseRepository extends FakeReportReleaseRepository {
           academicTermId: card.academicTermId,
           classId: card.classId,
           snapshot: version.snapshot,
+          generatedByName: version.generatedByName ?? null,
+          generationActorType: version.generationActorType ?? null,
+          generationActorName: version.generationActorName ?? null,
         }
       })
 
@@ -184,6 +192,43 @@ export class SyncedReleaseRepository extends FakeReportReleaseRepository {
         ? Math.max(0, Math.floor(metadata.totalEligible))
         : undefined
 
+    const eligibleClassMap = new Map<string, string>()
+    if (reportBatch.classId) {
+      const name =
+        this.reports.data.find(
+          (item) =>
+            item.school.id === reportBatch.schoolId &&
+            item.class.id === reportBatch.classId,
+        )?.class.name ??
+        classData?.class.name ??
+        existing?.className ??
+        'Class'
+      eligibleClassMap.set(reportBatch.classId, name)
+    } else {
+      for (const item of this.reports.data) {
+        if (
+          item.school.id === reportBatch.schoolId &&
+          item.academicYear.id === reportBatch.academicYearId &&
+          item.academicTerm.id === reportBatch.academicTermId
+        ) {
+          eligibleClassMap.set(item.class.id, item.class.name)
+        }
+      }
+    }
+    for (const version of versions) {
+      const card = [...this.reports.cards.values()].find(
+        (item) => item.id === version.reportCardId,
+      )
+      if (card && !eligibleClassMap.has(card.classId)) {
+        eligibleClassMap.set(card.classId, card.className ?? 'Class')
+      }
+    }
+    const eligibleClasses: ReportReleaseEligibleClass[] = [
+      ...eligibleClassMap.entries(),
+    ]
+      .map(([classId, className]) => ({ classId, className }))
+      .sort((left, right) => left.className.localeCompare(right.className))
+
     const record: ReportReleaseBatchRecord = {
       batch: cloneBatch(reportBatch),
       schoolName: data?.school.name ?? existing?.schoolName ?? 'School',
@@ -204,6 +249,7 @@ export class SyncedReleaseRepository extends FakeReportReleaseRepository {
         (reportBatch.classId
           ? (existing?.className ?? null)
           : null),
+      eligibleClasses,
       requestedByName: existing?.requestedByName ?? null,
       submittedByName: existing?.submittedByName ?? null,
       reviewedByName: existing?.reviewedByName ?? null,
@@ -222,40 +268,77 @@ export class SyncedReleaseRepository extends FakeReportReleaseRepository {
     return record
   }
 
+  private async syncRefreshCounts(batchId: string): Promise<void> {
+    const counter = (
+      this.reports as FakeReportRepository &
+        Partial<Pick<import('../../src/reports/repository.js').ReportRepository, 'countActiveRefreshTasks'>>
+    ).countActiveRefreshTasks
+    if (typeof counter !== 'function') {
+      return
+    }
+    const counts = await counter.call(this.reports, batchId)
+    const record = this.records.get(batchId)
+    if (record) {
+      record.refreshPending = counts.pending
+      record.refreshProcessing = counts.processing
+      record.refreshAwaitingAcceptance = counts.awaitingAcceptance
+    }
+  }
+
+  private async syncAllBatches(): Promise<void> {
+    const batchIds = [...this.reports.batches.keys()]
+    for (const batchId of batchIds) {
+      this.syncBatch(batchId)
+      await this.syncRefreshCounts(batchId)
+    }
+  }
+
   override async listSchoolBatches(
     actor: ReportReleaseActor,
     filter: { academicTermId?: string },
   ) {
-    for (const batchId of this.reports.batches.keys()) {
-      this.syncBatch(batchId)
-    }
-    return super.listSchoolBatches(actor, filter)
+    await this.syncAllBatches()
+    return (await super.listSchoolBatches(actor, filter)).filter(
+      (record) => record.batch.status !== 'SUPERSEDED',
+    )
   }
 
   override async getSchoolBatch(actor: ReportReleaseActor, batchId: string) {
     this.syncBatch(batchId)
+    await this.syncRefreshCounts(batchId)
     return super.getSchoolBatch(actor, batchId)
   }
 
   override async listPlatformBatches(
     filter: Parameters<FakeReportReleaseRepository['listPlatformBatches']>[0],
   ) {
-    for (const batchId of this.reports.batches.keys()) {
-      this.syncBatch(batchId)
-    }
+    await this.syncAllBatches()
     return super.listPlatformBatches(filter)
   }
 
   override async getPlatformBatch(batchId: string) {
     this.syncBatch(batchId)
+    await this.syncRefreshCounts(batchId)
     return super.getPlatformBatch(batchId)
   }
 
   override async overview() {
-    for (const batchId of this.reports.batches.keys()) {
-      this.syncBatch(batchId)
+    await this.syncAllBatches()
+    const records = [...this.records.values()].filter(
+      (record) => record.batch.status !== 'SUPERSEDED',
+    )
+    const count = (status: ReportReleaseBatchRecord['batch']['releaseStatus']) =>
+      records.filter((record) => record.batch.releaseStatus === status).length
+
+    return {
+      totalGenerated: records.length,
+      generated: count('GENERATED'),
+      pendingReview: count('PENDING_PLATFORM_REVIEW'),
+      returned: count('RETURNED'),
+      approvedUnreleased: count('APPROVED'),
+      released: count('RELEASED'),
+      onHold: count('ON_HOLD'),
     }
-    return super.overview()
   }
 
   override async transition(
@@ -299,6 +382,9 @@ export interface ReportRuntimeOptions {
   template?: ReportTemplate
   renderPdf?: ReportServiceOptions['renderPdf']
   leaseStore?: BatchLeaseStore
+  /** Opt into the production canonical batch contract in the fake repository. */
+  canonical?: boolean
+  refreshClock?: () => Date
   worker?: Partial<
     Pick<
       ReportWorkerOptions,
@@ -321,6 +407,8 @@ export interface ReportRuntime {
   releaseRepository: SyncedReleaseRepository
   reportService: ReportService
   releaseService: ReportReleaseService
+  refreshTasks: ReportRefreshTaskRepository
+  refreshService: ReportRefreshService
   leaseStore: BatchLeaseStore
   workerService: ReportWorkerService
   workflow: ReportWorkflowService
@@ -342,14 +430,27 @@ export function createReportRuntime(
 ): ReportRuntime {
   const data = options.data ?? makeReportData()
   const schoolId = data.school.id
-  const repository = new FakeReportRepository([data])
+  const repository: FakeReportRepository = options.canonical
+    ? new FakeCanonicalReportRepository([data])
+    : new FakeReportRepository([data])
   const storage = options.storage ?? new MemoryStorageAdapter()
   const releaseRepository = new SyncedReleaseRepository(repository)
+  const refreshTasks = createMemoryReportRefreshTaskRepository(
+    options.refreshClock,
+  )
+  if (repository instanceof FakeCanonicalReportRepository) {
+    repository.attachRefreshTasks(refreshTasks)
+  }
   const reportService = new ReportService({
     repository,
     storage,
     template: options.template ?? 'standard',
     renderPdf: options.renderPdf ?? stubRenderPdf(),
+  })
+  const refreshService = new ReportRefreshService({
+    reports: reportService,
+    tasks: refreshTasks,
+    clock: options.refreshClock,
   })
   const releaseService = new ReportReleaseService({
     repository: releaseRepository,
@@ -422,6 +523,8 @@ export function createReportRuntime(
     releaseRepository,
     reportService,
     releaseService,
+    refreshTasks,
+    refreshService,
     leaseStore,
     workerService,
     workflow,

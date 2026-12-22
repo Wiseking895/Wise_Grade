@@ -40,14 +40,25 @@ import {
   PROGRESS_STATUS_LABELS,
   RECOVERY_STATE_LABELS,
   RELEASE_STATUS_LABELS,
+  academicReviewStatusLabel,
+  academicReviewStatusTone,
   batchTone,
   failureCategoryLabel,
   failureCategoryTone,
   failureClassLabel,
   failureStageLabel,
+  overallStatusLabel,
+  overallStatusTone,
   progressTone,
   recoveryStateTone,
+  versionAttributionLabel,
 } from '../../reports/labels'
+import {
+  eligibleClassesLabel,
+  progressProcessingPercentage,
+  progressSuccessPercentage,
+  progressSuccessfulCount,
+} from '../../reports/release-logic'
 import type {
   RecoveryBatchSummary,
   RecoveryDashboard,
@@ -133,14 +144,22 @@ function academicReviewLabel(batch: ReportReleaseBatchSummary): string {
     return 'Accepted · on hold'
   }
 
+  if (batch.academicReviewStatus) {
+    return academicReviewStatusLabel(batch.academicReviewStatus)
+  }
+
   return 'Accepted'
 }
 
 function academicReviewTone(
   batch: ReportReleaseBatchSummary,
-): 'success' | 'warning' | 'neutral' {
+): 'success' | 'warning' | 'neutral' | 'info' {
   if (batch.releaseStatus === 'RETURNED' || batch.releaseStatus === 'ON_HOLD') {
     return 'warning'
+  }
+
+  if (batch.academicReviewStatus) {
+    return academicReviewStatusTone(batch.academicReviewStatus)
   }
 
   return 'success'
@@ -187,6 +206,7 @@ function needsEligibilityCorrection(
 
 function canGenerateBatch(batch: ReportReleaseBatchSummary): boolean {
   return (
+    batch.generationStatus !== 'SUPERSEDED' &&
     batch.releaseStatus !== 'RELEASED' &&
     batch.releaseStatus !== 'ON_HOLD' &&
     batch.releaseStatus !== 'RETURNED' &&
@@ -263,6 +283,9 @@ export default function PlatformReportsPage() {
     Awaited<ReturnType<typeof listPlatformReportSchools>>['schools']
   >([])
   const [batches, setBatches] = useState<ReportReleaseBatchSummary[]>([])
+  const [historyBatches, setHistoryBatches] = useState<
+    ReportReleaseBatchSummary[]
+  >([])
   const [recovery, setRecovery] = useState<RecoveryDashboard | null>(null)
   const [recoveryLoading, setRecoveryLoading] = useState(false)
   const [referenceLoading, setReferenceLoading] = useState(true)
@@ -330,15 +353,30 @@ export default function PlatformReportsPage() {
   const loadBatches = useCallback(async (silent = false) => {
     try {
       if (!silent) setLoading(true)
-      const response = await listPlatformReportBatches({
+      const filter = {
         schoolId: schoolFilter || undefined,
         academicYearId: yearFilter || undefined,
         academicTermId: termFilter || undefined,
         status: statusFilter || undefined,
         submittedFrom: submittedFrom || undefined,
         submittedTo: submittedTo || undefined,
-      })
-      setBatches(response.batches)
+      }
+      const [response, historyResponse] = await Promise.all([
+        listPlatformReportBatches(filter),
+        listPlatformReportBatches({ ...filter, history: true }),
+      ])
+      // Active work is displayed as one canonical row per process; legacy
+      // consolidated duplicates live only in the separate history section.
+      setBatches(
+        response.batches.filter(
+          (batch) => batch.generationStatus !== 'SUPERSEDED',
+        ),
+      )
+      setHistoryBatches(
+        historyResponse.batches.filter(
+          (batch) => batch.generationStatus === 'SUPERSEDED',
+        ),
+      )
       if (!silent) setError(null)
     } catch (cause) {
       if (!silent) {
@@ -672,7 +710,7 @@ export default function PlatformReportsPage() {
         const progress = outcome.batch.progress
         setNotice(
           isActiveProgress(progress.status)
-            ? `Report generation has started in the background for ${outcome.batch.schoolName}. ${progress.generated} of ${progress.totalEligible} reports are done so far; progress refreshes automatically until the job finishes.`
+            ? `Report generation has been queued for ${outcome.batch.schoolName}. ${progressSuccessfulCount(progress)} of ${progress.totalEligible} reports are currently successful; processing is ${progressProcessingPercentage(progress)}% complete and refreshes automatically until the job finishes.`
             : outcome.batch.releaseStatus === 'RELEASED'
               ? `Generated ${outcome.batch.reportCount} report${
                   outcome.batch.reportCount === 1 ? '' : 's'
@@ -822,10 +860,20 @@ export default function PlatformReportsPage() {
     batches.find((batch) => batch.id === selectedBatchId) ?? null
   const canGenerate = detail ? canGenerateBatch(detail) : false
   const canRetry = detail
-    ? detail.releaseStatus === 'APPROVED' &&
+    ? detail.generationStatus !== 'SUPERSEDED' &&
+      detail.releaseStatus === 'APPROVED' &&
       !isActiveProgress(detail.progress.status) &&
       isRetryable(detail)
     : false
+  const detailProcessingPct = detail
+    ? progressProcessingPercentage(detail.progress)
+    : 0
+  const detailSuccessPct = detail
+    ? progressSuccessPercentage(detail.progress)
+    : 0
+  const detailSuccessful = detail
+    ? progressSuccessfulCount(detail.progress)
+    : 0
   const failureStats = detail
     ? detail.failures.reduce(
         (counts, failure) => {
@@ -974,11 +1022,33 @@ export default function PlatformReportsPage() {
   }
 
   function rowAction(batch: ReportReleaseBatchSummary) {
-    if (isActiveProgress(batch.progress.status)) {
+    if (batch.generationStatus === 'SUPERSEDED') {
+      return (
+        <button
+          type="button"
+          onClick={() => setSelectedBatchId(batch.id)}
+          className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-gradely-muted hover:bg-slate-100"
+        >
+          <Eye aria-hidden="true" className="size-4" />
+          View history
+        </button>
+      )
+    }
+
+    if (batch.progress.status === 'RUNNING') {
       return (
         <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-gradely-muted">
           <Clock3 aria-hidden="true" className="size-4" />
-          Processing · {batch.progress.percentage}%
+          Processing · {progressProcessingPercentage(batch.progress)}% processed
+        </span>
+      )
+    }
+
+    if (batch.progress.status === 'PENDING') {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-gradely-muted">
+          <Clock3 aria-hidden="true" className="size-4" />
+          Awaiting generation
         </span>
       )
     }
@@ -1470,8 +1540,19 @@ export default function PlatformReportsPage() {
         />
       ) : (
         <Panel className="overflow-hidden p-0 sm:p-0">
+          <div className="border-b border-slate-200 px-5 py-3">
+            <h2 className="text-base font-bold text-gradely-text">
+              Accepted requests
+            </h2>
+            <p className="mt-0.5 text-xs text-gradely-muted">
+              One canonical row per school, academic year, term and scope.{' '}
+              {batches.length} process{batches.length === 1 ? '' : 'es'} match
+              the current filters. Processing completion and successful
+              generation are reported separately.
+            </p>
+          </div>
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[1040px] border-collapse text-left text-sm">
+            <table className="w-full min-w-[1500px] border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs uppercase tracking-wide text-gradely-muted">
                   <th scope="col" className="px-5 py-3 font-semibold">
@@ -1484,19 +1565,31 @@ export default function PlatformReportsPage() {
                     Term
                   </th>
                   <th scope="col" className="px-5 py-3 font-semibold">
-                    Class
+                    Eligible classes
                   </th>
                   <th scope="col" className="px-5 py-3 font-semibold">
-                    Pupils
+                    Total eligible
+                  </th>
+                  <th scope="col" className="px-5 py-3 font-semibold">
+                    Current success
+                  </th>
+                  <th scope="col" className="px-5 py-3 font-semibold">
+                    Processing completion
+                  </th>
+                  <th scope="col" className="px-5 py-3 font-semibold">
+                    Awaiting generation / refresh
+                  </th>
+                  <th scope="col" className="px-5 py-3 font-semibold">
+                    Failed
                   </th>
                   <th scope="col" className="px-5 py-3 font-semibold">
                     Academic review
                   </th>
                   <th scope="col" className="px-5 py-3 font-semibold">
-                    Generation
+                    Overall status
                   </th>
                   <th scope="col" className="px-5 py-3 font-semibold">
-                    Submitted
+                    Last activity
                   </th>
                   <th scope="col" className="px-5 py-3 text-right font-semibold">
                     Action
@@ -1504,77 +1597,117 @@ export default function PlatformReportsPage() {
                 </tr>
               </thead>
               <tbody>
-                {batches.map((batch) => (
-                  <tr
-                    key={batch.id}
-                    className={`border-b border-slate-100 last:border-0 ${
-                      selectedBatchId === batch.id
-                        ? 'bg-gradely-blue/5'
-                        : 'hover:bg-slate-50/70'
-                    }`}
-                  >
-                    <td className="px-5 py-3 font-semibold text-gradely-text">
-                      {batch.schoolName}
-                    </td>
-                    <td className="px-5 py-3 text-gradely-text">
-                      {batch.academicYearName}
-                    </td>
-                    <td className="px-5 py-3 text-gradely-text">
-                      {batch.academicTermName}
-                    </td>
-                    <td className="px-5 py-3 text-gradely-text">
-                      {batch.className ?? 'All eligible classes'}
-                    </td>
-                    <td className="px-5 py-3">
-                      <p className="font-semibold text-gradely-text">
-                        {batch.progress.generated} / {batch.progress.totalEligible}{' '}
-                        generated
-                      </p>
-                      <div
-                        className="mt-1 h-1.5 w-32 overflow-hidden rounded-full bg-slate-100"
-                        role="progressbar"
-                        aria-valuenow={batch.progress.percentage}
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-label={`Generation progress for ${batch.schoolName}`}
-                      >
+                {batches.map((batch) => {
+                  const successful = progressSuccessfulCount(batch.progress)
+                  const successPct = progressSuccessPercentage(batch.progress)
+                  const processingPct = progressProcessingPercentage(
+                    batch.progress,
+                  )
+                  const overall =
+                    batch.overallStatus ?? batch.progress.status
+
+                  return (
+                    <tr
+                      key={batch.id}
+                      className={`border-b border-slate-100 last:border-0 ${
+                        selectedBatchId === batch.id
+                          ? 'bg-gradely-blue/5'
+                          : 'hover:bg-slate-50/70'
+                      }`}
+                    >
+                      <td className="px-5 py-3 font-semibold text-gradely-text">
+                        {batch.schoolName}
+                      </td>
+                      <td className="px-5 py-3 text-gradely-text">
+                        {batch.academicYearName}
+                      </td>
+                      <td className="px-5 py-3 text-gradely-text">
+                        {batch.academicTermName}
+                      </td>
+                      <td className="max-w-[220px] px-5 py-3 text-xs text-gradely-text">
+                        {eligibleClassesLabel(
+                          batch.eligibleClasses,
+                          batch.className,
+                        )}
+                      </td>
+                      <td className="px-5 py-3">
+                        <p className="font-semibold text-gradely-text">
+                          {batch.progress.totalEligible}
+                        </p>
+                        <p className="text-xs text-gradely-muted">
+                          {batch.requestedPupilCount} requested
+                        </p>
+                      </td>
+                      <td className="px-5 py-3">
+                        <p className="font-semibold text-gradely-text">
+                          {successful} / {batch.progress.totalEligible} ·{' '}
+                          {successPct}% successful
+                        </p>
                         <div
-                          className="h-full rounded-full bg-gradely-navy"
-                          style={{ width: `${batch.progress.percentage}%` }}
-                        />
-                      </div>
-                      <p className="mt-1 text-xs text-gradely-muted">
-                        {batch.requestedPupilCount} requested ·{' '}
-                        {batch.progress.percentage}% · {batch.progress.processing}{' '}
-                        processing · {batch.progress.remaining} remaining ·{' '}
-                        {batch.progress.failed} failed
-                      </p>
-                    </td>
-                    <td className="px-5 py-3">
-                      <Badge tone={academicReviewTone(batch)}>
-                        {academicReviewLabel(batch)}
-                      </Badge>
-                    </td>
-                    <td className="px-5 py-3">
-                      <Badge tone={progressTone(batch.progress.status)}>
-                        {PROGRESS_STATUS_LABELS[batch.progress.status]}
-                      </Badge>
-                      <p className="mt-1 text-[11px] text-gradely-muted">
-                        {batch.progress.lastProgressUpdate
-                          ? `Updated ${formatDateTime(batch.progress.lastProgressUpdate)}`
-                          : 'No progress yet'}
-                      </p>
-                    </td>
-                    <td className="px-5 py-3 text-xs text-gradely-muted">
-                      {batch.submittedAt
-                        ? formatDateTime(batch.submittedAt)
-                        : 'Not submitted'}
-                    </td>
-                    <td className="px-5 py-3 text-right">
-                      {rowAction(batch)}
-                    </td>
-                  </tr>
-                ))}
+                          className="mt-1 h-1.5 w-32 overflow-hidden rounded-full bg-slate-100"
+                          role="progressbar"
+                          aria-valuenow={successPct}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-label={`Successful report generation for ${batch.schoolName}`}
+                        >
+                          <div
+                            className="h-full rounded-full bg-gradely-green"
+                            style={{ width: `${successPct}%` }}
+                          />
+                        </div>
+                      </td>
+                      <td className="px-5 py-3">
+                        <p className="font-semibold text-gradely-text">
+                          {processingPct}% processed
+                        </p>
+                        <p className="mt-1 text-xs text-gradely-muted">
+                          {batch.progress.processing} processing ·{' '}
+                          {batch.progress.remaining} remaining ·{' '}
+                          {batch.progress.skipped} reused
+                        </p>
+                      </td>
+                      <td className="px-5 py-3 text-xs text-gradely-text">
+                        <p>{batch.progress.remaining} awaiting generation</p>
+                        <p className="text-gradely-muted">
+                          {batch.progress.outdated ?? 0} awaiting refresh
+                          {batch.progress.awaitingAcceptance
+                            ? ` (${batch.progress.awaitingAcceptance} awaiting acceptance)`
+                            : ''}
+                        </p>
+                      </td>
+                      <td className="px-5 py-3 font-semibold text-gradely-text">
+                        {batch.progress.failed}
+                      </td>
+                      <td className="px-5 py-3">
+                        <Badge tone={academicReviewTone(batch)}>
+                          {academicReviewLabel(batch)}
+                        </Badge>
+                      </td>
+                      <td className="px-5 py-3">
+                        <Badge tone={overallStatusTone(overall)}>
+                          {overallStatusLabel(overall)}
+                        </Badge>
+                        {batch.generationStatus === 'COMPLETED_WITH_FAILURES' ||
+                        batch.progress.failed > 0 ? (
+                          <p className="mt-1 text-[11px] text-gradely-muted">
+                            {successPct}% successful · not complete
+                          </p>
+                        ) : null}
+                      </td>
+                      <td className="px-5 py-3 text-xs text-gradely-muted">
+                        {batch.progress.lastProgressUpdate ? (
+                          `Updated ${formatDateTime(batch.progress.lastProgressUpdate)}`
+                        ) : (
+                          'No progress yet'
+                        )}
+                      </td>
+                      <td className="px-5 py-3 text-right">
+                        {rowAction(batch)}
+                      </td>
+                    </tr>
+                  )
+                })}
               </tbody>
             </table>
           </div>
@@ -1594,14 +1727,26 @@ export default function PlatformReportsPage() {
                 <Badge tone={progressTone(detail.progress.status)}>
                   {PROGRESS_STATUS_LABELS[detail.progress.status]}
                 </Badge>
+                <Badge
+                  tone={overallStatusTone(
+                    detail.overallStatus ?? detail.progress.status,
+                  )}
+                >
+                  {overallStatusLabel(
+                    detail.overallStatus ?? detail.progress.status,
+                  )}
+                </Badge>
+                <Badge tone={academicReviewTone(detail)}>
+                  {academicReviewLabel(detail)}
+                </Badge>
                 {detail.releaseStatus === 'RELEASED' ? (
                   <Badge tone="success">Generated</Badge>
                 ) : null}
               </div>
               <p className="mt-1 text-sm text-gradely-muted">
                 {detail.academicYearName} · {detail.academicTermName} ·{' '}
-                {detail.className ?? 'All eligible classes'} · request{' '}
-                {detail.id.slice(0, 8)}
+                {eligibleClassesLabel(detail.eligibleClasses, detail.className)}{' '}
+                · request {detail.id.slice(0, 8)}
               </p>
             </div>
             <button
@@ -1630,38 +1775,77 @@ export default function PlatformReportsPage() {
                 </Badge>
               </div>
             </div>
-            <div className="mt-3 flex items-center gap-3">
-              <div
-                className="h-2.5 flex-1 overflow-hidden rounded-full bg-slate-100"
-                role="progressbar"
-                aria-valuenow={detail.progress.percentage}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-label="Report generation progress"
-              >
-                <div
-                  className="h-full rounded-full bg-gradely-navy transition-all"
-                  style={{ width: `${detail.progress.percentage}%` }}
-                />
+            <div className="mt-3 grid gap-4 sm:grid-cols-2">
+              <div>
+                <div className="flex items-center justify-between gap-3 text-xs font-semibold text-gradely-muted">
+                  <span>Processing completion</span>
+                  <span>{detailProcessingPct}%</span>
+                </div>
+                <div className="mt-1 flex items-center gap-3">
+                  <div
+                    className="h-2.5 flex-1 overflow-hidden rounded-full bg-slate-100"
+                    role="progressbar"
+                    aria-valuenow={detailProcessingPct}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-label="Report processing completion"
+                  >
+                    <div
+                      className="h-full rounded-full bg-gradely-navy transition-all"
+                      style={{ width: `${detailProcessingPct}%` }}
+                    />
+                  </div>
+                </div>
               </div>
-              <span className="text-sm font-extrabold text-gradely-navy">
-                {detail.progress.percentage}%
-              </span>
+              <div>
+                <div className="flex items-center justify-between gap-3 text-xs font-semibold text-gradely-muted">
+                  <span>
+                    Successful reports · {detailSuccessful} /{' '}
+                    {detail.progress.totalEligible}
+                  </span>
+                  <span>{detailSuccessPct}%</span>
+                </div>
+                <div className="mt-1 flex items-center gap-3">
+                  <div
+                    className="h-2.5 flex-1 overflow-hidden rounded-full bg-slate-100"
+                    role="progressbar"
+                    aria-valuenow={detailSuccessPct}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-label="Successful report generation"
+                  >
+                    <div
+                      className="h-full rounded-full bg-gradely-green transition-all"
+                      style={{ width: `${detailSuccessPct}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
             </div>
+            <p className="mt-2 text-xs text-gradely-muted">
+              Processing completion counts every finished attempt; successful
+              reports count only current valid outputs and never include
+              failures.
+            </p>
             <p className="mt-2 text-xs text-gradely-muted">
               Last progress update:{' '}
               {detail.progress.lastProgressUpdate
                 ? formatDateTime(detail.progress.lastProgressUpdate)
                 : 'No progress recorded yet'}
             </p>
-            <dl className="mt-3 grid grid-cols-2 gap-3 text-xs sm:grid-cols-3 lg:grid-cols-6">
+            <dl className="mt-3 grid grid-cols-2 gap-3 text-xs sm:grid-cols-3 lg:grid-cols-8">
               {[
                 ['Total eligible', detail.progress.totalEligible],
+                ['Successful', detailSuccessful],
                 ['Generated', detail.progress.generated],
                 ['Processing', detail.progress.processing],
                 ['Remaining', detail.progress.remaining],
                 ['Failed', detail.progress.failed],
                 ['Skipped', detail.progress.skipped],
+                [
+                  'Awaiting refresh',
+                  detail.progress.outdated ?? 0,
+                ],
               ].map(([label, value]) => (
                 <div
                   key={label}
@@ -1703,12 +1887,41 @@ export default function PlatformReportsPage() {
             ))}
           </div>
 
-          {detail.releaseStatus === 'RELEASED' ? (
-            <p className="mt-4 flex items-center gap-2 text-sm font-semibold text-[#137026]">
-              <CheckCircle2 aria-hidden="true" className="size-4" />
-              Generated. The school can preview, print and download every report.
-            </p>
-          ) : detail.progress.status === 'RUNNING' ? (
+          {detail.generationStatus === 'SUPERSEDED' ? (
+            <div className="mt-4 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4">
+              <p className="text-sm font-semibold text-gradely-text">
+                This historical run was consolidated into the canonical process
+                and is read-only. Its versions, failures and audit trail are
+                preserved.
+              </p>
+              {detail.canonicalBatchId ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setSelectedBatchId(detail.canonicalBatchId ?? null)}
+                >
+                  Open canonical process
+                </Button>
+              ) : null}
+            </div>
+          ) : detail.releaseStatus === 'RELEASED' ? (
+            <div className="mt-4 space-y-1">
+              <p className="flex items-center gap-2 text-sm font-semibold text-[#137026]">
+                <CheckCircle2 aria-hidden="true" className="size-4" />
+                Generated. The school can preview, print and download every
+                report.
+              </p>
+              {detail.progress.outdated ? (
+                <p className="flex items-center gap-2 text-sm font-semibold text-[#7a5400]">
+                  <RefreshCw aria-hidden="true" className="size-4" />
+                  {detail.progress.outdated} report refresh
+                  {detail.progress.outdated === 1 ? ' is' : 'es are'} queued or
+                  awaiting academic acceptance. The current released version
+                  stays available until the refreshed report is verified.
+                </p>
+              ) : null}
+            </div>
+          ) : detail.progress.status === 'RUNNING' || detail.progress.status === 'PENDING' ? (
             <p className="mt-4 flex items-center gap-2 text-sm font-semibold text-gradely-navy">
               <Clock3 aria-hidden="true" className="size-4" />
               Generation is running in the background. This page automatically
@@ -1828,6 +2041,7 @@ export default function PlatformReportsPage() {
                           {failure.guidance}
                         </p>
                         {failure.pupilId &&
+                        detail.generationStatus !== 'SUPERSEDED' &&
                         detail.releaseStatus === 'APPROVED' &&
                         !isActiveProgress(detail.progress.status) ? (
                           <div className="mt-2 flex justify-end">
@@ -2002,13 +2216,16 @@ export default function PlatformReportsPage() {
             {detail.releaseStatus === 'RELEASED' ? (
               <p className="flex items-center gap-2 text-sm font-semibold text-[#137026]">
                 <ShieldCheck aria-hidden="true" className="size-4" />
-                Complete. No further platform action is required.
+                {detail.generationStatus === 'SUPERSEDED'
+                  ? 'Historical run. Open the canonical process for current work.'
+                  : 'Complete. No further platform action is required.'}
               </p>
             ) : null}
           </div>
 
           {selectedRecoveryBatch &&
           selectedRecoveryBatch.eligiblePupilIds.length > 0 &&
+          detail.generationStatus !== 'SUPERSEDED' &&
           detail.releaseStatus === 'APPROVED' &&
           detail.generationStatus !== 'RUNNING' ? (
             <div className="mt-4 rounded-xl border border-gradely-green/30 bg-gradely-green/10 p-4">
@@ -2056,6 +2273,11 @@ export default function PlatformReportsPage() {
               Previews stream the exact stored bytes through the authenticated
               backend. Storage keys are never exposed.
             </p>
+            <p className="mt-1 text-xs text-gradely-muted">
+              Attribution identifies the named staff member, the automatic
+              report worker, the Platform Super Admin, or a legacy generation
+              record.
+            </p>
             {detail.versions.length === 0 ? (
               <p className="mt-3 text-xs text-gradely-muted">
                 No report versions have been generated for this request yet.
@@ -2076,6 +2298,9 @@ export default function PlatformReportsPage() {
                       </th>
                       <th scope="col" className="px-3 py-2 font-semibold">
                         Generated
+                      </th>
+                      <th scope="col" className="px-3 py-2 font-semibold">
+                        Generated by
                       </th>
                       <th scope="col" className="px-3 py-2 text-right font-semibold">
                         Private preview
@@ -2099,6 +2324,9 @@ export default function PlatformReportsPage() {
                         </td>
                         <td className="px-3 py-2 text-xs text-gradely-muted">
                           {formatDateTime(version.generatedAt)}
+                        </td>
+                        <td className="px-3 py-2 text-xs text-gradely-text">
+                          {versionAttributionLabel(version)}
                         </td>
                         <td className="px-3 py-2 text-right">
                           <button
@@ -2124,6 +2352,98 @@ export default function PlatformReportsPage() {
           onRetry={() => void loadDetail()}
         />
       ) : null}
+
+      <Panel>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold text-gradely-text">
+              Run history
+            </h2>
+            <p className="mt-0.5 text-xs text-gradely-muted">
+              Consolidated duplicate runs are kept separately from current
+              work. Their versions, failures and audit trail are never
+              deleted, and each record points to the canonical process that
+              superseded it.
+            </p>
+          </div>
+          <p className="text-xs text-gradely-muted">
+            {historyBatches.length} historical run
+            {historyBatches.length === 1 ? '' : 's'}
+          </p>
+        </div>
+        {historyBatches.length === 0 ? (
+          <p className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-gradely-muted">
+            No superseded runs match the current filters.
+          </p>
+        ) : (
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full min-w-[900px] border-collapse text-left text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-xs uppercase tracking-wide text-gradely-muted">
+                  <th scope="col" className="px-3 py-2 font-semibold">
+                    School
+                  </th>
+                  <th scope="col" className="px-3 py-2 font-semibold">
+                    Year / term
+                  </th>
+                  <th scope="col" className="px-3 py-2 font-semibold">
+                    Eligible classes
+                  </th>
+                  <th scope="col" className="px-3 py-2 font-semibold">
+                    Superseded
+                  </th>
+                  <th scope="col" className="px-3 py-2 font-semibold">
+                    Canonical process
+                  </th>
+                  <th scope="col" className="px-3 py-2 text-right font-semibold">
+                    Action
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {historyBatches.map((batch) => (
+                  <tr
+                    key={batch.id}
+                    className="border-b border-slate-100 last:border-0"
+                  >
+                    <td className="px-3 py-2 font-semibold text-gradely-text">
+                      {batch.schoolName}
+                    </td>
+                    <td className="px-3 py-2 text-gradely-text">
+                      {batch.academicYearName} · {batch.academicTermName}
+                    </td>
+                    <td className="px-3 py-2 text-xs text-gradely-text">
+                      {eligibleClassesLabel(
+                        batch.eligibleClasses,
+                        batch.className,
+                      )}
+                    </td>
+                    <td className="px-3 py-2 text-xs text-gradely-muted">
+                      {batch.supersededAt
+                        ? formatDateTime(batch.supersededAt)
+                        : 'Not recorded'}
+                    </td>
+                    <td className="px-3 py-2 font-mono text-xs text-gradely-muted">
+                      {batch.canonicalBatchId
+                        ? batch.canonicalBatchId.slice(0, 8)
+                        : 'Not linked'}
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setSelectedBatchId(batch.id)}
+                      >
+                        View history
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
 
       <Modal
         open={previewOpen}

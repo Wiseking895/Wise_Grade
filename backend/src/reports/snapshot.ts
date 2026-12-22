@@ -685,7 +685,10 @@ function fingerprintFor(
  * invent marks, totals or positions; genuinely invalid/corrupt stored data
  * still returns a failure instead of a snapshot.
  */
-export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
+export function buildReportSet(
+  data: ReportGenerationData,
+  options: { pupilIds?: ReadonlySet<string> } = {},
+): BuiltReportSet {
   const settings = effectiveSettings(data)
   const earlyYears = isEarlyYearsClass(data.class)
   // NaCCA CCP levels apply only to Basic School classes and are printed in the
@@ -1120,7 +1123,10 @@ export function buildReportSet(data: ReportGenerationData): BuiltReportSet {
   const grading: ReportGradingSnapshot = gradingSource
     ? gradingSource.grading
     : { id: null, name: 'Not available', bands: [] }
-  const builds: PupilReportBuild[] = data.pupils.map((pupil) => {
+  const targetPupils = options.pupilIds
+    ? data.pupils.filter((pupil) => options.pupilIds!.has(pupil.id))
+    : data.pupils
+  const builds: PupilReportBuild[] = targetPupils.map((pupil) => {
     const entry = preparedByPupil.get(pupil.id)!
     const failures = entry.failures
     // Missing or non-accepted subjects are tolerated as placeholder rows. Only

@@ -1,6 +1,7 @@
 import type {
   PrinterArchiveJobPatch,
   PrinterArchiveJobRecord,
+  PrinterArchiveManifest,
   PrinterArchiveRepository,
   PrinterArchiveScopeInput,
 } from './archive-repository.js'
@@ -24,8 +25,36 @@ function clone(job: PrinterArchiveJobRecord): PrinterArchiveJobRecord {
       ...(job.manifest.assembly
         ? { assembly: { ...job.manifest.assembly } }
         : {}),
+      ...(job.manifest.progress
+        ? { progress: { ...job.manifest.progress } }
+        : {}),
     },
   }
+}
+
+function applyManifest(
+  manifest: PrinterArchiveManifest,
+): PrinterArchiveManifest {
+  return {
+    entries: manifest.entries.map((entry) => ({ ...entry })),
+    excluded: manifest.excluded.map((entry) => ({ ...entry })),
+    ...(manifest.assembly ? { assembly: { ...manifest.assembly } } : {}),
+    ...(manifest.progress ? { progress: { ...manifest.progress } } : {}),
+  }
+}
+
+function applyPatch(
+  job: PrinterArchiveJobRecord,
+  patch: PrinterArchiveJobPatch,
+  now: Date,
+): void {
+  if (patch.manifest !== undefined) {
+    job.manifest = applyManifest(patch.manifest)
+  }
+
+  const { manifest: _manifest, ...rest } = patch
+  Object.assign(job, rest)
+  job.updatedAt = now
 }
 
 function scopeMatches(
@@ -104,13 +133,7 @@ export function createMemoryPrinterArchiveRepository(
         scopeKey: input.scopeKey,
         status: 'PREPARING',
         versionSetHash: input.versionSetHash,
-        manifest: {
-          entries: input.manifest.entries.map((entry) => ({ ...entry })),
-          excluded: input.manifest.excluded.map((entry) => ({ ...entry })),
-          ...(input.manifest.assembly
-            ? { assembly: { ...input.manifest.assembly } }
-            : {}),
-        },
+        manifest: applyManifest(input.manifest),
         fileName: input.fileName,
         totalEntries: input.totalEntries,
         completedEntries: 0,
@@ -210,19 +233,42 @@ export function createMemoryPrinterArchiveRepository(
         return null
       }
 
-      if (patch.manifest !== undefined) {
-        job.manifest = {
-          entries: patch.manifest.entries.map((entry) => ({ ...entry })),
-          excluded: patch.manifest.excluded.map((entry) => ({ ...entry })),
-          ...(patch.manifest.assembly
-            ? { assembly: { ...patch.manifest.assembly } }
-            : {}),
-        }
+      applyPatch(job, patch, clock())
+      return clone(job)
+    },
+
+    async renewLease(jobId, input) {
+      const job = jobs.get(jobId)
+
+      if (
+        !job ||
+        !(RUNNABLE_STATUSES as readonly string[]).includes(job.status) ||
+        job.workerOwner !== input.owner ||
+        job.workerLeaseUntil === null ||
+        job.workerLeaseUntil < input.now
+      ) {
+        return null
       }
 
-      const { manifest: _manifest, ...rest } = patch
-      Object.assign(job, rest)
-      job.updatedAt = clock()
+      job.workerLeaseUntil = input.leaseUntil
+      job.updatedAt = input.now
+      return clone(job)
+    },
+
+    async updateOwned(jobId, input, patch) {
+      const job = jobs.get(jobId)
+
+      if (
+        !job ||
+        !(RUNNABLE_STATUSES as readonly string[]).includes(job.status) ||
+        job.workerOwner !== input.owner ||
+        job.workerLeaseUntil === null ||
+        job.workerLeaseUntil < input.now
+      ) {
+        return null
+      }
+
+      applyPatch(job, patch, input.now)
       return clone(job)
     },
 

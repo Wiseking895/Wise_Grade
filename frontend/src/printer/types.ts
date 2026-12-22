@@ -83,17 +83,31 @@ export type PrinterArchiveStatus =
 
 export type PrinterArchiveJobType = 'BULK_ZIP_DOWNLOAD' | 'BULK_PRINT'
 
+export type PrinterArchiveConstructionStatus =
+  | 'NOT_STARTED'
+  | 'IN_PROGRESS'
+  | 'VERIFYING'
+  | 'READY'
+  | 'FAILED'
+  | 'EXPIRED'
+
 export interface PrinterArchiveJob {
   id: string
   jobType?: PrinterArchiveJobType
   status: PrinterArchiveStatus
   stage: string
+  currentStage?: string
+  phase?: string
+  archiveConstructionStatus?: PrinterArchiveConstructionStatus
   fileName: string
   academicTermId: string
   classId: string | null
   versionSetHash: string
   totalEntries: number
   completedEntries: number
+  collectedEntries?: number
+  verifiedEntries?: number
+  lastProgressAt?: string | null
   progress: number
   includedCount: number
   excludedCount: number
