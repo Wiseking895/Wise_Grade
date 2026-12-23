@@ -31,7 +31,8 @@ export const OVERALL_STATUS_LABELS: Record<string, string> = {
   CURRENT: 'Current',
   OUTDATED: 'Outdated',
   REFRESHING: 'Refreshing',
-  AWAITING_ACCEPTANCE: 'Awaiting acceptance',
+  AWAITING_ACCEPTANCE: 'Awaiting academic acceptance',
+  RETRY_SCHEDULED: 'Retry scheduled',
   PENDING: 'Pending',
   RUNNING: 'Processing',
   FAILED: 'Failed',
@@ -58,6 +59,7 @@ export function overallStatusTone(
       return 'success'
     case 'OUTDATED':
     case 'AWAITING_ACCEPTANCE':
+    case 'RETRY_SCHEDULED':
     case 'FAILED':
     case 'PARTIALLY_FAILED':
       return 'warning'

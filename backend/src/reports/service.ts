@@ -1263,6 +1263,16 @@ export class ReportService {
         return { batch, results: [] }
       }
 
+      if (
+        batch.status === 'COMPLETED' &&
+        batch.releaseStatus === 'RELEASED'
+      ) {
+        // An already released canonical batch is the live current artifact.
+        // Routine replacements are produced by verified background refresh, not
+        // by resetting the released batch and writing unreviewed versions.
+        return { batch, results: [] }
+      }
+
       if (this.repository.prepareCanonicalBatchRun) {
         batch = await this.repository.prepareCanonicalBatchRun(
           actor,

@@ -269,12 +269,33 @@ export function createPlatformReportsRouter(
       try {
         const schoolId = routeParam(req, 'schoolId')
         const input = parseBody(generateReportsSchema, req.body)
-        const outcome = await reportService.generate(
-          platformReportActor(req, schoolId),
-          input,
-          auditFromRequest(req),
-        )
-        res.status(200).json({ data: outcome })
+        const actor = platformReportActor(req, schoolId)
+        const audit = auditFromRequest(req)
+        const outcome = await reportService.generate(actor, input, audit)
+        let batch = outcome.batch
+
+        if (
+          outcome.batch.status === 'COMPLETED' &&
+          outcome.batch.failedCount === 0 &&
+          outcome.batch.generatedCount > 0
+        ) {
+          // Routine replacement generation activates automatically once the
+          // canonical policy and verified PDFs pass; no separate manual release.
+          const activated = await service.autoActivateCompleted(
+            outcome.batch.id,
+            audit,
+            { actor: { userId: req.auth?.user.id ?? audit.actorUserId ?? '' } },
+          )
+
+          if (activated.releaseStatus === 'RELEASED') {
+            const fresh = await reportService
+              .getBatch(actor, outcome.batch.id)
+              .catch(() => null)
+            if (fresh) batch = fresh
+          }
+        }
+
+        res.status(200).json({ data: { ...outcome, batch } })
       } catch (error) {
         next(error)
       }

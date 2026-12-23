@@ -1735,27 +1735,75 @@ export function createPrismaReportRepository(): ReportRepository {
       const rows = await getPrismaClient().reportRefreshTask.findMany({
         where: {
           batchId,
-          OR: [
-            { status: { in: ['PENDING', 'QUEUED', 'RUNNING'] } },
-            {
-              status: 'FAILED',
-              lastError: { startsWith: 'AWAITING_ACCEPTANCE' },
-            },
-          ],
+          status: { in: ['PENDING', 'QUEUED', 'RUNNING', 'FAILED'] },
         },
-        select: { status: true, lastError: true },
+        select: {
+          status: true,
+          lastError: true,
+          attempts: true,
+          leaseExpiresAt: true,
+          nextAttemptAt: true,
+          permanentFailure: true,
+        },
       })
+      const now = new Date()
       return {
         pending: rows.filter(
           (row) => row.status === 'PENDING' || row.status === 'QUEUED',
         ).length,
-        processing: rows.filter((row) => row.status === 'RUNNING').length,
+        processing: rows.filter(
+          (row) =>
+            row.status === 'RUNNING' &&
+            row.leaseExpiresAt !== null &&
+            row.leaseExpiresAt.getTime() > now.getTime(),
+        ).length,
         awaitingAcceptance: rows.filter(
           (row) =>
             row.status === 'FAILED' &&
             (row.lastError ?? '').startsWith('AWAITING_ACCEPTANCE'),
         ).length,
+        retryScheduled: rows.filter(
+          (row) =>
+            (row.status === 'RUNNING' &&
+              (row.leaseExpiresAt === null ||
+                row.leaseExpiresAt.getTime() <= now.getTime())) ||
+            (row.status === 'FAILED' &&
+              !row.permanentFailure &&
+              !(row.lastError ?? '').startsWith('AWAITING_ACCEPTANCE') &&
+              row.attempts < 3),
+        ).length,
+        failed: rows.filter(
+          (row) =>
+            row.status === 'FAILED' &&
+            !(row.lastError ?? '').startsWith('AWAITING_ACCEPTANCE') &&
+            (row.permanentFailure || row.attempts >= 3),
+        ).length,
       }
+    },
+
+    async listRefreshSweepScopes(limit) {
+      const rows = await getPrismaClient().reportCard.findMany({
+        where: {
+          versions: {
+            some: { batch: { releaseStatus: 'RELEASED' } },
+          },
+        },
+        select: {
+          schoolId: true,
+          academicYearId: true,
+          academicTermId: true,
+          classId: true,
+        },
+        distinct: ['schoolId', 'academicYearId', 'academicTermId', 'classId'],
+        orderBy: [
+          { schoolId: 'asc' },
+          { academicYearId: 'asc' },
+          { academicTermId: 'asc' },
+          { classId: 'asc' },
+        ],
+        take: Math.max(1, Math.min(limit, 50)),
+      })
+      return rows
     },
 
     async markBatchRunning(actor, batchId, requestedPupilCount) {

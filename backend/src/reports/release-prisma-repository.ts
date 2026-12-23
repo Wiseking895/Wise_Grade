@@ -231,6 +231,8 @@ async function progressMetadata(
   refreshPending: number
   refreshProcessing: number
   refreshAwaitingAcceptance: number
+  refreshRetryScheduled: number
+  refreshFailed: number
 }> {
   const audit = await prisma.auditLog.findFirst({
     where: {
@@ -265,16 +267,39 @@ async function progressMetadata(
   const refreshTasks = await prisma.reportRefreshTask.findMany({
     where: {
       batchId: row.id,
-      OR: [
-        { status: { in: ['PENDING', 'QUEUED', 'RUNNING'] } },
-        {
-          status: 'FAILED',
-          lastError: { startsWith: 'AWAITING_ACCEPTANCE' },
-        },
-      ],
+      status: { in: ['PENDING', 'QUEUED', 'RUNNING', 'FAILED'] },
     },
-    select: { status: true, lastError: true },
+    select: {
+      status: true,
+      lastError: true,
+      attempts: true,
+      leaseExpiresAt: true,
+      nextAttemptAt: true,
+      permanentFailure: true,
+    },
   })
+  const now = new Date()
+  const awaitingAcceptance = refreshTasks.filter(
+    (task) =>
+      task.status === 'FAILED' &&
+      (task.lastError ?? '').startsWith('AWAITING_ACCEPTANCE'),
+  ).length
+  const retryScheduled = refreshTasks.filter(
+    (task) =>
+      (task.status === 'RUNNING' &&
+        (task.leaseExpiresAt === null ||
+          task.leaseExpiresAt.getTime() <= now.getTime())) ||
+      (task.status === 'FAILED' &&
+        !task.permanentFailure &&
+        !(task.lastError ?? '').startsWith('AWAITING_ACCEPTANCE') &&
+        task.attempts < 3),
+  ).length
+  const failed = refreshTasks.filter(
+    (task) =>
+      task.status === 'FAILED' &&
+      !(task.lastError ?? '').startsWith('AWAITING_ACCEPTANCE') &&
+      (task.permanentFailure || task.attempts >= 3),
+  ).length
 
   return {
     processingCount: processing,
@@ -284,13 +309,14 @@ async function progressMetadata(
       (task) => task.status === 'PENDING' || task.status === 'QUEUED',
     ).length,
     refreshProcessing: refreshTasks.filter(
-      (task) => task.status === 'RUNNING',
-    ).length,
-    refreshAwaitingAcceptance: refreshTasks.filter(
       (task) =>
-        task.status === 'FAILED' &&
-        (task.lastError ?? '').startsWith('AWAITING_ACCEPTANCE'),
+        task.status === 'RUNNING' &&
+        task.leaseExpiresAt !== null &&
+        task.leaseExpiresAt.getTime() > now.getTime(),
     ).length,
+    refreshAwaitingAcceptance: awaitingAcceptance,
+    refreshRetryScheduled: retryScheduled,
+    refreshFailed: failed,
   }
 }
 
@@ -405,6 +431,8 @@ async function mapBatchRow(
     refreshPending: progress.refreshPending,
     refreshProcessing: progress.refreshProcessing,
     refreshAwaitingAcceptance: progress.refreshAwaitingAcceptance,
+    refreshRetryScheduled: progress.refreshRetryScheduled,
+    refreshFailed: progress.refreshFailed,
   }
 }
 

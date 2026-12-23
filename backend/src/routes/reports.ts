@@ -303,11 +303,16 @@ export function createReportsRouter(
     async (req, res, next) => {
       try {
         const input = parseBody(reportAssetSchema, req.body)
+        const actor = actorFromRequest(req)
         const asset = await service.uploadAsset(
-          actorFromRequest(req),
+          actor,
           input,
           auditFromRequest(req),
         )
+        await triggerReportRecovery(recovery, {
+          schoolId: actor.schoolId,
+          reason: 'REPORT_ASSET_UPDATED',
+        })
         res.status(201).json({
           data: { asset: toPublicReportAsset(asset) },
         })
@@ -782,9 +787,13 @@ export function createReportsRouter(
               previousVersion: task.previousVersion,
               newVersion: task.newVersion,
               status: task.status,
+              state: refresh?.taskState(task) ?? task.status,
               reason: task.reason,
               error: task.lastError,
               attempts: task.attempts,
+              permanentFailure: task.permanentFailure,
+              nextAttemptAt: task.nextAttemptAt,
+              leaseExpiresAt: task.leaseExpiresAt,
               requestedAt: task.requestedAt,
               startedAt: task.startedAt,
               completedAt: task.completedAt,

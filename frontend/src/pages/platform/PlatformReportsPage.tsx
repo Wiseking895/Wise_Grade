@@ -1672,9 +1672,20 @@ export default function PlatformReportsPage() {
                         <p className="text-gradely-muted">
                           {batch.progress.outdated ?? 0} awaiting refresh
                           {batch.progress.awaitingAcceptance
-                            ? ` (${batch.progress.awaitingAcceptance} awaiting acceptance)`
+                            ? ` (${batch.progress.awaitingAcceptance} awaiting academic acceptance)`
                             : ''}
                         </p>
+                        {(batch.progress.retryScheduled ?? 0) > 0 ? (
+                          <p className="text-gradely-muted">
+                            {batch.progress.retryScheduled} retry scheduled
+                          </p>
+                        ) : null}
+                        {(batch.progress.failedRefresh ?? 0) > 0 ? (
+                          <p className="font-semibold text-[#7a5400]">
+                            {batch.progress.failedRefresh} refresh failed
+                            permanently
+                          </p>
+                        ) : null}
                       </td>
                       <td className="px-5 py-3 font-semibold text-gradely-text">
                         {batch.progress.failed}
@@ -1833,7 +1844,7 @@ export default function PlatformReportsPage() {
                 ? formatDateTime(detail.progress.lastProgressUpdate)
                 : 'No progress recorded yet'}
             </p>
-            <dl className="mt-3 grid grid-cols-2 gap-3 text-xs sm:grid-cols-3 lg:grid-cols-8">
+            <dl className="mt-3 grid grid-cols-2 gap-3 text-xs sm:grid-cols-3 lg:grid-cols-5">
               {[
                 ['Total eligible', detail.progress.totalEligible],
                 ['Successful', detailSuccessful],
@@ -1845,6 +1856,14 @@ export default function PlatformReportsPage() {
                 [
                   'Awaiting refresh',
                   detail.progress.outdated ?? 0,
+                ],
+                [
+                  'Retry scheduled',
+                  detail.progress.retryScheduled ?? 0,
+                ],
+                [
+                  'Failed refresh',
+                  detail.progress.failedRefresh ?? 0,
                 ],
               ].map(([label, value]) => (
                 <div
@@ -1912,13 +1931,38 @@ export default function PlatformReportsPage() {
                 report.
               </p>
               {detail.progress.outdated ? (
-                <p className="flex items-center gap-2 text-sm font-semibold text-[#7a5400]">
-                  <RefreshCw aria-hidden="true" className="size-4" />
-                  {detail.progress.outdated} report refresh
-                  {detail.progress.outdated === 1 ? ' is' : 'es are'} queued or
-                  awaiting academic acceptance. The current released version
-                  stays available until the refreshed report is verified.
-                </p>
+                <div className="space-y-1">
+                  <p className="flex items-center gap-2 text-sm font-semibold text-[#7a5400]">
+                    <RefreshCw aria-hidden="true" className="size-4" />
+                    {detail.progress.outdated} report refresh
+                    {detail.progress.outdated === 1 ? ' is' : 'es are'} queued,
+                    processing, retry scheduled or awaiting academic acceptance.
+                    The current released version stays available until the
+                    refreshed report is verified.
+                  </p>
+                  {(detail.progress.awaitingAcceptance ?? 0) > 0 ? (
+                    <p className="text-xs text-gradely-muted">
+                      {detail.progress.awaitingAcceptance} awaiting academic
+                      acceptance from the school administrator before the
+                      replacement can be released.
+                    </p>
+                  ) : null}
+                  {(detail.progress.retryScheduled ?? 0) > 0 ? (
+                    <p className="text-xs text-gradely-muted">
+                      {detail.progress.retryScheduled} scheduled to retry
+                      automatically with bounded backoff; no manual release is
+                      needed.
+                    </p>
+                  ) : null}
+                  {(detail.progress.failedRefresh ?? 0) > 0 ? (
+                    <p className="text-xs font-semibold text-[#7a5400]">
+                      {detail.progress.failedRefresh} refresh
+                      {detail.progress.failedRefresh === 1 ? '' : 'es'} failed
+                      permanently after retries; the previous released version
+                      is preserved and the underlying failure needs attention.
+                    </p>
+                  ) : null}
+                </div>
               ) : null}
             </div>
           ) : detail.progress.status === 'RUNNING' || detail.progress.status === 'PENDING' ? (

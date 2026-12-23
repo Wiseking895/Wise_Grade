@@ -14,6 +14,15 @@ export type ReportRefreshStatus =
   | 'FAILED'
   | 'SUPERSEDED'
 
+export type ReportRefreshState =
+  | 'QUEUED'
+  | 'PROCESSING'
+  | 'AWAITING_ACCEPTANCE'
+  | 'RETRY_SCHEDULED'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'SUPERSEDED'
+
 export interface ReportRefreshTaskRecord {
   id: string
   schoolId: string
@@ -31,6 +40,10 @@ export interface ReportRefreshTaskRecord {
   status: ReportRefreshStatus
   attempts: number
   lastError: string | null
+  leaseOwner: string | null
+  leaseExpiresAt: Date | null
+  nextAttemptAt: Date | null
+  permanentFailure: boolean
   requestedAt: Date
   startedAt: Date | null
   completedAt: Date | null
@@ -63,6 +76,18 @@ export interface ReportRefreshTaskPatch {
   lastError?: string | null
   startedAt?: Date | null
   completedAt?: Date | null
+  leaseOwner?: string | null
+  leaseExpiresAt?: Date | null
+  nextAttemptAt?: Date | null
+  permanentFailure?: boolean
+}
+
+export interface ReportRefreshLeaseClaimInput {
+  now: Date
+  maxAttempts: number
+  /** Unique worker invocation owner; required for valid leases. */
+  owner?: string
+  leaseTtlMs?: number
 }
 
 export interface ReportRefreshTaskRepository {
@@ -74,7 +99,13 @@ export interface ReportRefreshTaskRepository {
 
   findByDedupeKey(dedupeKey: string): Promise<ReportRefreshTaskRecord | null>
 
-  /** Runnable tasks in creation order, respecting retry limits. */
+  /** Reclaims expired RUNNING leases and fails exhausted attempts. */
+  recoverExpiredLeases(
+    now: Date,
+    maxAttempts: number,
+  ): Promise<{ recovered: number; exhausted: number }>
+
+  /** Runnable tasks in creation order, respecting lease/retry limits. */
   listRunnable(
     now: Date,
     limit: number,
@@ -83,12 +114,17 @@ export interface ReportRefreshTaskRepository {
 
   claim(
     id: string,
-    input: { now: Date; maxAttempts: number },
+    input: ReportRefreshLeaseClaimInput,
   ): Promise<ReportRefreshTaskRecord | null>
 
+  /**
+   * Updates a task record. When `leaseOwner` is supplied the update is fenced
+   * so a stale worker can never overwrite a lease reclaimed by another worker.
+   */
   update(
     id: string,
     patch: ReportRefreshTaskPatch,
+    leaseOwner?: string,
   ): Promise<ReportRefreshTaskRecord | null>
 
   /** Marks older active tasks for a card as superseded by newer live data. */

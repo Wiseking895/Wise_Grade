@@ -2297,6 +2297,10 @@ model ReportRefreshTask {
   status            ReportRefreshStatus @default(PENDING)
   attempts          Int                 @default(0)
   lastError         String?             @db.VarChar(1000)
+  leaseOwner        String?             @db.VarChar(120)
+  leaseExpiresAt    DateTime?
+  nextAttemptAt     DateTime?
+  permanentFailure  Boolean             @default(false)
   requestedAt       DateTime            @default(now())
   startedAt         DateTime?
   completedAt       DateTime?
@@ -2305,5 +2309,6 @@ model ReportRefreshTask {
   @@index([schoolId, academicTermId, status])
   @@index([reportCardId, requestedAt])
   @@index([status, requestedAt])
+  @@index([status, nextAttemptAt])
 }
 

@@ -147,6 +147,10 @@ export interface AppOptions {
   /** Inject central stale-report refresh persistence/service for tests. */
   reportRefreshTaskRepository?: ReportRefreshTaskRepository
   reportRefreshService?: ReportRefreshService
+  /** Injectable refresh clock/retry bounds for deterministic tests. */
+  reportRefreshClock?: () => Date
+  reportRefreshRetryBaseDelayMs?: number
+  reportRefreshMaxRetryDelayMs?: number
   reportBatchLeaseStore?: BatchLeaseStore
   platformReportRateLimits?: PlatformReportsRouterOptions
   /** Injectable External Printer Access persistence/service for HTTP tests. */
@@ -326,13 +330,16 @@ export function createApp(options: AppOptions = {}): Express {
   const reportRefreshTaskRepository =
     options.reportRefreshTaskRepository ??
     (options.reportRepository || options.reportService
-      ? createMemoryReportRefreshTaskRepository()
+      ? createMemoryReportRefreshTaskRepository(options.reportRefreshClock)
       : createPrismaReportRefreshTaskRepository())
   const reportRefreshService =
     options.reportRefreshService ??
     new ReportRefreshService({
       reports: reportService,
       tasks: reportRefreshTaskRepository,
+      clock: options.reportRefreshClock,
+      retryBaseDelayMs: options.reportRefreshRetryBaseDelayMs,
+      maxRetryDelayMs: options.reportRefreshMaxRetryDelayMs,
       ...(options.reportRepository || options.reportService
         ? {}
         : {

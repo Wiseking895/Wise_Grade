@@ -80,6 +80,8 @@ export interface ReportRecoveryServiceOptions {
   triggerMaxBatches?: number
   /** Bounded number of batches handled by one scheduled reconciliation pass. */
   reconciliationMaxBatches?: number
+  /** Distinct released-report scopes checked for bypassed mutations per pass. */
+  reconciliationSweepScopes?: number
   /** Wall-clock budget for one scheduled reconciliation pass. */
   reconciliationBudgetMs?: number
 }
@@ -142,6 +144,7 @@ export class ReportRecoveryService {
   private readonly clock: () => Date
   private readonly triggerMaxBatches: number
   private readonly reconciliationMaxBatches: number
+  private readonly reconciliationSweepScopes: number
   private readonly reconciliationBudgetMs: number
   private readonly inFlightBatches = new Set<string>()
 
@@ -159,6 +162,10 @@ export class ReportRecoveryService {
     this.reconciliationMaxBatches = Math.max(
       1,
       Math.floor(options.reconciliationMaxBatches ?? 5),
+    )
+    this.reconciliationSweepScopes = Math.max(
+      1,
+      Math.floor(options.reconciliationSweepScopes ?? 4),
     )
     this.reconciliationBudgetMs = Math.max(
       1_000,
@@ -565,32 +572,25 @@ export class ReportRecoveryService {
       batchesQueued: 0,
       pupilsQueued: 0,
     }
+    const startedAt = Date.now()
+    const budgetMs = Math.max(
+      100,
+      options.budgetMs ?? this.reconciliationBudgetMs,
+    )
+    const deadlineAt = startedAt + budgetMs
+    const remaining = () => Math.max(0, deadlineAt - Date.now())
+    const now = options.now ?? this.clock()
 
     try {
       const maxBatches = Math.max(
         1,
         Math.floor(options.maxBatches ?? this.reconciliationMaxBatches),
       )
-      const budgetMs = Math.max(
-        1_000,
-        options.budgetMs ?? this.reconciliationBudgetMs,
-      )
-      const startedAt = Date.now()
-      const now = options.now ?? this.clock()
       const candidates = await this.repository.listActiveFailureCandidates({
         batchStatuses: ['FAILED', 'COMPLETED_WITH_FAILURES'],
         releaseStatuses: ['APPROVED'],
         limit: 300,
       })
-
-      if (candidates.length === 0) {
-        try {
-          await this.refresh?.processPending({ budgetMs: 15_000 })
-        } catch {
-          // Stale refresh processing is bounded and best-effort.
-        }
-        return summary
-      }
 
       const byBatch = new Map<string, ReportRecoveryCandidate[]>()
       for (const candidate of candidates) {
@@ -602,7 +602,7 @@ export class ReportRecoveryService {
       for (const [batchId, batchCandidates] of byBatch) {
         if (
           summary.batchesChecked >= maxBatches ||
-          Date.now() - startedAt >= budgetMs
+          remaining() <= 0
         ) {
           break
         }
@@ -620,7 +620,7 @@ export class ReportRecoveryService {
           continue
         }
 
-        if (Date.now() - startedAt >= budgetMs) {
+        if (remaining() <= 0) {
           break
         }
 
@@ -648,10 +648,38 @@ export class ReportRecoveryService {
       // Scheduled recovery never throws to the worker/cron endpoint.
     }
 
-    try {
-      await this.refresh?.processPending({ budgetMs: 15_000 })
-    } catch {
-      // Stale refresh processing is bounded and best-effort.
+    // Periodic bounded stale sweep catches authorised mutations that bypassed
+    // an in-request trigger while the browser/session was offline.
+    if (this.refresh && remaining() >= 250) {
+      try {
+        const scopes = await this.repository.listRefreshSweepScopes?.(
+          this.reconciliationSweepScopes,
+        )
+        for (const scope of scopes ?? []) {
+          if (remaining() < 250) break
+          await this.refresh.detectStale({
+            schoolId: scope.schoolId,
+            academicYearId: scope.academicYearId,
+            academicTermId: scope.academicTermId,
+            classId: scope.classId,
+            reason: 'SCHEDULED_STALE_SWEEP',
+          })
+        }
+      } catch {
+        // Stale sweep is bounded and best-effort.
+      }
+    }
+
+    const refreshBudgetMs = remaining()
+    if (this.refresh && refreshBudgetMs >= 200) {
+      try {
+        await this.refresh.processPending({
+          limit: 25,
+          budgetMs: refreshBudgetMs,
+        })
+      } catch {
+        // Stale refresh processing is bounded and best-effort.
+      }
     }
 
     return summary

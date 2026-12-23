@@ -24,6 +24,10 @@ function mapTask(row: {
   status: string
   attempts: number
   lastError: string | null
+  leaseOwner: string | null
+  leaseExpiresAt: Date | null
+  nextAttemptAt: Date | null
+  permanentFailure: boolean
   requestedAt: Date
   startedAt: Date | null
   completedAt: Date | null
@@ -46,6 +50,10 @@ function mapTask(row: {
     status: row.status as ReportRefreshStatus,
     attempts: row.attempts,
     lastError: row.lastError,
+    leaseOwner: row.leaseOwner,
+    leaseExpiresAt: row.leaseExpiresAt,
+    nextAttemptAt: row.nextAttemptAt,
+    permanentFailure: row.permanentFailure,
     requestedAt: row.requestedAt,
     startedAt: row.startedAt,
     completedAt: row.completedAt,
@@ -53,15 +61,50 @@ function mapTask(row: {
   }
 }
 
-function runnableWhere(maxAttempts: number): Prisma.ReportRefreshTaskWhereInput {
+function runnableWhere(
+  now: Date,
+  maxAttempts: number,
+): Prisma.ReportRefreshTaskWhereInput {
   return {
-    OR: [
-      { status: { in: ['PENDING', 'QUEUED'] } },
+    AND: [
       {
-        status: 'FAILED',
-        attempts: { lt: maxAttempts },
-        NOT: { lastError: { startsWith: 'AWAITING_ACCEPTANCE' } },
+        OR: [
+          { status: { in: ['PENDING', 'QUEUED'] } },
+          {
+            status: 'FAILED',
+            permanentFailure: false,
+            attempts: { lt: maxAttempts },
+            AND: [
+              {
+                OR: [
+                  { lastError: null },
+                  {
+                    NOT: {
+                      lastError: { startsWith: 'AWAITING_ACCEPTANCE' },
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
       },
+      {
+        OR: [
+          { nextAttemptAt: null },
+          { nextAttemptAt: { lte: now } },
+        ],
+      },
+    ],
+  }
+}
+
+function expiredLeaseWhere(now: Date): Prisma.ReportRefreshTaskWhereInput {
+  return {
+    status: 'RUNNING',
+    OR: [
+      { leaseExpiresAt: null },
+      { leaseExpiresAt: { lte: now } },
     ],
   }
 }
@@ -125,9 +168,49 @@ export function createPrismaReportRefreshTaskRepository(): ReportRefreshTaskRepo
       return row ? mapTask(row) : null
     },
 
-    async listRunnable(_now, limit, maxAttempts) {
+    async recoverExpiredLeases(now, maxAttempts) {
+      const prisma = getPrismaClient()
+      return prisma.$transaction(async (tx) => {
+        const exhausted = await tx.reportRefreshTask.updateMany({
+          where: {
+            ...expiredLeaseWhere(now),
+            attempts: { gte: maxAttempts },
+          },
+          data: {
+            status: 'FAILED',
+            permanentFailure: true,
+            lastError:
+              'LEASE_EXPIRED: worker stopped after the maximum number of attempts',
+            leaseOwner: null,
+            leaseExpiresAt: null,
+            nextAttemptAt: null,
+            completedAt: now,
+          },
+        })
+
+        const recovered = await tx.reportRefreshTask.updateMany({
+          where: {
+            ...expiredLeaseWhere(now),
+            attempts: { lt: maxAttempts },
+          },
+          data: {
+            status: 'PENDING',
+            permanentFailure: false,
+            lastError: 'LEASE_EXPIRED: previous worker lease expired',
+            leaseOwner: null,
+            leaseExpiresAt: null,
+            nextAttemptAt: null,
+            completedAt: null,
+          },
+        })
+
+        return { recovered: recovered.count, exhausted: exhausted.count }
+      })
+    },
+
+    async listRunnable(now, limit, maxAttempts) {
       const rows = await getPrismaClient().reportRefreshTask.findMany({
-        where: runnableWhere(maxAttempts),
+        where: runnableWhere(now, maxAttempts),
         orderBy: [{ requestedAt: 'asc' }, { id: 'asc' }],
         take: Math.max(1, Math.min(limit, 100)),
       })
@@ -136,14 +219,26 @@ export function createPrismaReportRefreshTaskRepository(): ReportRefreshTaskRepo
 
     async claim(id, input) {
       const prisma = getPrismaClient()
+      const leaseOwner = input.owner ?? 'report-refresh-worker'
+      const leaseExpiresAt = new Date(
+        input.now.getTime() + Math.max(1_000, input.leaseTtlMs ?? 60_000),
+      )
+
       return prisma.$transaction(async (tx) => {
         const changed = await tx.reportRefreshTask.updateMany({
-          where: { id, ...runnableWhere(input.maxAttempts) },
+          where: {
+            AND: [{ id }, runnableWhere(input.now, input.maxAttempts)],
+          },
           data: {
             status: 'RUNNING',
             attempts: { increment: 1 },
             startedAt: input.now,
+            completedAt: null,
             lastError: null,
+            permanentFailure: false,
+            nextAttemptAt: null,
+            leaseOwner,
+            leaseExpiresAt,
           },
         })
 
@@ -156,7 +251,7 @@ export function createPrismaReportRefreshTaskRepository(): ReportRefreshTaskRepo
       })
     },
 
-    async update(id, patch) {
+    async update(id, patch, leaseOwner) {
       const data: Prisma.ReportRefreshTaskUpdateManyMutationInput = {}
 
       if (patch.status !== undefined) data.status = patch.status
@@ -166,11 +261,30 @@ export function createPrismaReportRefreshTaskRepository(): ReportRefreshTaskRepo
       if (patch.lastError !== undefined) data.lastError = patch.lastError
       if (patch.startedAt !== undefined) data.startedAt = patch.startedAt
       if (patch.completedAt !== undefined) data.completedAt = patch.completedAt
+      if (patch.leaseOwner !== undefined) data.leaseOwner = patch.leaseOwner
+      if (patch.leaseExpiresAt !== undefined) {
+        data.leaseExpiresAt = patch.leaseExpiresAt
+      }
+      if (patch.nextAttemptAt !== undefined) {
+        data.nextAttemptAt = patch.nextAttemptAt
+      }
+      if (patch.permanentFailure !== undefined) {
+        data.permanentFailure = patch.permanentFailure
+      }
 
       const prisma = getPrismaClient()
 
       if (Object.keys(data).length > 0) {
-        await prisma.reportRefreshTask.updateMany({ where: { id }, data })
+        const result = await prisma.reportRefreshTask.updateMany({
+          where: {
+            id,
+            ...(leaseOwner !== undefined ? { leaseOwner } : {}),
+          },
+          data,
+        })
+        if (result.count === 0) {
+          return null
+        }
       }
 
       const row = await prisma.reportRefreshTask.findUnique({ where: { id } })
@@ -183,10 +297,7 @@ export function createPrismaReportRefreshTaskRepository(): ReportRefreshTaskRepo
         reportCardId: input.reportCardId,
         OR: [
           { status: { in: ['PENDING', 'QUEUED', 'RUNNING'] } },
-          {
-            status: 'FAILED',
-            lastError: { startsWith: 'AWAITING_ACCEPTANCE' },
-          },
+          { status: 'FAILED', permanentFailure: false },
         ],
         ...(input.keepDedupeKey
           ? { dedupeKey: { not: input.keepDedupeKey } }
@@ -194,7 +305,13 @@ export function createPrismaReportRefreshTaskRepository(): ReportRefreshTaskRepo
       }
       const result = await prisma.reportRefreshTask.updateMany({
         where,
-        data: { status: 'SUPERSEDED', completedAt: input.now },
+        data: {
+          status: 'SUPERSEDED',
+          completedAt: input.now,
+          nextAttemptAt: null,
+          leaseOwner: null,
+          leaseExpiresAt: null,
+        },
       })
       return result.count
     },

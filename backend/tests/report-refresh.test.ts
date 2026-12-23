@@ -158,6 +158,7 @@ describe('central stale-report detection and regeneration', () => {
   let data: ReportGenerationData
   let adaId: string
   let adaCardId: string
+  let refreshNow: Date
 
   const cronSecret = 'test-cron-secret'
   const workerStub = {
@@ -165,6 +166,7 @@ describe('central stale-report detection and regeneration', () => {
   } as unknown as ReportWorkerService
 
   beforeEach(async () => {
+    refreshNow = new Date('2026-12-23T10:00:00.000Z')
     auth = new FakeAuthRepository()
     schools = new FakeSchoolRepository(auth)
     reports = new FakeReportRepository()
@@ -183,6 +185,9 @@ describe('central stale-report detection and regeneration', () => {
       reportRepository: reports,
       reportStorage: storage,
       reportService,
+      reportRefreshClock: () => refreshNow,
+      reportRefreshRetryBaseDelayMs: 5_000,
+      reportRefreshMaxRetryDelayMs: 60_000,
       printerAccessRepository: printerRepo,
       printerAccessService: printerService,
       printerAccessRateLimit: { windowMs: 60_000, max: 100 },
@@ -309,9 +314,12 @@ describe('central stale-report detection and regeneration', () => {
       previousVersion: number | null
       newVersion: number | null
       status: string
+      state?: string
       reason: string
       error: string | null
       attempts: number
+      nextAttemptAt?: string | null
+      permanentFailure?: boolean
     }>
   }
 
@@ -891,7 +899,8 @@ describe('central stale-report detection and regeneration', () => {
           .reportRefreshService as ReportRefreshService
         const failedRun = await refresh.processPending({ budgetMs: 30_000 })
         expect(failedRun.tasksChecked).toBe(3)
-        expect(failedRun.tasksFailed).toBe(3)
+        expect(failedRun.tasksRetryScheduled).toBe(3)
+        expect(failedRun.tasksFailed).toBe(0)
         expect(failedRun.tasksCompleted).toBe(0)
       } finally {
         storage.putObject = originalPut
@@ -903,6 +912,9 @@ describe('central stale-report detection and regeneration', () => {
         expect(task.status).toBe('FAILED')
         expect(task.attempts).toBe(1)
         expect(task.error).toContain('storage unavailable')
+        expect(task.state).toBe('RETRY_SCHEDULED')
+        expect(task.permanentFailure).toBe(false)
+        expect(task.nextAttemptAt).not.toBeNull()
       }
       expect(reports.versions.size).toBe(3)
       expect(reports.cards.size).toBe(3)
@@ -918,6 +930,8 @@ describe('central stale-report detection and regeneration', () => {
         'BRIGHT WORLD ACADEMY',
       )
 
+      // The bounded backoff has elapsed; the next scheduled cron run retries.
+      refreshNow = new Date(refreshNow.getTime() + 6_000)
       await driveCronUntilSettled()
       const retried = await listRefreshTasks()
       expect(retried).toHaveLength(3)

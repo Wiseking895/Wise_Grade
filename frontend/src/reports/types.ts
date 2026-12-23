@@ -27,6 +27,7 @@ export type ReportOverallStatus =
   | 'OUTDATED'
   | 'REFRESHING'
   | 'AWAITING_ACCEPTANCE'
+  | 'RETRY_SCHEDULED'
   | 'PENDING'
   | 'RUNNING'
   | 'FAILED'
@@ -60,6 +61,8 @@ export interface ReportReleaseProgress {
   successPercentage?: number
   awaitingAcceptance?: number
   outdated?: number
+  retryScheduled?: number
+  failedRefresh?: number
   lastProgressUpdate: string | null
 }
 export type ReportReleaseStatus =
@@ -320,6 +323,15 @@ export type ReportRefreshStatus =
   | 'FAILED'
   | 'SUPERSEDED'
 
+export type ReportRefreshState =
+  | 'QUEUED'
+  | 'PROCESSING'
+  | 'AWAITING_ACCEPTANCE'
+  | 'RETRY_SCHEDULED'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'SUPERSEDED'
+
 export interface ReportRefreshTask {
   id: string
   reportCardId: string
@@ -330,9 +342,13 @@ export interface ReportRefreshTask {
   previousVersion: number | null
   newVersion: number | null
   status: ReportRefreshStatus
+  state?: ReportRefreshState
   reason: string
   error: string | null
   attempts: number
+  permanentFailure?: boolean
+  nextAttemptAt?: string | null
+  leaseExpiresAt?: string | null
   requestedAt: string
   startedAt: string | null
   completedAt: string | null

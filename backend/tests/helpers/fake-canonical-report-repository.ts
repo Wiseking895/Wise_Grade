@@ -20,8 +20,6 @@ import {
   type StoredVersion,
 } from './fake-report-repository.js'
 
-const AWAITING_ACCEPTANCE = 'AWAITING_ACCEPTANCE'
-
 function fullName(pupil: {
   firstName: string
   lastName: string
@@ -52,9 +50,14 @@ export class FakeCanonicalReportRepository
   implements ReportRepository
 {
   private refreshTasks: ReportRefreshTaskRepository | null = null
+  private refreshClock: () => Date = () => new Date()
 
-  attachRefreshTasks(tasks: ReportRefreshTaskRepository): void {
+  attachRefreshTasks(
+    tasks: ReportRefreshTaskRepository,
+    clock?: () => Date,
+  ): void {
     this.refreshTasks = tasks
+    if (clock) this.refreshClock = clock
   }
 
   private releaseStatusForVersion(
@@ -293,23 +296,94 @@ export class FakeCanonicalReportRepository
     pending: number
     processing: number
     awaitingAcceptance: number
+    retryScheduled: number
+    failed: number
   }> {
     if (!this.refreshTasks) {
-      return { pending: 0, processing: 0, awaitingAcceptance: 0 }
+      return {
+        pending: 0,
+        processing: 0,
+        awaitingAcceptance: 0,
+        retryScheduled: 0,
+        failed: 0,
+      }
     }
     const tasks = await this.refreshTasks.list({ limit: 500 })
     const scoped = tasks.filter((task) => task.batchId === batchId)
+    const now = this.refreshClock()
+    const isAwaiting = (task: (typeof scoped)[number]) =>
+      task.status === 'FAILED' &&
+      (task.lastError ?? '').startsWith('AWAITING_ACCEPTANCE')
+    const isPermanent = (task: (typeof scoped)[number]) =>
+      task.status === 'FAILED' &&
+      !isAwaiting(task) &&
+      (task.permanentFailure || task.attempts >= 3)
     return {
       pending: scoped.filter(
         (task) => task.status === 'PENDING' || task.status === 'QUEUED',
       ).length,
-      processing: scoped.filter((task) => task.status === 'RUNNING').length,
-      awaitingAcceptance: scoped.filter(
+      processing: scoped.filter(
         (task) =>
-          task.status === 'FAILED' &&
-          (task.lastError ?? '').startsWith(AWAITING_ACCEPTANCE),
+          task.status === 'RUNNING' &&
+          task.leaseExpiresAt !== null &&
+          task.leaseExpiresAt.getTime() > now.getTime(),
       ).length,
+      awaitingAcceptance: scoped.filter(isAwaiting).length,
+      retryScheduled: scoped.filter(
+        (task) =>
+          (task.status === 'RUNNING' &&
+            (task.leaseExpiresAt === null ||
+              task.leaseExpiresAt.getTime() <= now.getTime())) ||
+          (task.status === 'FAILED' &&
+            !isAwaiting(task) &&
+            !isPermanent(task)),
+      ).length,
+      failed: scoped.filter(isPermanent).length,
     }
+  }
+
+  async listRefreshSweepScopes(limit: number): Promise<
+    Array<{
+      schoolId: string
+      academicYearId: string
+      academicTermId: string
+      classId: string
+    }>
+  > {
+    const scopes = new Map<
+      string,
+      {
+        schoolId: string
+        academicYearId: string
+        academicTermId: string
+        classId: string
+      }
+    >()
+
+    for (const version of this.versions.values()) {
+      if (this.releaseStatusForVersion(version) !== 'RELEASED') continue
+      const card = [...this.cards.values()].find(
+        (item) => item.id === version.reportCardId,
+      )
+      if (!card) continue
+      const key = [
+        card.schoolId,
+        card.academicYearId,
+        card.academicTermId,
+        card.classId,
+      ].join('|')
+      if (!scopes.has(key)) {
+        scopes.set(key, {
+          schoolId: card.schoolId,
+          academicYearId: card.academicYearId,
+          academicTermId: card.academicTermId,
+          classId: card.classId,
+        })
+      }
+      if (scopes.size >= Math.max(1, limit)) break
+    }
+
+    return [...scopes.values()]
   }
 
   override async listRunnableBatches(limit: number) {

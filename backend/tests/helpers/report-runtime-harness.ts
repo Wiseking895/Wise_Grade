@@ -282,6 +282,8 @@ export class SyncedReleaseRepository extends FakeReportReleaseRepository {
       record.refreshPending = counts.pending
       record.refreshProcessing = counts.processing
       record.refreshAwaitingAcceptance = counts.awaitingAcceptance
+      record.refreshRetryScheduled = counts.retryScheduled ?? 0
+      record.refreshFailed = counts.failed ?? 0
     }
   }
 
@@ -385,6 +387,10 @@ export interface ReportRuntimeOptions {
   /** Opt into the production canonical batch contract in the fake repository. */
   canonical?: boolean
   refreshClock?: () => Date
+  refreshRetryBaseDelayMs?: number
+  refreshMaxRetryDelayMs?: number
+  refreshLeaseTtlMs?: number
+  refreshMaxAttempts?: number
   worker?: Partial<
     Pick<
       ReportWorkerOptions,
@@ -439,7 +445,7 @@ export function createReportRuntime(
     options.refreshClock,
   )
   if (repository instanceof FakeCanonicalReportRepository) {
-    repository.attachRefreshTasks(refreshTasks)
+    repository.attachRefreshTasks(refreshTasks, options.refreshClock)
   }
   const reportService = new ReportService({
     repository,
@@ -451,6 +457,10 @@ export function createReportRuntime(
     reports: reportService,
     tasks: refreshTasks,
     clock: options.refreshClock,
+    retryBaseDelayMs: options.refreshRetryBaseDelayMs,
+    maxRetryDelayMs: options.refreshMaxRetryDelayMs,
+    leaseTtlMs: options.refreshLeaseTtlMs,
+    maxAttempts: options.refreshMaxAttempts,
   })
   const releaseService = new ReportReleaseService({
     repository: releaseRepository,

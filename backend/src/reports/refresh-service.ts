@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { HttpError } from '../errors/http-error.js'
 import { sha256 } from '../storage/storage.js'
-import type { ReportRefreshTaskRepository } from './refresh-repository.js'
+import type {
+  ReportRefreshState,
+  ReportRefreshStatus,
+  ReportRefreshTaskRecord,
+  ReportRefreshTaskRepository,
+} from './refresh-repository.js'
 import type { ReportCardRecord, ReportVersionRecord } from './repository.js'
 import type { ReportService } from './service.js'
 import { ReportSourceChangedError } from './service.js'
@@ -30,6 +35,8 @@ export interface ReportRefreshRunSummary {
   tasksSuperseded: number
   tasksFailed: number
   tasksAwaitingAcceptance: number
+  tasksRecovered: number
+  tasksRetryScheduled: number
 }
 
 export interface ReportRefreshServiceOptions {
@@ -38,8 +45,76 @@ export interface ReportRefreshServiceOptions {
   clock?: () => Date
   maxTasksPerRun?: number
   maxAttempts?: number
+  /** Lease duration for one claimed refresh task. */
+  leaseTtlMs?: number
+  /** First retry delay; doubles per failed attempt up to maxRetryDelayMs. */
+  retryBaseDelayMs?: number
+  maxRetryDelayMs?: number
+  /** Optional stable worker owner prefix (unique suffix per run is added). */
+  ownerId?: string
   /** Best-effort kick after queueing so long-running runtimes can start now. */
   onTasksQueued?: () => void
+}
+
+function awaitingAcceptance(task: {
+  status: string
+  lastError: string | null
+}): boolean {
+  return (
+    task.status === 'FAILED' &&
+    (task.lastError ?? '').startsWith('AWAITING_ACCEPTANCE')
+  )
+}
+
+/**
+ * Derives the observable task state from persisted status, lease validity,
+ * retry schedule and permanent-failure marker. RUNNING only means Processing
+ * while a lease is still valid; stale or legacy RUNNING rows are recoverable.
+ */
+export function deriveReportRefreshState(
+  task: Pick<
+    ReportRefreshTaskRecord,
+    | 'status'
+    | 'lastError'
+    | 'attempts'
+    | 'leaseExpiresAt'
+    | 'nextAttemptAt'
+    | 'permanentFailure'
+  >,
+  now: Date,
+  maxAttempts = 3,
+): ReportRefreshState {
+  if (task.status === 'COMPLETED') return 'COMPLETED'
+  if (task.status === 'SUPERSEDED') return 'SUPERSEDED'
+  if (task.status === 'PENDING' || task.status === 'QUEUED') return 'QUEUED'
+
+  if (task.status === 'RUNNING') {
+    return task.leaseExpiresAt &&
+      task.leaseExpiresAt.getTime() > now.getTime()
+      ? 'PROCESSING'
+      : 'RETRY_SCHEDULED'
+  }
+
+  if (awaitingAcceptance(task)) return 'AWAITING_ACCEPTANCE'
+
+  if (task.permanentFailure || task.attempts >= maxAttempts) return 'FAILED'
+
+  return 'RETRY_SCHEDULED'
+}
+
+function isPermanentRefreshFailure(error: unknown, message: string): boolean {
+  if (error instanceof HttpError) {
+    return (
+      error.statusCode >= 400 &&
+      error.statusCode < 500 &&
+      error.statusCode !== 408 &&
+      error.statusCode !== 429
+    )
+  }
+
+  return /no longer (exists|available)|not attached to a batch|not actively enrolled|report data could not be built/i.test(
+    message,
+  )
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -213,6 +288,10 @@ export class ReportRefreshService {
   private readonly clock: () => Date
   private readonly maxTasksPerRun: number
   private readonly maxAttempts: number
+  private readonly leaseTtlMs: number
+  private readonly retryBaseDelayMs: number
+  private readonly maxRetryDelayMs: number
+  private readonly ownerId: string
   private readonly onTasksQueued?: () => void
   private running = false
 
@@ -222,7 +301,31 @@ export class ReportRefreshService {
     this.clock = options.clock ?? (() => new Date())
     this.maxTasksPerRun = Math.max(1, options.maxTasksPerRun ?? 10)
     this.maxAttempts = Math.max(1, options.maxAttempts ?? 3)
+    this.leaseTtlMs = Math.max(5_000, options.leaseTtlMs ?? 60_000)
+    this.retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 15_000)
+    this.maxRetryDelayMs = Math.max(
+      this.retryBaseDelayMs,
+      options.maxRetryDelayMs ?? 300_000,
+    )
+    this.ownerId = options.ownerId ?? 'report-refresh-worker'
     this.onTasksQueued = options.onTasksQueued
+  }
+
+  /** Observable state for API/dashboard display using the configured limits. */
+  taskState(
+    task: ReportRefreshTaskRecord,
+    now: Date = this.clock(),
+  ): ReportRefreshState {
+    return deriveReportRefreshState(task, now, this.maxAttempts)
+  }
+
+  private retryDelayMs(attempts: number): number {
+    if (this.retryBaseDelayMs === 0) return 0
+    const exponent = Math.max(0, attempts - 1)
+    return Math.min(
+      this.maxRetryDelayMs,
+      this.retryBaseDelayMs * 2 ** Math.min(exponent, 10),
+    )
   }
 
   async detectStale(
@@ -411,16 +514,24 @@ export class ReportRefreshService {
             !created &&
             task.status === 'FAILED' &&
             !(task.lastError ?? '').startsWith('AWAITING_ACCEPTANCE') &&
+            !task.permanentFailure &&
             task.attempts < this.maxAttempts
           ) {
             await this.tasks.update(task.id, {
               status: 'PENDING',
               lastError: null,
               completedAt: null,
+              nextAttemptAt: null,
+              leaseOwner: null,
+              leaseExpiresAt: null,
             })
           }
 
-          if (created || task.status === 'FAILED' || task.status === 'SUPERSEDED') {
+          if (
+            created ||
+            task.status === 'FAILED' ||
+            task.status === 'SUPERSEDED'
+          ) {
             summary.tasksQueued += 1
             queuedAny = true
           }
@@ -453,6 +564,8 @@ export class ReportRefreshService {
       tasksSuperseded: 0,
       tasksFailed: 0,
       tasksAwaitingAcceptance: 0,
+      tasksRecovered: 0,
+      tasksRetryScheduled: 0,
     }
 
     if (this.running) {
@@ -461,10 +574,18 @@ export class ReportRefreshService {
 
     this.running = true
     const startedAt = Date.now()
-    const budgetMs = Math.max(1_000, options.budgetMs ?? 45_000)
+    const budgetMs = Math.max(100, options.budgetMs ?? 45_000)
     const limit = Math.max(1, Math.min(options.limit ?? this.maxTasksPerRun, 100))
+    const runOwner = `${this.ownerId}:${randomUUID()}`
 
     try {
+      const recovery = await this.tasks.recoverExpiredLeases(
+        this.clock(),
+        this.maxAttempts,
+      )
+      summary.tasksRecovered = recovery.recovered
+      if (recovery.exhausted > 0) summary.tasksFailed += recovery.exhausted
+
       const runnable = await this.tasks.listRunnable(
         this.clock(),
         limit,
@@ -477,6 +598,8 @@ export class ReportRefreshService {
         const claimed = await this.tasks.claim(candidate.id, {
           now: this.clock(),
           maxAttempts: this.maxAttempts,
+          owner: runOwner,
+          leaseTtlMs: this.leaseTtlMs,
         })
 
         if (!claimed) continue
@@ -504,27 +627,33 @@ export class ReportRefreshService {
     schoolId: string
     academicTermId?: string
     reportCardId?: string
-    statuses?: Array<
-      'PENDING' | 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'SUPERSEDED'
-    >
+    statuses?: ReportRefreshStatus[]
     limit?: number
   }) {
     return this.tasks.list(filter)
   }
 
-  private async processClaimed(task: {
-    id: string
-    schoolId: string
-    academicYearId: string
-    academicTermId: string
-    classId: string
-    pupilId: string
-    reportCardId: string
-    batchId: string | null
-    sourceFingerprint: string
-    previousVersion: number | null
-  }): Promise<keyof ReportRefreshRunSummary> {
+  private async processClaimed(
+    task: ReportRefreshTaskRecord,
+  ): Promise<
+    | 'tasksCompleted'
+    | 'tasksSuperseded'
+    | 'tasksFailed'
+    | 'tasksAwaitingAcceptance'
+    | 'tasksRetryScheduled'
+  > {
     const now = this.clock()
+    const leaseOwner = task.leaseOwner ?? undefined
+    const clearLease = {
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    } as const
+
+    const finish = async (
+      patch: Parameters<ReportRefreshTaskRepository['update']>[1],
+    ) => {
+      await this.tasks.update(task.id, patch, leaseOwner)
+    }
 
     try {
       const latest = await this.reports.latestReleasedForRefresh(
@@ -533,10 +662,13 @@ export class ReportRefreshService {
       )
 
       if (!latest) {
-        await this.tasks.update(task.id, {
+        await finish({
           status: 'FAILED',
+          permanentFailure: true,
           lastError: 'The released report card or version no longer exists.',
+          nextAttemptAt: null,
           completedAt: now,
+          ...clearLease,
         })
         return 'tasksFailed'
       }
@@ -549,11 +681,14 @@ export class ReportRefreshService {
         latestFingerprintHash === task.sourceFingerprint &&
         latest.version.version !== (task.previousVersion ?? -1)
       ) {
-        await this.tasks.update(task.id, {
+        await finish({
           status: 'COMPLETED',
           newVersion: latest.version.version,
           lastError: null,
+          permanentFailure: false,
+          nextAttemptAt: null,
           completedAt: now,
+          ...clearLease,
         })
         return 'tasksCompleted'
       }
@@ -569,21 +704,27 @@ export class ReportRefreshService {
       const live = liveByPupil.get(task.pupilId)
 
       if (!live || !live.snapshot) {
-        await this.tasks.update(task.id, {
+        await finish({
           status: 'FAILED',
+          permanentFailure: true,
           lastError: `Live report data could not be built: ${
             live?.failure?.message ?? 'Pupil is not actively enrolled.'
           }`.slice(0, 900),
+          nextAttemptAt: null,
           completedAt: now,
+          ...clearLease,
         })
         return 'tasksFailed'
       }
 
       if (live.snapshot.fingerprint === latest.snapshot.fingerprint) {
-        await this.tasks.update(task.id, {
+        await finish({
           status: 'SUPERSEDED',
           lastError: 'Live report already matches the latest released version.',
+          permanentFailure: false,
+          nextAttemptAt: null,
           completedAt: now,
+          ...clearLease,
         })
         return 'tasksSuperseded'
       }
@@ -592,9 +733,13 @@ export class ReportRefreshService {
       const liveAccepted = live.snapshot.source?.acceptedSubmissions ?? 0
 
       if (liveAccepted < storedAccepted) {
-        await this.tasks.update(task.id, {
+        await finish({
           status: 'FAILED',
+          permanentFailure: false,
+          nextAttemptAt: null,
+          completedAt: null,
           lastError: `AWAITING_ACCEPTANCE:stored=${storedAccepted},live=${liveAccepted}`,
+          ...clearLease,
         })
         return 'tasksAwaitingAcceptance'
       }
@@ -610,11 +755,14 @@ export class ReportRefreshService {
         if (
           refreshedLatest.snapshot.fingerprint === live.snapshot.fingerprint
         ) {
-          await this.tasks.update(task.id, {
+          await finish({
             status: 'COMPLETED',
             newVersion: refreshedLatest.version.version,
             lastError: null,
+            permanentFailure: false,
+            nextAttemptAt: null,
             completedAt: this.clock(),
+            ...clearLease,
           })
           return 'tasksCompleted'
         }
@@ -624,10 +772,13 @@ export class ReportRefreshService {
         (refreshedLatest ?? latest).version.batchId ?? task.batchId
 
       if (!batchId) {
-        await this.tasks.update(task.id, {
+        await finish({
           status: 'FAILED',
+          permanentFailure: true,
           lastError: 'The released report version is not attached to a batch.',
+          nextAttemptAt: null,
           completedAt: now,
+          ...clearLease,
         })
         return 'tasksFailed'
       }
@@ -652,12 +803,15 @@ export class ReportRefreshService {
           snapshot: live.snapshot,
         })
 
-      await this.tasks.update(task.id, {
+      await finish({
         status: 'COMPLETED',
         batchId,
         newVersion: saved.version,
         lastError: null,
+        permanentFailure: false,
+        nextAttemptAt: null,
         completedAt: this.clock(),
+        ...clearLease,
       })
       return 'tasksCompleted'
     } catch (error) {
@@ -665,23 +819,63 @@ export class ReportRefreshService {
         // Source data changed while rendering. Never mark the stale PDF
         // current: requeue the task against fresh source data and reset the
         // attempt budget so a burst of edits cannot exhaust it.
-        await this.tasks.update(task.id, {
+        await finish({
           status: 'PENDING',
           attempts: 0,
           lastError: null,
           startedAt: null,
           completedAt: null,
+          permanentFailure: false,
+          nextAttemptAt: null,
+          ...clearLease,
         })
         return 'tasksSuperseded'
       }
       const message = errorMessage(error)
       const awaiting = message.startsWith('AWAITING_ACCEPTANCE')
-      await this.tasks.update(task.id, {
+
+      if (awaiting) {
+        await finish({
+          status: 'FAILED',
+          lastError: message,
+          permanentFailure: false,
+          nextAttemptAt: null,
+          completedAt: null,
+          ...clearLease,
+        })
+        return 'tasksAwaitingAcceptance'
+      }
+
+      const permanent =
+        isPermanentRefreshFailure(error, message) ||
+        task.attempts >= this.maxAttempts
+
+      if (permanent) {
+        await finish({
+          status: 'FAILED',
+          lastError:
+            task.attempts >= this.maxAttempts &&
+            !isPermanentRefreshFailure(error, message)
+              ? `RETRY_EXHAUSTED: ${message}`.slice(0, 900)
+              : message,
+          permanentFailure: true,
+          nextAttemptAt: null,
+          completedAt: this.clock(),
+          ...clearLease,
+        })
+        return 'tasksFailed'
+      }
+
+      const delayMs = this.retryDelayMs(task.attempts)
+      await finish({
         status: 'FAILED',
         lastError: message,
-        ...(awaiting ? {} : { completedAt: this.clock() }),
+        permanentFailure: false,
+        nextAttemptAt: new Date(this.clock().getTime() + delayMs),
+        completedAt: null,
+        ...clearLease,
       })
-      return awaiting ? 'tasksAwaitingAcceptance' : 'tasksFailed'
+      return 'tasksRetryScheduled'
     }
   }
 }

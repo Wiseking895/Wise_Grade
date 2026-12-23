@@ -757,7 +757,22 @@ export interface ReportRepository {
     pending: number
     processing: number
     awaitingAcceptance: number
+    retryScheduled?: number
+    failed?: number
   }>
+
+  /**
+   * Distinct released-report scopes for periodic server-side stale detection.
+   * Bounded and query-efficient; never enumerates all cards or pupils.
+   */
+  listRefreshSweepScopes?(limit: number): Promise<
+    Array<{
+      schoolId: string
+      academicYearId: string
+      academicTermId: string
+      classId: string
+    }>
+  >
 
   /**
    * Lists historical batches for explicit canonical reconciliation. Read-only:

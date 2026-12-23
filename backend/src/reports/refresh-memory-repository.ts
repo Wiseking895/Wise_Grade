@@ -11,15 +11,32 @@ function clone(task: ReportRefreshTaskRecord): ReportRefreshTaskRecord {
   return { ...task }
 }
 
-function isRunnable(task: ReportRefreshTaskRecord, maxAttempts: number): boolean {
+function isAwaitingAcceptance(task: ReportRefreshTaskRecord): boolean {
+  return (
+    task.status === 'FAILED' &&
+    (task.lastError ?? '').startsWith('AWAITING_ACCEPTANCE')
+  )
+}
+
+function isDue(task: ReportRefreshTaskRecord, now: Date): boolean {
+  return task.nextAttemptAt === null || task.nextAttemptAt.getTime() <= now.getTime()
+}
+
+function isRunnable(
+  task: ReportRefreshTaskRecord,
+  maxAttempts: number,
+  now: Date,
+): boolean {
   if (task.status === 'PENDING' || task.status === 'QUEUED') {
-    return true
+    return isDue(task, now)
   }
 
   return (
     task.status === 'FAILED' &&
+    !task.permanentFailure &&
+    !isAwaitingAcceptance(task) &&
     task.attempts < maxAttempts &&
-    !(task.lastError ?? '').startsWith('AWAITING_ACCEPTANCE')
+    isDue(task, now)
   )
 }
 
@@ -60,6 +77,10 @@ export function createMemoryReportRefreshTaskRepository(
         status: input.status ?? 'PENDING',
         attempts: 0,
         lastError: input.lastError ?? null,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        nextAttemptAt: null,
+        permanentFailure: false,
         requestedAt: now,
         startedAt: null,
         completedAt: null,
@@ -81,9 +102,47 @@ export function createMemoryReportRefreshTaskRepository(
       return task ? clone(task) : null
     },
 
-    async listRunnable(_now, limit, maxAttempts) {
+    async recoverExpiredLeases(now, maxAttempts) {
+      let recovered = 0
+      let exhausted = 0
+
+      for (const task of tasks.values()) {
+        if (task.status !== 'RUNNING') continue
+        if (
+          task.leaseExpiresAt !== null &&
+          task.leaseExpiresAt.getTime() > now.getTime()
+        ) {
+          continue
+        }
+
+        task.leaseOwner = null
+        task.leaseExpiresAt = null
+        task.updatedAt = now
+
+        if (task.attempts >= maxAttempts) {
+          task.status = 'FAILED'
+          task.permanentFailure = true
+          task.lastError =
+            'LEASE_EXPIRED: worker stopped after the maximum number of attempts'
+          task.nextAttemptAt = null
+          task.completedAt = now
+          exhausted += 1
+        } else {
+          task.status = 'PENDING'
+          task.permanentFailure = false
+          task.lastError = 'LEASE_EXPIRED: previous worker lease expired'
+          task.nextAttemptAt = null
+          task.completedAt = null
+          recovered += 1
+        }
+      }
+
+      return { recovered, exhausted }
+    },
+
+    async listRunnable(now, limit, maxAttempts) {
       return [...tasks.values()]
-        .filter((task) => isRunnable(task, maxAttempts))
+        .filter((task) => isRunnable(task, maxAttempts, now))
         .sort((a, b) => {
           const timeDiff = a.requestedAt.getTime() - b.requestedAt.getTime()
           return timeDiff !== 0 ? timeDiff : a.id.localeCompare(b.id)
@@ -95,26 +154,38 @@ export function createMemoryReportRefreshTaskRepository(
     async claim(id, input) {
       const task = tasks.get(id)
 
-      if (!task || !isRunnable(task, input.maxAttempts)) {
+      if (!task || !isRunnable(task, input.maxAttempts, input.now)) {
         return null
       }
 
       task.status = 'RUNNING'
       task.attempts += 1
       task.startedAt = input.now
-      task.updatedAt = clock()
+      task.completedAt = null
+      task.lastError = null
+      task.permanentFailure = false
+      task.nextAttemptAt = null
+      task.leaseOwner = input.owner ?? 'report-refresh-worker'
+      task.leaseExpiresAt = new Date(
+        input.now.getTime() + Math.max(1_000, input.leaseTtlMs ?? 60_000),
+      )
+      task.updatedAt = input.now
       return clone(task)
     },
 
-    async update(id, patch: ReportRefreshTaskPatch) {
+    async update(id, patch: ReportRefreshTaskPatch, leaseOwner?: string) {
       const task = tasks.get(id)
 
       if (!task) {
         return null
       }
 
+      if (leaseOwner !== undefined && task.leaseOwner !== leaseOwner) {
+        return null
+      }
+
       Object.assign(task, patch)
-      task.updatedAt = clock()
+      task.updatedAt = patch.completedAt ?? clock()
       return clone(task)
     },
 
@@ -126,11 +197,13 @@ export function createMemoryReportRefreshTaskRepository(
           task.reportCardId === input.reportCardId &&
           task.dedupeKey !== input.keepDedupeKey &&
           (['PENDING', 'QUEUED', 'RUNNING'].includes(task.status) ||
-            (task.status === 'FAILED' &&
-              (task.lastError ?? '').startsWith('AWAITING_ACCEPTANCE')))
+            (task.status === 'FAILED' && !task.permanentFailure))
         ) {
           task.status = 'SUPERSEDED'
           task.completedAt = input.now
+          task.nextAttemptAt = null
+          task.leaseOwner = null
+          task.leaseExpiresAt = null
           task.updatedAt = input.now
           count += 1
         }

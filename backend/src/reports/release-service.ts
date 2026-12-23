@@ -47,6 +47,10 @@ export interface ReportReleaseProgress {
   successful: number
   successPercentage: number
   awaitingAcceptance: number
+  /** Refresh work waiting for bounded retry backoff. */
+  retryScheduled: number
+  /** Permanent/exhausted refresh failures; previous released version kept. */
+  failedRefresh: number
   outdated: number
   lastProgressUpdate: Date | null
 }
@@ -986,6 +990,98 @@ export class ReportReleaseService {
     }
   }
 
+  /**
+   * Automatic activation for a completed platform generation. Valid completed
+   * reports are normalised from GENERATED/PENDING_PLATFORM_REVIEW to APPROVED
+   * and released automatically; ineligible, partial, on-hold or returned
+   * batches are left untouched with their eligibility reasons. An already
+   * RELEASED batch is an idempotent no-op. Academic acceptance is never
+   * bypassed: eligibility requires accepted-result snapshots and verified PDFs.
+   */
+  async autoActivateCompleted(
+    batchId: string,
+    audit: ReportReleaseAuditContext,
+    options: { actor?: PlatformReportActor } = {},
+  ): Promise<ReportReleaseBatchDetail> {
+    const record = await this.requirePlatformBatch(batchId)
+
+    if (
+      record.batch.releaseStatus === 'RELEASED' ||
+      record.batch.releaseStatus === 'ON_HOLD' ||
+      record.batch.releaseStatus === 'RETURNED'
+    ) {
+      return this.toDetail(record, await this.evaluate(record, false))
+    }
+
+    if (
+      record.batch.status !== 'COMPLETED' ||
+      record.batch.failedCount > 0 ||
+      record.batch.skippedCount > 0 ||
+      record.versions.length === 0
+    ) {
+      return this.toDetail(record, await this.evaluate(record, false))
+    }
+
+    const eligibility = await this.evaluate(record, true)
+    if (!eligibility.eligible) {
+      return this.toDetail(record, eligibility)
+    }
+
+    let status = record.batch.releaseStatus
+    const approvalActor = options.actor ?? {
+      userId: audit.actorUserId ?? 'automatic-report-activation',
+    }
+
+    try {
+      if (status === 'GENERATED' || status === 'PENDING_PLATFORM_REVIEW') {
+        await this.repository.transition({
+          batchId,
+          schoolId: null,
+          expected: [status],
+          next: 'APPROVED',
+          actor: audit,
+          action: 'REPORT_RELEASE_APPROVED',
+          set: {
+            ...(status === 'PENDING_PLATFORM_REVIEW'
+              ? {
+                  submittedAt: record.batch.submittedAt ?? new Date(),
+                  submittedByMembershipId: null,
+                }
+              : {}),
+            reviewedAt: new Date(),
+            reviewedByUserId: approvalActor.userId,
+            returnedReason: null,
+            previousReleaseStatus: null,
+          },
+          metadata: {
+            automatic: true,
+            normalizedFrom: status,
+            reportCount: record.versions.length,
+          },
+          requireEligible: true,
+        })
+        status = 'APPROVED'
+      }
+
+      if (status === 'APPROVED') {
+        return await this.autoRelease(batchId, audit)
+      }
+    } catch (error) {
+      if (error instanceof HttpError && error.statusCode === 409) {
+        return this.toDetail(
+          await this.requirePlatformBatch(batchId),
+          await this.evaluate(record, false),
+        )
+      }
+      throw error
+    }
+
+    return this.toDetail(
+      await this.requirePlatformBatch(batchId),
+      eligibility,
+    )
+  }
+
   async previewPlatformVersion(
     batchId: string,
     versionId: string,
@@ -1306,10 +1402,16 @@ export class ReportReleaseService {
       0,
       record.refreshAwaitingAcceptance ?? 0,
     )
-    const refreshPending =
-      Math.max(0, record.refreshPending ?? 0) +
-      Math.max(0, record.refreshProcessing ?? 0)
-    const outdated = refreshPending + awaitingAcceptance
+    const retryScheduled = Math.max(0, record.refreshRetryScheduled ?? 0)
+    const failedRefresh = Math.max(0, record.refreshFailed ?? 0)
+    const refreshProcessing = Math.max(0, record.refreshProcessing ?? 0)
+    const refreshPending = Math.max(0, record.refreshPending ?? 0)
+    const activeRefreshing = refreshPending + refreshProcessing
+    const outdated =
+      activeRefreshing +
+      retryScheduled +
+      awaitingAcceptance +
+      failedRefresh
     const lastProgressUpdate =
       record.lastProgressUpdate ?? batch.updatedAt ?? batch.createdAt
     const overallStatus =
@@ -1321,15 +1423,22 @@ export class ReportReleaseService {
             ? 'FAILED'
             : awaitingAcceptance > 0
               ? 'AWAITING_ACCEPTANCE'
-              : refreshPending > 0
+              : activeRefreshing > 0
                 ? 'REFRESHING'
-                : batch.status === 'COMPLETED_WITH_FAILURES'
-                  ? 'PARTIALLY_FAILED'
-                  : batch.status === 'COMPLETED'
-                    ? outdated > 0
-                      ? 'OUTDATED'
-                      : 'CURRENT'
-                    : batch.status
+                : retryScheduled > 0
+                  ? 'RETRY_SCHEDULED'
+                  : failedRefresh > 0
+                    ? batch.status === 'COMPLETED' ||
+                      batch.status === 'COMPLETED_WITH_FAILURES'
+                      ? 'PARTIALLY_FAILED'
+                      : 'FAILED'
+                    : batch.status === 'COMPLETED_WITH_FAILURES'
+                      ? 'PARTIALLY_FAILED'
+                      : batch.status === 'COMPLETED'
+                        ? outdated > 0
+                          ? 'OUTDATED'
+                          : 'CURRENT'
+                        : batch.status
     const academicReviewStatus = awaitingAcceptance > 0
       ? 'AWAITING_ACCEPTANCE'
       : batch.releaseStatus === 'RELEASED' ||
@@ -1375,6 +1484,8 @@ export class ReportReleaseService {
         successful,
         successPercentage,
         awaitingAcceptance,
+        retryScheduled,
+        failedRefresh,
         outdated,
         lastProgressUpdate,
       },

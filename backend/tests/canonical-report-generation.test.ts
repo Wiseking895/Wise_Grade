@@ -545,7 +545,13 @@ describe('canonical Wise Grade report generation', () => {
   it(
     'retries a failed refresh without corrupting the current version and skips unchanged data afterwards',
     async () => {
-      const runtime = createReportRuntime({ canonical: true })
+      let refreshNow = new Date('2026-12-23T10:00:00.000Z')
+      const runtime = createReportRuntime({
+        canonical: true,
+        refreshClock: () => refreshNow,
+        refreshRetryBaseDelayMs: 5_000,
+        refreshMaxRetryDelayMs: 60_000,
+      })
       const released = await releaseTerm(runtime)
       const adaCard = cardFor(runtime, 'pupil-ada')
       const versionsBefore = runtime.repository.versions.size
@@ -565,12 +571,31 @@ describe('canonical Wise Grade report generation', () => {
       }
       const failed = await runtime.refreshService.processPending({})
       expect(failed.tasksChecked).toBe(1)
-      expect(failed.tasksFailed).toBe(1)
+      expect(failed.tasksRetryScheduled).toBe(1)
+      expect(failed.tasksFailed).toBe(0)
       expect(runtime.repository.versions.size).toBe(versionsBefore)
       expect(runtime.repository.batches.get(released.id)!.status).toBe(
         'COMPLETED',
       )
+      const scheduled = await runtime.refreshTasks.list({
+        schoolId: runtime.schoolId,
+        reportCardId: adaCard.id,
+      })
+      expect(scheduled[0]).toMatchObject({
+        status: 'FAILED',
+        attempts: 1,
+        permanentFailure: false,
+      })
+      expect(scheduled[0]!.nextAttemptAt).not.toBeNull()
+      expect(
+        runtime.refreshService.taskState(scheduled[0]!),
+      ).toBe('RETRY_SCHEDULED')
 
+      // Before the bounded retry delay elapses no duplicate attempt runs.
+      const tooEarly = await runtime.refreshService.processPending({})
+      expect(tooEarly.tasksChecked).toBe(0)
+
+      refreshNow = new Date(refreshNow.getTime() + 6_000)
       runtime.storage.putObject =
         originalPut as typeof runtime.storage.putObject
       const retried = await runtime.refreshService.processPending({})

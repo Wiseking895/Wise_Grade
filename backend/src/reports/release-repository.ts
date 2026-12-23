@@ -122,6 +122,8 @@ export interface ReportReleaseBatchRecord {
   refreshPending?: number
   refreshProcessing?: number
   refreshAwaitingAcceptance?: number
+  refreshRetryScheduled?: number
+  refreshFailed?: number
 }
 
 export interface ReportReleaseBatchFilter {

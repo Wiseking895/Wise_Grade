@@ -66,6 +66,7 @@ import type {
   ReportCollectionJob,
   ReportCollectionJobType,
   ReportCollectionPlan,
+  ReportRefreshState,
   ReportRefreshTask,
   ReportReleaseBatchSummary,
   ReportRequestClassSummary,
@@ -94,6 +95,25 @@ function classStatusTone(
     default:
       return 'neutral'
   }
+}
+
+function refreshTaskState(task: ReportRefreshTask): ReportRefreshState {
+  if (task.state) return task.state
+  if (task.status === 'PENDING' || task.status === 'QUEUED') return 'QUEUED'
+  if (task.status === 'RUNNING') return 'PROCESSING'
+  if (task.status === 'COMPLETED') return 'COMPLETED'
+  if (task.status === 'SUPERSEDED') return 'SUPERSEDED'
+  if ((task.error ?? '').startsWith('AWAITING_ACCEPTANCE')) {
+    return 'AWAITING_ACCEPTANCE'
+  }
+  if (task.permanentFailure || task.attempts >= 3) return 'FAILED'
+  return 'RETRY_SCHEDULED'
+}
+
+function refreshIsActive(task: ReportRefreshTask): boolean {
+  return ['QUEUED', 'PROCESSING', 'RETRY_SCHEDULED'].includes(
+    refreshTaskState(task),
+  )
 }
 
 function activeRequest(
@@ -890,9 +910,7 @@ export default function ReportsPage() {
   }
 
   const latestRefreshTasks = [...latestRefreshByCard.values()]
-  const hasActiveRefresh = latestRefreshTasks.some((task) =>
-    ['PENDING', 'QUEUED', 'RUNNING'].includes(task.status),
-  )
+  const hasActiveRefresh = latestRefreshTasks.some(refreshIsActive)
 
   useEffect(() => {
     if (!schoolId || !selectedTermId || !hasActiveRefresh) {
@@ -909,9 +927,7 @@ export default function ReportsPage() {
           })
           if (cancelled) return
           setRefreshTasks(response.tasks)
-          const stillActive = response.tasks.some((task) =>
-            ['PENDING', 'QUEUED', 'RUNNING'].includes(task.status),
-          )
+          const stillActive = response.tasks.some(refreshIsActive)
           if (!stillActive) {
             setPlanRefreshKey((current) => current + 1)
             await loadWorkspace()
@@ -930,15 +946,16 @@ export default function ReportsPage() {
 
   const refreshByCard = latestRefreshByCard
   const activeRefreshCount = latestRefreshTasks.filter((task) =>
-    ['PENDING', 'QUEUED', 'RUNNING'].includes(task.status),
+    ['QUEUED', 'PROCESSING'].includes(refreshTaskState(task)),
   ).length
-  const awaitingAcceptanceCount = latestRefreshTasks.filter((task) =>
-    (task.error ?? '').startsWith('AWAITING_ACCEPTANCE'),
+  const awaitingAcceptanceCount = latestRefreshTasks.filter(
+    (task) => refreshTaskState(task) === 'AWAITING_ACCEPTANCE',
+  ).length
+  const retryScheduledCount = latestRefreshTasks.filter(
+    (task) => refreshTaskState(task) === 'RETRY_SCHEDULED',
   ).length
   const failedRefreshCount = latestRefreshTasks.filter(
-    (task) =>
-      task.status === 'FAILED' &&
-      !(task.error ?? '').startsWith('AWAITING_ACCEPTANCE'),
+    (task) => refreshTaskState(task) === 'FAILED',
   ).length
 
   const currentRequest = requestDetail?.batch ?? null
@@ -1426,6 +1443,7 @@ export default function ReportsPage() {
 
         {activeRefreshCount > 0 ||
         awaitingAcceptanceCount > 0 ||
+        retryScheduledCount > 0 ||
         failedRefreshCount > 0 ? (
           <div
             role="status"
@@ -1440,7 +1458,9 @@ export default function ReportsPage() {
                 } being regenerated in the background. The latest released version is shown until the verified replacement is ready.`
               : null}
             {activeRefreshCount > 0 &&
-            (awaitingAcceptanceCount > 0 || failedRefreshCount > 0)
+            (awaitingAcceptanceCount > 0 ||
+              retryScheduledCount > 0 ||
+              failedRefreshCount > 0)
               ? ' '
               : null}
             {awaitingAcceptanceCount > 0
@@ -1448,11 +1468,20 @@ export default function ReportsPage() {
                   awaitingAcceptanceCount === 1 ? '' : 's'
                 } awaiting School Admin academic acceptance before the final report can be replaced.`
               : null}
-            {awaitingAcceptanceCount > 0 && failedRefreshCount > 0 ? ' ' : null}
+            {awaitingAcceptanceCount > 0 &&
+            (retryScheduledCount > 0 || failedRefreshCount > 0)
+              ? ' '
+              : null}
+            {retryScheduledCount > 0
+              ? `${retryScheduledCount} stale report refresh${
+                  retryScheduledCount === 1 ? '' : 'es'
+                } scheduled to retry automatically; the previous released report is preserved until a verified replacement is ready.`
+              : null}
+            {retryScheduledCount > 0 && failedRefreshCount > 0 ? ' ' : null}
             {failedRefreshCount > 0
               ? `${failedRefreshCount} stale report refresh${
                   failedRefreshCount === 1 ? '' : 'es'
-                } failed; the previous released report is preserved and retry is automatic.`
+                } failed permanently; the previous released report is preserved and the failure needs attention.`
               : null}
           </div>
         ) : null}
@@ -1620,29 +1649,37 @@ export default function ReportsPage() {
                       {(() => {
                         const task = refreshByCard.get(card.id)
                         if (!task) return null
-                        if (
-                          ['PENDING', 'QUEUED', 'RUNNING'].includes(task.status)
-                        ) {
+                        const state = refreshTaskState(task)
+                        if (state === 'QUEUED' || state === 'PROCESSING') {
                           return (
                             <span className="mt-1 inline-flex rounded-full bg-gradely-blue/10 px-2 py-0.5 text-[11px] font-semibold text-gradely-navy">
-                              Regenerating latest version
+                              {state === 'PROCESSING'
+                                ? 'Regenerating latest version'
+                                : 'Regeneration queued'}
                             </span>
                           )
                         }
-                        if (
-                          task.status === 'FAILED' &&
-                          (task.error ?? '').startsWith('AWAITING_ACCEPTANCE')
-                        ) {
+                        if (state === 'AWAITING_ACCEPTANCE') {
                           return (
                             <span className="mt-1 inline-flex rounded-full bg-gradely-gold/20 px-2 py-0.5 text-[11px] font-semibold text-[#7a5400]">
-                              Awaiting acceptance
+                              Awaiting academic acceptance
                             </span>
                           )
                         }
-                        if (task.status === 'FAILED') {
+                        if (state === 'RETRY_SCHEDULED') {
+                          return (
+                            <span className="mt-1 inline-flex rounded-full bg-gradely-gold/20 px-2 py-0.5 text-[11px] font-semibold text-[#7a5400]">
+                              Retry scheduled
+                              {task.nextAttemptAt
+                                ? ` for ${formatDateTime(task.nextAttemptAt)}`
+                                : ''}
+                            </span>
+                          )
+                        }
+                        if (state === 'FAILED') {
                           return (
                             <span className="mt-1 inline-flex rounded-full bg-red-100 px-2 py-0.5 text-[11px] font-semibold text-red-700">
-                              Refresh failed · previous version kept
+                              Refresh failed permanently · previous version kept
                             </span>
                           )
                         }
