@@ -16,6 +16,7 @@ import type {
 import {
   FakeReportRepository,
   snapshotFingerprint,
+  snapshotsHaveSameContent,
   type StoredVersion,
 } from './fake-report-repository.js'
 
@@ -358,7 +359,6 @@ export class FakeCanonicalReportRepository
   ): Promise<StoredVersion> {
     this.assertNotSuperseded(input.batchId)
 
-    const incomingFingerprint = snapshotFingerprint(input.snapshot)
     const existing = [...this.versions.values()]
       .filter((version) => {
         if (version.batchId !== input.batchId) return false
@@ -369,17 +369,14 @@ export class FakeCanonicalReportRepository
       })
       .sort((left, right) => right.version - left.version)[0]
 
-    if (existing) {
-      const existingFingerprint = snapshotFingerprint(existing.snapshot)
-      if (
-        existingFingerprint === null ||
-        incomingFingerprint === null ||
-        existingFingerprint === incomingFingerprint
-      ) {
-        return {
-          ...existing,
-          releaseStatus: this.releaseStatusForVersion(existing),
-        }
+    if (
+      !input.allowNewVersion &&
+      existing &&
+      snapshotsHaveSameContent(existing.snapshot, input.snapshot)
+    ) {
+      return {
+        ...existing,
+        releaseStatus: this.releaseStatusForVersion(existing),
       }
     }
 

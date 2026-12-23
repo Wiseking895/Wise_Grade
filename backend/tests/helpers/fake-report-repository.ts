@@ -82,6 +82,58 @@ export function snapshotFingerprint(snapshot: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null
 }
 
+const VOLATILE_SNAPSHOT_KEYS = new Set([
+  'fingerprint',
+  'generatedAt',
+  'reportCardId',
+  'version',
+])
+
+function stableSnapshotContent(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(stableSnapshotContent).join(',')}]`
+  }
+
+  if (typeof value === 'object' && value !== null) {
+    const record = value as Record<string, unknown>
+    const keys = Object.keys(record)
+      .filter((key) => !VOLATILE_SNAPSHOT_KEYS.has(key))
+      .sort()
+
+    return `{${keys
+      .map(
+        (key) =>
+          `${JSON.stringify(key)}:${stableSnapshotContent(record[key])}`,
+      )
+      .join(',')}}`
+  }
+
+  return JSON.stringify(value) ?? 'null'
+}
+
+export function snapshotsHaveSameContent(
+  existing: unknown,
+  incoming: unknown,
+): boolean {
+  const existingFingerprint = snapshotFingerprint(existing)
+  const incomingFingerprint = snapshotFingerprint(incoming)
+
+  if (existingFingerprint !== null && incomingFingerprint !== null) {
+    return existingFingerprint === incomingFingerprint
+  }
+
+  if (
+    typeof existing !== 'object' ||
+    existing === null ||
+    typeof incoming !== 'object' ||
+    incoming === null
+  ) {
+    return false
+  }
+
+  return stableSnapshotContent(existing) === stableSnapshotContent(incoming)
+}
+
 /**
  * In-memory Phase 5 repository used by service and HTTP tests. It mirrors the
  * tenant scoping and immutable-version behaviour of the Prisma implementation

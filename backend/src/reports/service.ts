@@ -549,6 +549,105 @@ export class ReportService {
   }
 
   /**
+   * Resolves one card's active released rendering through the same verification
+   * and released-copy cache used by individual downloads and archive jobs.
+   * First use renders the immutable released snapshot once and caches it; later
+   * Print All, ZIP and archive requests reuse that verified copy without
+   * creating report versions.
+   */
+  private async renderReleasedCard(
+    actor: ReportActor,
+    card: { id: string; pupilName: string },
+    version: ReportVersionRecord,
+    options: {
+      storageKey?: string | null
+      template?: ReportTemplate
+      signal?: AbortSignal
+    } = {},
+  ): Promise<{ data: Buffer; pageCount: number; checksum: string }> {
+    const effectiveTemplate = options.template ?? this.deploymentTemplate
+    const signal = options.signal
+    const storageKey = options.storageKey ?? version.storageKey ?? null
+    throwIfAborted(signal)
+
+    if (!storageKey) {
+      throw new HttpError(
+        500,
+        `Stored report PDF for ${card.pupilName} is missing a storage key.`,
+      )
+    }
+
+    await withTiming('report.verify_source', () =>
+      this.verifyExistingPdfObject(
+        storageKey,
+        {
+          checksum: version.checksum,
+          byteSize: version.byteSize,
+        },
+        {
+          missing: `Stored report PDF for ${card.pupilName} is missing from private storage.`,
+          integrity: `Stored report PDF for ${card.pupilName} failed integrity verification.`,
+        },
+        signal,
+      ),
+    )
+    throwIfAborted(signal)
+
+    if (effectiveTemplate === this.deploymentTemplate) {
+      const cached = await this.loadVerifiedReleasedArtifact(
+        actor,
+        card.id,
+        version,
+        signal,
+      )
+      throwIfAborted(signal)
+
+      if (cached) {
+        return {
+          data: cached.data,
+          pageCount: version.pageCount,
+          checksum: cached.checksum,
+        }
+      }
+    }
+
+    if (!isSnapshot(version.snapshot)) {
+      throw new HttpError(500, 'The stored report snapshot is invalid')
+    }
+
+    const assets = await withTiming('report.load_assets', () =>
+      this.loadAssets(version.snapshot as ReportSnapshot, true, signal),
+    )
+    throwIfAborted(signal)
+    const rendered = await withTiming('report.render_entry', () =>
+      raceWithAbort(
+        this.render(version.snapshot as ReportSnapshot, assets, {
+          released: true,
+          template: effectiveTemplate,
+        }),
+        signal,
+      ),
+    )
+    throwIfAborted(signal)
+
+    if (effectiveTemplate === this.deploymentTemplate) {
+      await this.cacheReleasedArtifact(
+        actor,
+        card.id,
+        version,
+        rendered,
+        signal,
+      )
+    }
+
+    return {
+      data: rendered.data,
+      pageCount: rendered.pageCount,
+      checksum: rendered.checksum,
+    }
+  }
+
+  /**
    * Verifies that an uploaded report object exists in private storage with the
    * expected size and content. Uses a metadata probe first; when the adapter
    * cannot report a checksum (legacy/local objects) it falls back to reading
@@ -2350,12 +2449,9 @@ export class ReportService {
     }
 
     const actor = systemActor(schoolId)
-    let detail: ReportBatchDetail | null = null
-    try {
-      detail = await this.repository.getBatch(actor, input.batchId)
-    } catch {
-      detail = null
-    }
+    const detail = await this.repository
+      .getBatch(actor, input.batchId)
+      .catch(() => null)
 
     if (!detail) {
       return input.batchId
@@ -2972,169 +3068,244 @@ export class ReportService {
     let generatedCount = 0
     let skippedCount = 0
     let failedCount = 0
+    const originalPupilIds = new Set(targets.map(({ build }) => build.pupil.id))
+    let passTargets = targets
+    let sourceRetry = 0
 
-    for (const { data, build } of targets) {
-      const pupilName = fullName(build.pupil)
+    while (true) {
+      let sourceChanged = false
 
-      if (!build.eligible || !build.snapshot) {
-        const failure = build.failure ?? {
-          code: 'RESULTS_INCOMPLETE',
-          message: 'Required accepted results are incomplete.',
-        }
+      for (const { data, build } of passTargets) {
+        const pupilName = fullName(build.pupil)
 
-        await this.repository.recordFailure(actor, {
-          batchId: batch.id,
-          academicYearId: batch.academicYearId,
-          academicTermId: batch.academicTermId,
-          classId: data.class.id,
-          pupilId: build.pupil.id,
-          pupilName,
-          code: failure.code,
-          message: failure.message,
-          stage: 'VALIDATION',
-        })
+        if (!build.eligible || !build.snapshot) {
+          const failure = build.failure ?? {
+            code: 'RESULTS_INCOMPLETE',
+            message: 'Required accepted results are incomplete.',
+          }
 
-        failedCount += 1
-        results.push({
-          pupilId: build.pupil.id,
-          pupilName,
-          classId: data.class.id,
-          status: 'FAILED',
-          version: null,
-          failureCode: failure.code,
-          failureMessage: failure.message,
-        })
-        continue
-      }
+          await this.repository.recordFailure(actor, {
+            batchId: batch.id,
+            academicYearId: batch.academicYearId,
+            academicTermId: batch.academicTermId,
+            classId: data.class.id,
+            pupilId: build.pupil.id,
+            pupilName,
+            code: failure.code,
+            message: failure.message,
+            stage: 'VALIDATION',
+          })
 
-      let phase: ReportFailureStage = 'DATA_RETRIEVAL'
-      let uploaded = false
-      let putAttempted = false
-      const versionId = randomUUID()
-      const storageKey = `schools/${actor.schoolId}/reports/${batch.academicTermId}/${build.pupil.id}/${versionId}.pdf`
-
-      try {
-        phase = 'DATA_RETRIEVAL'
-        const reusable = options.reusableVersions?.get(build.pupil.id)
-        const skipped =
-          reusable !== undefined
-            ? reusable
-            : options.allowSkip
-              ? await this.canSkipGeneration(
-                  actor,
-                  batch.academicTermId,
-                  build.snapshot,
-                  build.pupil.id,
-                )
-              : null
-
-        if (skipped !== null) {
-          skippedCount += 1
+          failedCount += 1
           results.push({
             pupilId: build.pupil.id,
             pupilName,
             classId: data.class.id,
-            status: 'SKIPPED',
-            version: skipped,
-            failureCode: null,
-            failureMessage: null,
+            status: 'FAILED',
+            version: null,
+            failureCode: failure.code,
+            failureMessage: failure.message,
           })
           continue
         }
 
-        phase = 'DATA_RETRIEVAL'
-        const assets = await this.loadAssets(build.snapshot)
-        phase = 'PDF_GENERATION'
-        const pdf = await this.render(build.snapshot, assets)
-        phase = 'STORAGE'
-        putAttempted = true
-        await this.storage.putObject(storageKey, pdf.data, 'application/pdf')
-        uploaded = true
-        await this.verifyStoredPdf(storageKey, pdf)
-        phase = 'PERSISTENCE'
-        await this.assertLiveSnapshotMatches(actor, {
-          academicYearId: batch.academicYearId,
-          academicTermId: batch.academicTermId,
-          classId: data.class.id,
-          pupilId: build.pupil.id,
-          snapshot: build.snapshot,
-        })
-        const saved = await this.repository.saveGeneratedReport(
-          actor,
-          {
-            versionId,
-            batchId: batch.id,
+        let phase: ReportFailureStage = 'DATA_RETRIEVAL'
+        let uploaded = false
+        let putAttempted = false
+        const versionId = randomUUID()
+        const storageKey = `schools/${actor.schoolId}/reports/${batch.academicTermId}/${build.pupil.id}/${versionId}.pdf`
+
+        try {
+          phase = 'DATA_RETRIEVAL'
+          const reusable = options.reusableVersions?.get(build.pupil.id)
+          const skipped =
+            reusable !== undefined
+              ? reusable
+              : options.allowSkip
+                ? await this.canSkipGeneration(
+                    actor,
+                    batch.academicTermId,
+                    build.snapshot,
+                    build.pupil.id,
+                  )
+                : null
+
+          if (skipped !== null) {
+            skippedCount += 1
+            results.push({
+              pupilId: build.pupil.id,
+              pupilName,
+              classId: data.class.id,
+              status: 'SKIPPED',
+              version: skipped,
+              failureCode: null,
+              failureMessage: null,
+            })
+            continue
+          }
+
+          phase = 'DATA_RETRIEVAL'
+          const assets = await this.loadAssets(build.snapshot)
+          phase = 'PDF_GENERATION'
+          const pdf = await this.render(build.snapshot, assets)
+          phase = 'STORAGE'
+          putAttempted = true
+          await this.storage.putObject(storageKey, pdf.data, 'application/pdf')
+          uploaded = true
+          await this.verifyStoredPdf(storageKey, pdf)
+          phase = 'PERSISTENCE'
+          await this.assertLiveSnapshotMatches(actor, {
             academicYearId: batch.academicYearId,
             academicTermId: batch.academicTermId,
             classId: data.class.id,
             pupilId: build.pupil.id,
             snapshot: build.snapshot,
-            storageKey,
-            checksum: pdf.checksum,
-            byteSize: pdf.byteSize,
-            pageCount: pdf.pageCount,
-          },
-          audit,
-        )
+          })
+          const saved = await this.repository.saveGeneratedReport(
+            actor,
+            {
+              versionId,
+              batchId: batch.id,
+              academicYearId: batch.academicYearId,
+              academicTermId: batch.academicTermId,
+              classId: data.class.id,
+              pupilId: build.pupil.id,
+              snapshot: build.snapshot,
+              storageKey,
+              checksum: pdf.checksum,
+              byteSize: pdf.byteSize,
+              pageCount: pdf.pageCount,
+            },
+            audit,
+          )
 
-        if (saved.id !== versionId) {
-          await this.storage.deleteObject(storageKey).catch(() => undefined)
-          uploaded = false
-        }
+          if (saved.id !== versionId) {
+            await this.storage.deleteObject(storageKey).catch(() => undefined)
+            uploaded = false
+          }
 
-        generatedCount += 1
-        results.push({
-          pupilId: build.pupil.id,
-          pupilName,
-          classId: data.class.id,
-          status: 'GENERATED',
-          version: saved.version,
-          failureCode: null,
-          failureMessage: null,
-        })
-      } catch (error) {
-        if (uploaded || putAttempted) {
-          await this.storage.deleteObject(storageKey).catch(() => undefined)
-        }
-
-        const message = safeFailureMessage(error)
-
-        await this.repository
-          .recordFailure(actor, {
-            batchId: batch.id,
-            academicYearId: batch.academicYearId,
-            academicTermId: batch.academicTermId,
-            classId: data.class.id,
+          generatedCount += 1
+          results.push({
             pupilId: build.pupil.id,
             pupilName,
-            code: 'GENERATION_FAILED',
-            message,
-            stage: phase,
+            classId: data.class.id,
+            status: 'GENERATED',
+            version: saved.version,
+            failureCode: null,
+            failureMessage: null,
           })
-          .catch(() => undefined)
+        } catch (error) {
+          if (uploaded || putAttempted) {
+            await this.storage.deleteObject(storageKey).catch(() => undefined)
+          }
 
-        failedCount += 1
-        results.push({
-          pupilId: build.pupil.id,
-          pupilName,
-          classId: data.class.id,
-          status: 'FAILED',
-          version: null,
-          failureCode: 'GENERATION_FAILED',
-          failureMessage: message,
-        })
+          if (error instanceof ReportSourceChangedError) {
+            sourceChanged = true
+            break
+          }
+
+          const message = safeFailureMessage(error)
+
+          await this.repository
+            .recordFailure(actor, {
+              batchId: batch.id,
+              academicYearId: batch.academicYearId,
+              academicTermId: batch.academicTermId,
+              classId: data.class.id,
+              pupilId: build.pupil.id,
+              pupilName,
+              code: 'GENERATION_FAILED',
+              message,
+              stage: phase,
+            })
+            .catch(() => undefined)
+
+          failedCount += 1
+          results.push({
+            pupilId: build.pupil.id,
+            pupilName,
+            classId: data.class.id,
+            status: 'FAILED',
+            version: null,
+            failureCode: 'GENERATION_FAILED',
+            failureMessage: message,
+          })
+        }
       }
+
+      if (!sourceChanged) {
+        break
+      }
+
+      sourceRetry += 1
+      if (sourceRetry > 2) {
+        return {
+          batch: (await this.repository.getBatch(actor, batch.id)) ?? batch,
+          results,
+        }
+      }
+
+      const freshTargets: typeof targets = []
+      if (batch.classId) {
+        const fresh = await this.repository.loadGenerationData(actor, {
+          academicYearId: batch.academicYearId,
+          academicTermId: batch.academicTermId,
+          classId: batch.classId,
+        })
+        freshTargets.push(
+          ...buildReportSet(fresh).builds.map((build) => ({
+            data: fresh,
+            build,
+          })),
+        )
+      } else {
+        const classIds = (
+          await this.repository.listClassesForTerm(
+            actor,
+            batch.academicYearId,
+            batch.academicTermId,
+          )
+        ).map((item) => item.id)
+        for (const classId of classIds) {
+          const fresh = await this.repository.loadGenerationData(actor, {
+            academicYearId: batch.academicYearId,
+            academicTermId: batch.academicTermId,
+            classId,
+          })
+          freshTargets.push(
+            ...buildReportSet(fresh).builds.map((build) => ({
+              data: fresh,
+              build,
+            })),
+          )
+        }
+      }
+
+      passTargets = freshTargets.filter(({ build }) =>
+        originalPupilIds.has(build.pupil.id),
+      )
+      results.length = 0
+      generatedCount = 0
+      skippedCount = 0
+      failedCount = 0
     }
 
     const totalGenerated = options.previousGenerated + generatedCount
     const totalSkipped = options.previousSkipped + skippedCount
     const totalFailed = options.previousFailed + failedCount
-    const status =
+    const proposedStatus:
+      | 'COMPLETED'
+      | 'COMPLETED_WITH_FAILURES'
+      | 'FAILED' =
       totalGenerated + totalSkipped === 0 && totalFailed > 0
         ? 'FAILED'
         : totalFailed > 0
           ? 'COMPLETED_WITH_FAILURES'
           : 'COMPLETED'
+    const status = await this.canonicalSettlementStatus(
+      batch.id,
+      proposedStatus,
+    )
 
     const completed = await this.repository.completeBatch(actor, batch.id, {
       status,
@@ -3622,14 +3793,9 @@ export class ReportService {
     filter: { academicTermId: string; classId: string },
     audit?: ReportAuditContext,
   ): Promise<ReportPreviewResult> {
-    const cards = await this.repository.listCards(actor, {
-      academicTermId: filter.academicTermId,
-      classId: filter.classId,
-      releasedOnly: true,
-      accessibleClassIds: null,
-    })
+    const { items } = await this.collectReleasedCards(actor, filter, true)
 
-    if (cards.length === 0) {
+    if (items.length === 0) {
       throw new HttpError(
         404,
         'No released reports are available for this class.',
@@ -3639,36 +3805,28 @@ export class ReportService {
     const merged = await PDFDocument.create()
     let included = 0
 
-    for (const card of cards) {
-      const detail = await this.repository.getCard(actor, card.id)
-      const selected = detail
-        ? latestReleasedVersion(detail.versions)
-        : undefined
+    for (const { card, version } of items) {
+      try {
+        const rendered = await this.renderReleasedCard(actor, card, version)
+        const source = await PDFDocument.load(rendered.data)
+        const pages = await merged.copyPages(source, source.getPageIndices())
 
-      if (!selected || !isSnapshot(selected.snapshot)) {
+        for (const page of pages) {
+          merged.addPage(page)
+        }
+
+        included += 1
+
+        if (audit) {
+          await this.repository.recordReportAccess(
+            actor,
+            card.id,
+            'REPORT_COLLECTION_DOWNLOADED',
+            audit,
+          )
+        }
+      } catch {
         continue
-      }
-
-      const assets = await this.loadAssets(selected.snapshot)
-      const rendered = await this.render(selected.snapshot, assets, {
-        released: true,
-      })
-      const source = await PDFDocument.load(rendered.data)
-      const pages = await merged.copyPages(source, source.getPageIndices())
-
-      for (const page of pages) {
-        merged.addPage(page)
-      }
-
-      included += 1
-
-      if (audit) {
-        await this.repository.recordReportAccess(
-          actor,
-          card.id,
-          'REPORT_COLLECTION_DOWNLOADED',
-          audit,
-        )
       }
     }
 
@@ -3680,7 +3838,10 @@ export class ReportService {
     }
 
     const data = Buffer.from(await merged.save())
-    const safeClass = cards[0]!.className.replace(/[^A-Za-z0-9_-]+/g, '-')
+    const safeClass = items[0]!.card.className.replace(
+      /[^A-Za-z0-9_-]+/g,
+      '-',
+    )
 
     return {
       data,
@@ -3825,14 +3986,7 @@ export class ReportService {
           continue
         }
 
-        const assets = await withTiming('report.load_assets', () =>
-          this.loadAssets(version.snapshot as ReportSnapshot),
-        )
-        const rendered = await withTiming('report.render_entry', () =>
-          this.render(version.snapshot as ReportSnapshot, assets, {
-            released: true,
-          }),
-        )
+        const rendered = await this.renderReleasedCard(actor, card, version)
         await withTiming('report.merge_entry', async () => {
           const source = await PDFDocument.load(rendered.data)
           const pages = await merged.copyPages(
@@ -3919,14 +4073,7 @@ export class ReportService {
           continue
         }
 
-        const assets = await withTiming('report.load_assets', () =>
-          this.loadAssets(version.snapshot as ReportSnapshot),
-        )
-        const rendered = await withTiming('report.render_entry', () =>
-          this.render(version.snapshot as ReportSnapshot, assets, {
-            released: true,
-          }),
-        )
+        const rendered = await this.renderReleasedCard(actor, card, version)
 
         const snapshot = version.snapshot as ReportSnapshot
         const folder = reportArchiveFolder({
@@ -4138,81 +4285,14 @@ export class ReportService {
     template?: ReportTemplate,
     options: { signal?: AbortSignal } = {},
   ): Promise<{ data: Buffer; pageCount: number; checksum: string }> {
-    const effectiveTemplate = template ?? this.deploymentTemplate
-    const signal = options.signal
-    throwIfAborted(signal)
-
     // The pinned source version's stored PDF must still exist and match the
     // checksum captured in the manifest. A missing/corrupt source is an
     // explicit failure, never an opportunity to silently regenerate history.
-    await withTiming('report.verify_source', () =>
-      this.verifyExistingPdfObject(
-        source.storageKey,
-        {
-          checksum: source.version.checksum,
-          byteSize: source.version.byteSize,
-        },
-        {
-          missing: `Stored report PDF for ${source.card.pupilName} is missing from private storage.`,
-          integrity: `Stored report PDF for ${source.card.pupilName} failed integrity verification.`,
-        },
-        signal,
-      ),
-    )
-    throwIfAborted(signal)
-
-    if (effectiveTemplate === this.deploymentTemplate) {
-      const cached = await this.loadVerifiedReleasedArtifact(
-        actor,
-        source.card.id,
-        source.version,
-        signal,
-      )
-      throwIfAborted(signal)
-
-      if (cached) {
-        return {
-          data: cached.data,
-          pageCount: source.version.pageCount,
-          checksum: cached.checksum,
-        }
-      }
-    }
-
-    if (!isSnapshot(source.version.snapshot)) {
-      throw new HttpError(500, 'The stored report snapshot is invalid')
-    }
-
-    const assets = await withTiming('report.load_assets', () =>
-      this.loadAssets(source.version.snapshot as ReportSnapshot, true, signal),
-    )
-    throwIfAborted(signal)
-    const rendered = await withTiming('report.render_entry', () =>
-      raceWithAbort(
-        this.render(source.version.snapshot as ReportSnapshot, assets, {
-          released: true,
-          template: effectiveTemplate,
-        }),
-        signal,
-      ),
-    )
-    throwIfAborted(signal)
-
-    if (effectiveTemplate === this.deploymentTemplate) {
-      await this.cacheReleasedArtifact(
-        actor,
-        source.card.id,
-        source.version,
-        rendered,
-        signal,
-      )
-    }
-
-    return {
-      data: rendered.data,
-      pageCount: rendered.pageCount,
-      checksum: rendered.checksum,
-    }
+    return this.renderReleasedCard(actor, source.card, source.version, {
+      storageKey: source.storageKey,
+      template,
+      signal: options.signal,
+    })
   }
 
   /**

@@ -1262,4 +1262,122 @@ describe('canonical Wise Grade report generation', () => {
       'Latest remark after mid-render edit',
     )
   })
+
+  it('reuses verified released artifacts for Print All and ZIP without re-rendering or creating versions', async () => {
+    let renderCalls = 0
+    const baseRender = validPdfRender()
+    const runtime = createReportRuntime({
+      canonical: true,
+      renderPdf: async (snapshot, assets, options) => {
+        renderCalls += 1
+        void assets
+        void options
+        return baseRender(snapshot)
+      },
+    })
+    await releaseTerm(runtime)
+    expect(renderCalls).toBe(3)
+    const versionsBefore = runtime.repository.versions.size
+
+    const print = await runtime.reportService.getReportCollectionPdf(
+      runtime.adminReportActor,
+      {
+        academicTermId: runtime.data.academicTerm.id,
+        classId: runtime.data.class.id,
+      },
+    )
+    expect(print.included).toBe(3)
+    expect(renderCalls).toBe(6)
+
+    const printAgain = await runtime.reportService.getReportCollectionPdf(
+      runtime.adminReportActor,
+      {
+        academicTermId: runtime.data.academicTerm.id,
+        classId: runtime.data.class.id,
+      },
+    )
+    expect(printAgain.included).toBe(3)
+    expect(renderCalls).toBe(6)
+
+    const archive = await runtime.reportService.getReportArchive(
+      runtime.adminReportActor,
+      {
+        academicTermId: runtime.data.academicTerm.id,
+        classId: runtime.data.class.id,
+      },
+    )
+    expect(archive.included).toHaveLength(3)
+    expect(renderCalls).toBe(6)
+    expect(runtime.repository.versions.size).toBe(versionsBefore)
+    expect(runtime.repository.batches.size).toBe(1)
+  })
+
+  it('creates a new version when a legacy snapshot without a fingerprint changed', async () => {
+    const runtime = createReportRuntime({ canonical: true })
+    const batch = await runtime.repository.createBatch(
+      runtime.adminReportActor,
+      {
+        ...inputFor(runtime),
+        classId: runtime.data.class.id,
+        scope: 'CLASS',
+        requestedPupilCount: 1,
+        status: 'PENDING',
+      },
+      runtime.adminReportAudit,
+    )
+    const base = structuredClone(
+      buildReportSet(runtime.data).builds[0]!.snapshot!,
+    ) as unknown as Record<string, unknown>
+    delete base.fingerprint
+    const baseSnapshot = base as unknown as Parameters<
+      typeof runtime.repository.saveGeneratedReport
+    >[1]['snapshot']
+    const save = (
+      versionId: string,
+      snapshot: typeof baseSnapshot,
+    ) =>
+      runtime.repository.saveGeneratedReport(
+        runtime.adminReportActor,
+        {
+          versionId,
+          batchId: batch.id,
+          academicYearId: runtime.data.academicYear.id,
+          academicTermId: runtime.data.academicTerm.id,
+          classId: runtime.data.class.id,
+          pupilId: 'pupil-ada',
+          snapshot,
+          storageKey: `schools/${runtime.schoolId}/reports/legacy/${versionId}.pdf`,
+          checksum: 'a'.repeat(64),
+          byteSize: 10,
+          pageCount: 1,
+        },
+        runtime.adminReportAudit,
+      )
+
+    const first = await save('legacy-v1', baseSnapshot)
+    expect(first.version).toBe(1)
+
+    const changed = structuredClone(base)
+    changed.remarks = {
+      ...((changed.remarks as Record<string, unknown> | undefined) ?? {}),
+      teacher: 'Changed legacy remark',
+    }
+    const second = await save(
+      'legacy-v2',
+      changed as unknown as typeof baseSnapshot,
+    )
+    expect(second.version).toBe(2)
+    expect(second.id).toBe('legacy-v2')
+
+    const unchanged = structuredClone(changed)
+    unchanged.generatedAt = new Date().toISOString()
+    unchanged.reportCardId = 'different-card-id'
+    const third = await save(
+      'legacy-v3',
+      unchanged as unknown as typeof baseSnapshot,
+    )
+    expect(third.version).toBe(2)
+    expect(third.id).toBe('legacy-v2')
+    expect(runtime.repository.versions.size).toBe(2)
+  })
 })

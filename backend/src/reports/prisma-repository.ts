@@ -366,6 +366,63 @@ function snapshotFingerprint(snapshot: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null
 }
 
+const VOLATILE_SNAPSHOT_KEYS = new Set([
+  'fingerprint',
+  'generatedAt',
+  'reportCardId',
+  'version',
+])
+
+function stableSnapshotContent(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(stableSnapshotContent).join(',')}]`
+  }
+
+  if (typeof value === 'object' && value !== null) {
+    const record = value as Record<string, unknown>
+    const keys = Object.keys(record)
+      .filter((key) => !VOLATILE_SNAPSHOT_KEYS.has(key))
+      .sort()
+
+    return `{${keys
+      .map(
+        (key) =>
+          `${JSON.stringify(key)}:${stableSnapshotContent(record[key])}`,
+      )
+      .join(',')}}`
+  }
+
+  return JSON.stringify(value) ?? 'null'
+}
+
+/**
+ * Deterministic version identity: current snapshots carry their source
+ * fingerprint; legacy snapshots without one are compared by stable rendered
+ * content after removing volatile metadata. A legacy record is never assumed to
+ * match merely because its fingerprint is missing.
+ */
+function snapshotsHaveSameContent(existing: unknown, incoming: unknown): boolean {
+  const existingFingerprint = snapshotFingerprint(existing)
+  const incomingFingerprint = snapshotFingerprint(incoming)
+
+  if (existingFingerprint !== null && incomingFingerprint !== null) {
+    return existingFingerprint === incomingFingerprint
+  }
+
+  if (
+    typeof existing !== 'object' ||
+    existing === null ||
+    typeof incoming !== 'object' ||
+    incoming === null
+  ) {
+    return false
+  }
+
+  return (
+    stableSnapshotContent(existing) === stableSnapshotContent(incoming)
+  )
+}
+
 function acceptedSubmissionsFromSnapshot(snapshot: unknown): number {
   if (typeof snapshot !== 'object' || snapshot === null) {
     return 0
@@ -2241,19 +2298,16 @@ export function createPrismaReportRepository(): ReportRepository {
           include: versionGeneratorInclude,
         })
 
-        if (existing) {
-          const existingFingerprint = snapshotFingerprint(existing.snapshot)
+        if (
+          existing &&
+          !input.allowNewVersion &&
+          snapshotsHaveSameContent(existing.snapshot, input.snapshot)
+        ) {
           // Deterministic version rule: identical rendered content (even on a
           // retry or a repeated canonical run) reuses the valid existing PDF.
           // A genuinely changed snapshot or an authorised released refresh
           // creates exactly one new immutable version.
-          if (
-            existingFingerprint === null ||
-            incomingFingerprint === null ||
-            existingFingerprint === incomingFingerprint
-          ) {
-            return mapVersion(existing, generatorName(existing))
-          }
+          return mapVersion(existing, generatorName(existing))
         }
 
         const generationActorType =
